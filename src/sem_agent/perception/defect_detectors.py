@@ -278,10 +278,14 @@ def detect_broken_connection(img_u16: np.ndarray, pixel_m: float) -> DefectDetec
     otsu_u8 = np.clip(np.rint((arr_f - arr_min) / arr_span * 255.0), 0, 255).astype(np.uint8)
     otsu_thr_u8, _ = cv2.threshold(otsu_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     otsu_f = arr_min + (float(otsu_thr_u8) / 255.0) * arr_span
-    med = float(np.median(arr_f))
-    mad = float(np.median(np.abs(arr_f - med))) * 1.4826
-    rob_f = med + 3.5 * max(mad, 1.0)
-    bw = (arr_f >= max(otsu_f, rob_f)).astype(np.uint8) * 255
+    bw_otsu = arr_f >= otsu_f
+    if float(np.mean(bw_otsu)) > 0.45:
+        med = float(np.median(arr_f))
+        mad = float(np.median(np.abs(arr_f - med))) * 1.4826
+        rob_f = min(med + 3.5 * max(mad, 1.0), arr_min + 0.85 * arr_span)
+        bw = (arr_f >= max(otsu_f, rob_f)).astype(np.uint8) * 255
+    else:
+        bw = bw_otsu.astype(np.uint8) * 255
     bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
     skel = skeletonize(bw > 0)
