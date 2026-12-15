@@ -13,6 +13,7 @@ import numpy as np
 from semtwin import Client, TwinError
 
 from sem_agent.config import EnvSecrets
+from sem_agent.env_wrapper import patient_call
 from sem_agent.perception.anomaly_dino import AnomalyDINO
 from sem_agent.perception.defect_detectors import (
     detect_broken_connection,
@@ -92,35 +93,32 @@ def _capture_live_tiles(specimens: list[str], seed: int) -> list[tuple[str, np.n
     sec = EnvSecrets.from_env()
     if not sec.semtwin_url or not sec.semtwin_key:
         return None
-    c = Client(sec.semtwin_url, sec.semtwin_key, timeout=60.0)
+    c = Client(sec.semtwin_url, sec.semtwin_key, timeout=90.0)
     tiles: list[tuple[str, np.ndarray, float]] = []
     try:
         for idx, sp in enumerate(specimens):
-            sess = None
-            for _ in range(2):
-                try:
-                    sess = c.session(specimen=sp, seed=seed + idx)
-                    break
-                except TwinError as e:
-                    if e.status in (429, 503):
-                        time.sleep(min(float(e.retry_after or 5.0), 10.0))
-                    else:
-                        return None
-                except Exception:
-                    return None
-            if sess is None:
+            try:
+                sess = patient_call(lambda: c.session(specimen=sp, seed=seed + idx))
+            except Exception:
                 return None
             try:
-                sess.set(mag=1200, dwell=4e-6)
+                patient_call(lambda: sess.set(mag=1200, dwell=1.5e-6))
                 for act in ("autoFocus", "autoStig", "autoCB"):
                     try:
-                        sess.act(act)
+                        patient_call(lambda a=act: sess.act(a))
                     except TwinError:
                         pass
-                img, ro = sess.acquire()
+                img, ro = patient_call(sess.acquire)
+                print(
+                    f"Captured live {sp}: shape={img.shape} dtype={img.dtype} pixel={float(ro['pixel']):.3e}",
+                    flush=True,
+                )
                 tiles.append((sp, img, float(ro["pixel"])))
             finally:
-                sess.close()
+                try:
+                    sess.close()
+                except Exception:
+                    pass
         return tiles
     finally:
         c.close()
