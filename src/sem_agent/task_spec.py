@@ -32,6 +32,7 @@ class TaskKind(str, Enum):
     DEFECT_CRACK = "defect_crack"
     DEFECT_BROKEN_CONNECTION = "defect_broken_connection"
     DEFECT_FABRICATION = "defect_fabrication"
+    DEFECT_CONE_ANGLE = "defect_cone_angle"
     GENERIC_MEASURE = "generic_measure"
     GENERIC_LOCATE = "generic_locate"
 
@@ -47,7 +48,7 @@ class TaskSpec(BaseModel):
     requires_tilt: bool = False
     requires_bse_high_hv: bool = False
     preferred_tilt_rad: float = 0.0
-    unit: Literal["m", "ratio", "xy_m"] = "m"
+    unit: Literal["m", "ratio", "xy_m", "rad"] = "m"
     tolerance: float = 0.03
     tolerance_unit: Literal["relative", "m"] = "relative"
     target_hint: str = ""
@@ -111,11 +112,11 @@ def parse_task_deterministic(challenge_desc: dict[str, Any]) -> TaskSpec:
     requires_tilt = False
     requires_bse_high_hv = False
     preferred_tilt_rad = 0.0
-    unit: Literal["m", "ratio", "xy_m"] = "xy_m" if answer_type == "locate" else "m"
+    unit: Literal["m", "ratio", "xy_m", "rad"] = "xy_m" if answer_type == "locate" else "m"
     target_hint = brief[:160]
 
-    # Defect-hunt detection first if locate or explicit defect keywords
-    is_defect = (
+    # Defect-hunt detection first if locate or explicit defect keywords (and not Challenge 3.3 um-*)
+    is_defect = (not cid.startswith("um-")) and (
         "hunt" in cid
         or "defect" in combined
         or "particle" in combined
@@ -127,74 +128,78 @@ def parse_task_deterministic(challenge_desc: dict[str, Any]) -> TaskSpec:
         or answer_type == "locate"
     )
 
-    # Specific Challenge 3.3 metrology patterns
-    if "um-mems-width" in cid or ("electrode" in combined and "width" in combined and "mems" in combined):
+    # Specific Challenge 3.3 metrology patterns (skipped for Challenge 3.2 defect-hunt tasks)
+    if not is_defect and ("um-mems-width" in cid or ("electrode" in combined and "width" in combined and "mems" in combined)):
         task_kind = TaskKind.MEMS_ELECTRODE_WIDTH
         target_hint = "width of one electrode finger on MEMS comb"
-    elif "um-mems-pitch" in cid or ("mems" in combined and "pitch" in combined) or "skip the fixed finger" in combined:
+    elif not is_defect and ("um-mems-pitch" in cid or ("mems" in combined and "pitch" in combined) or "skip the fixed finger" in combined):
         task_kind = TaskKind.MEMS_ELECTRODE_PITCH
         target_hint = "centre-to-centre distance between adjacent moving MEMS fingers"
-    elif "um-mems-gap" in cid or ("mems" in combined and "gap" in combined) or "narrower of the two gaps" in combined:
+    elif not is_defect and ("um-mems-gap" in cid or ("mems" in combined and "gap" in combined) or "narrower of the two gaps" in combined):
         task_kind = TaskKind.MEMS_ELECTRODE_GAP
         target_hint = "narrower gap beside a moving MEMS electrode finger"
-    elif "um-tilt-height" in cid or ("height" in combined and "electrode" in combined) or "projection when tilting" in combined:
+    elif not is_defect and ("um-tilt-height" in cid or ("height" in combined and "electrode" in combined) or "projection when tilting" in combined):
         task_kind = TaskKind.MEMS_ELECTRODE_HEIGHT
         requires_tilt = True
         preferred_tilt_rad = 0.52  # ~30 deg
         target_hint = "true height of MEMS electrode finger accounting for tilt projection"
-    elif "um-pic-grating-duty" in cid or ("duty" in combined and "grating" in combined):
+    elif not is_defect and ("um-pic-grating-duty" in cid or ("duty" in combined and "grating" in combined)):
         task_kind = TaskKind.PIC_GRATING_DUTY
         unit = "ratio"
         target_hint = "ratio of raised unetched tooth width to grating pitch"
-    elif "um-pic-grating-pitch" in cid or ("grating" in combined and "pitch" in combined):
+    elif not is_defect and ("um-pic-grating-pitch" in cid or ("grating" in combined and "pitch" in combined)):
         task_kind = TaskKind.PIC_GRATING_PITCH
         target_hint = "centre-to-centre pitch of adjacent teeth on photonic grating coupler"
-    elif "um-pic-spiral-pitch" in cid or ("spiral" in combined and ("spacing" in combined or "pitch" in combined or "buried" in combined)):
+    elif not is_defect and ("um-pic-spiral-pitch" in cid or ("spiral" in combined and ("spacing" in combined or "pitch" in combined or "buried" in combined))):
         task_kind = TaskKind.PIC_SPIRAL_PITCH
         requires_bse_high_hv = True
         target_hint = "centre-to-centre spacing of adjacent turns of buried spiral waveguide under metal heater"
-    elif "um-pic-cladding" in cid or ("cladding" in combined and "waveguide" in combined):
+    elif not is_defect and ("um-pic-cladding" in cid or ("cladding" in combined and "waveguide" in combined)):
         task_kind = TaskKind.PIC_CLADDING_RATIO
         requires_tilt = True
         preferred_tilt_rad = 0.82
         unit = "ratio"
         target_hint = "ratio of oxide wall height to silicon nitride waveguide block height from buried oxide"
-    elif "um-asic-pad" in cid or ("bond pad" in combined and ("size" in combined or "side length" in combined or "passivation" in combined)):
+    elif not is_defect and ("um-asic-pad" in cid or ("bond pad" in combined and ("size" in combined or "side length" in combined or "passivation" in combined))):
         task_kind = TaskKind.ASIC_BOND_PAD
         requires_bse_high_hv = True
         target_hint = "full side length of square aluminium bond pad including metal under passivation"
-    elif "um-asic-m1" in cid or re.search(r"\bm1\b", combined):
+    elif not is_defect and ("um-asic-m1" in cid or re.search(r"\bm1\b", combined)):
         task_kind = TaskKind.ASIC_M1_WIDTH
         target_hint = "width of M1 track (1st band from left in stepped passivation window)"
-    elif "um-asic-m2" in cid or re.search(r"\bm2\b", combined):
+    elif not is_defect and ("um-asic-m2" in cid or re.search(r"\bm2\b", combined)):
         task_kind = TaskKind.ASIC_M2_WIDTH
         target_hint = "width of M2 track (2nd band from left in stepped passivation window)"
-    elif "um-asic-m3" in cid or re.search(r"\bm3\b", combined):
+    elif not is_defect and ("um-asic-m3" in cid or re.search(r"\bm3\b", combined)):
         task_kind = TaskKind.ASIC_M3_WIDTH
         target_hint = "width of M3 track (3rd band from left in stepped passivation window)"
-    elif "um-asic-m4" in cid or re.search(r"\bm4\b", combined):
+    elif not is_defect and ("um-asic-m4" in cid or re.search(r"\bm4\b", combined)):
         task_kind = TaskKind.ASIC_M4_WIDTH
         target_hint = "width of M4 track (4th band from left in stepped passivation window)"
-    elif "um-lens-period" in cid or ("lattice" in combined and ("period" in combined or "row spacing" in combined)):
+    elif not is_defect and ("um-lens-period" in cid or ("lattice" in combined and ("period" in combined or "row spacing" in combined))):
         task_kind = TaskKind.LENS_LATTICE_PERIOD
         target_hint = "row spacing along principal axis in uniform square test lattice beside metalens"
-    elif "um-lens-diameter" in cid or ("outside diameter" in combined and "metalens" in combined):
+    elif not is_defect and ("um-lens-diameter" in cid or ("outside diameter" in combined and "metalens" in combined)):
         task_kind = TaskKind.LENS_DIAMETER
         target_hint = "outside diameter of circular metalens patterned with pillars"
-    elif "um-lens-pillar" in cid or ("pillar" in combined and "diameter" in combined):
+    elif not is_defect and ("um-lens-pillar" in cid or ("pillar" in combined and "diameter" in combined)):
         task_kind = TaskKind.LENS_PILLAR_DIAMETER
         target_hint = "top diameter of single pillar in uniform test field beside metalens"
     elif is_defect:
         track = "defect_hunt"
-        if "particle" in combined or "debris" in combined or "contaminant" in combined:
+        if "cone" in cid or "taper" in combined or "sidewall" in combined:
+            task_kind = TaskKind.DEFECT_CONE_ANGLE
+            unit = "rad"
+            target_hint = "pillar sidewall taper angle from vertical in test lattice"
+        elif "particle" in combined or "debris" in combined or "contaminant" in combined:
             task_kind = TaskKind.DEFECT_PARTICLE
             target_hint = "particle / debris defect"
+        elif "track-crack" in cid or "broken" in combined or "open" in combined or "break in a wire" in combined:
+            task_kind = TaskKind.DEFECT_BROKEN_CONNECTION
+            target_hint = "broken electrical connection / severed trace"
         elif "crack" in combined or "fracture" in combined:
             task_kind = TaskKind.DEFECT_CRACK
             target_hint = "crack / fracture defect"
-        elif "broken" in combined or "open" in combined or "wire" in combined or "connection" in combined:
-            task_kind = TaskKind.DEFECT_BROKEN_CONNECTION
-            target_hint = "broken electrical connection / severed trace"
         elif "unetched" in combined or "patch" in combined or "short" in combined or "bridge" in combined or "missing" in combined or "fabrication" in combined:
             task_kind = TaskKind.DEFECT_FABRICATION
             target_hint = "fabrication defect / unetched patch / bridging"
