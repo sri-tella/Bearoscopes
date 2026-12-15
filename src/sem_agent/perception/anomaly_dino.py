@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -172,6 +173,77 @@ class AnomalyDINO:
             boxes=boxes[:5],
             backend=self._backend,
         )
+
+    def _prep_rgb_chw(self, img: np.ndarray) -> np.ndarray:
+        u8 = self._to_u8(img)
+        rgb = cv2.cvtColor(cv2.resize(u8, (518, 518), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2RGB)
+        return rgb.astype(np.float32).transpose(2, 0, 1) / 255.0
+
+    def score_batch(
+        self,
+        imgs: list[np.ndarray],
+        top_k: int = 3,
+        batch_size: int = 32,
+        workers: int = 8,
+    ) -> list[tuple[np.ndarray, float]]:
+        """Batched BF16 DINOv2 anomaly scoring for fast multi-image evaluation."""
+        if not imgs:
+            return []
+        if self._model is None:
+            return [(r.heatmap, r.max_score) for r in (self.score(im, top_k=top_k) for im in imgs)]
+
+        shapes = [(im.shape[0], im.shape[1]) for im in imgs]
+        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
+        bank_t = (
+            torch.from_numpy(self._memory_bank).to(device=self.device, dtype=torch.float32)
+            if self._memory_bank is not None
+            else None
+        )
+
+        grid_maps: list[np.ndarray] = []
+        gh, gw = self._grid_hw
+        n_patches = gh * gw
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            prepped = list(pool.map(self._prep_rgb_chw, imgs))
+
+        use_amp = str(self.device).startswith("cuda")
+        with torch.no_grad():
+            for off in range(0, len(prepped), batch_size):
+                arr = np.stack(prepped[off : off + batch_size], axis=0)
+                t = (torch.from_numpy(arr).to(self.device) - mean) / std
+                if use_amp:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        feats = self._model.forward_features(t)[:, -n_patches:, :]
+                else:
+                    feats = self._model.forward_features(t)[:, -n_patches:, :]
+                feats = torch.nn.functional.normalize(feats.float(), dim=-1)
+
+                if bank_t is not None:
+                    sims = torch.matmul(feats, bank_t.T)
+                    k = min(top_k, bank_t.shape[0])
+                else:
+                    cent = torch.nn.functional.normalize(feats.mean(dim=1, keepdim=True), dim=-1)
+                    csim = torch.bmm(feats, cent.transpose(1, 2)).squeeze(-1)
+                    keep_n = max(16, int(n_patches * 0.85))
+                    _, keep_idx = torch.topk(csim, k=keep_n, dim=1, largest=True)
+                    keep_exp = keep_idx.unsqueeze(-1).expand(-1, -1, feats.shape[-1])
+                    self_bank = torch.gather(feats, dim=1, index=keep_exp)
+                    sims = torch.bmm(feats, self_bank.transpose(1, 2))
+                    k = min(top_k, keep_n)
+
+                top_sims = torch.topk(sims, k=k, dim=-1).values.mean(dim=-1)
+                dists = torch.clamp(1.0 - top_sims, 0.0, 2.0).reshape(-1, gh, gw).cpu().numpy().astype(np.float32)
+                grid_maps.extend(dists[i] for i in range(dists.shape[0]))
+
+        def _resize_one(pair: tuple[np.ndarray, tuple[int, int]]) -> tuple[np.ndarray, float]:
+            gm, (h_out, w_out) = pair
+            hm = np.clip(cv2.resize(gm, (w_out, h_out), interpolation=cv2.INTER_CUBIC), 0.0, None)
+            return hm, float(np.max(hm))
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            return list(pool.map(_resize_one, zip(grid_maps, shapes)))
 
 
 def periodic_self_subtraction(img_u16: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:

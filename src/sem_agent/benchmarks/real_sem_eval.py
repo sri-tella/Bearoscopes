@@ -1,9 +1,10 @@
-"""Resumable evaluation suite across all 8 public SEM datasets."""
+"""Resumable, parallelized evaluation suite across all 8 public SEM datasets."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass, field
 import json
@@ -27,6 +28,12 @@ def _fmt_duration(sec: float) -> str:
     h, rem = divmod(s, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def _as_url_list(vlm_urls: list[str] | str) -> list[str]:
+    if isinstance(vlm_urls, str):
+        return [u.strip().rstrip("/") for u in vlm_urls.split(",") if u.strip()]
+    return [u.strip().rstrip("/") for u in vlm_urls if u.strip()]
 
 
 @dataclass
@@ -257,23 +264,20 @@ def _eval_particle_pairs(
     stage: str,
     dataset_name: str,
     pairs: list[tuple[Path, Path]],
+    workers: int = 12,
     tracker: BenchTracker | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     done_map = tracker.load_ckpt(stage) if tracker else {}
     total = len(pairs)
-    batch: list[dict[str, Any]] = []
-    processed = 0
+    todo = [(ip, mp) for ip, mp in pairs if ip.name not in done_map]
 
-    for idx, (ip, mp) in enumerate(pairs, start=1):
-        rid = ip.name
-        if rid in done_map:
-            processed += 1
-            continue
+    def _one(pair: tuple[Path, Path]) -> dict[str, Any] | None:
+        ip, mp = pair
         gray = cv2.imread(str(ip), cv2.IMREAD_GRAYSCALE)
         mask = cv2.imread(str(mp), cv2.IMREAD_UNCHANGED)
         if gray is None or mask is None:
-            continue
+            return None
         if mask.ndim == 3:
             mask = mask[..., 0]
         if mask.shape != gray.shape:
@@ -281,24 +285,24 @@ def _eval_particle_pairs(
         gts = _extract_gt_instances(mask)
         preds = segment_particles_watershed(gray)
         tp, fp, fn, c_errs, d_errs = _match_instances(preds, gts)
-        rec = {
-            "id": rid,
+        return {
+            "id": ip.name,
             "tp": tp,
             "fp": fp,
             "fn": fn,
             "c_errs": [round(x, 3) for x in c_errs],
             "d_errs": [round(x, 4) for x in d_errs],
         }
-        done_map[rid] = rec
-        batch.append(rec)
-        processed += 1
-        if tracker and (idx % 50 == 0 or idx == total):
-            tracker.append_ckpt(stage, batch)
-            batch.clear()
-            tracker.update_stage(stage, done=processed, total=total, t_start=t0)
 
-    if tracker and batch:
-        tracker.append_ckpt(stage, batch)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for off in range(0, len(todo), 64):
+            chunk = todo[off : off + 64]
+            recs = [r for r in pool.map(_one, chunk) if r is not None]
+            for r in recs:
+                done_map[r["id"]] = r
+            if tracker:
+                tracker.append_ckpt(stage, recs)
+                tracker.update_stage(stage, done=len(done_map), total=total, t_start=t0)
 
     tp = sum(int(r["tp"]) for r in done_map.values())
     fp = sum(int(r["fp"]) for r in done_map.values())
@@ -324,14 +328,14 @@ def _eval_particle_pairs(
     return tracker.finish_stage(stage, summary, t0, len(done_map), total) if tracker else summary
 
 
-def eval_emps(data_dir: Path, limit: int = 0, tracker: BenchTracker | None = None) -> dict[str, Any]:
+def eval_emps(data_dir: Path, limit: int = 0, workers: int = 12, tracker: BenchTracker | None = None) -> dict[str, Any]:
     pairs = _pair_images_and_masks(data_dir, limit=limit)
     if not pairs:
         return {"dataset": "EMPS", "status": "no_pairs_found"}
-    return _eval_particle_pairs("emps", "EMPS", pairs, tracker=tracker)
+    return _eval_particle_pairs("emps", "EMPS", pairs, workers=workers, tracker=tracker)
 
 
-def eval_bam_nano(data_dir: Path, limit: int = 0, tracker: BenchTracker | None = None) -> dict[str, Any]:
+def eval_bam_nano(data_dir: Path, limit: int = 0, workers: int = 12, tracker: BenchTracker | None = None) -> dict[str, Any]:
     sem_dir = data_dir / "Datasets" / "Electron Microscopy Images" / "SEM"
     mask_dir = data_dir / "Datasets" / "Electron Microscopy Image Masks" / "TiO2_Masks_Manual_4connected"
     imgs = sorted(sem_dir.glob("*.tif")) if sem_dir.exists() else []
@@ -344,16 +348,10 @@ def eval_bam_nano(data_dir: Path, limit: int = 0, tracker: BenchTracker | None =
             break
     if not pairs:
         return {"dataset": "BAM-Nano", "status": "no_pairs_found"}
-    return _eval_particle_pairs("bam_nano", "BAM-Nanoparticle-SEM", pairs, tracker=tracker)
+    return _eval_particle_pairs("bam_nano", "BAM-Nanoparticle-SEM", pairs, workers=workers, tracker=tracker)
 
 
-def _score_anomaly_localization(
-    gray: np.ndarray,
-    gt_bw: np.ndarray,
-    anomaly_dino: AnomalyDINO,
-) -> tuple[float, float, float]:
-    res = anomaly_dino.score(gray)
-    hmap = res.heatmap
+def _loc_metrics_from_hmap(hmap: np.ndarray, gt_bw: np.ndarray) -> tuple[float, float]:
     py, px = np.unravel_index(int(np.argmax(hmap)), hmap.shape)
     ys, xs = np.where(gt_bw)
     d_min = float(np.min(np.hypot(xs - px, ys - py)))
@@ -361,13 +359,14 @@ def _score_anomaly_localization(
     pred_bw = hmap >= thr
     inter = float(np.count_nonzero(pred_bw & gt_bw))
     union = float(np.count_nonzero(pred_bw | gt_bw))
-    return d_min, inter / max(union, 1.0), float(res.image_score)
+    return d_min, inter / max(union, 1.0)
 
 
 def eval_carinthia_s(
     data_dir: Path,
     anomaly_dino: AnomalyDINO,
     limit: int = 0,
+    workers: int = 12,
     tracker: BenchTracker | None = None,
 ) -> dict[str, Any]:
     pairs = _pair_images_and_masks(data_dir, limit=limit)
@@ -378,8 +377,7 @@ def eval_carinthia_s(
     csv_files = list(data_dir.rglob("carinthia-s.csv"))
     if csv_files:
         with csv_files[0].open("r", encoding="utf-8", errors="ignore") as f:
-            reader = csv.DictReader(f, delimiter=";")
-            for row in reader:
+            for row in csv.DictReader(f, delimiter=";"):
                 fn = (row.get("filename") or "").strip()
                 lbl = (row.get("label") or "").strip()
                 if fn and lbl:
@@ -389,48 +387,59 @@ def eval_carinthia_s(
     t0 = time.monotonic()
     done_map = tracker.load_ckpt(stage) if tracker else {}
     total = len(pairs)
-    batch: list[dict[str, Any]] = []
+    todo = [(ip, mp) for ip, mp in pairs if ip.stem.lower() not in done_map]
 
-    for idx, (ip, mp) in enumerate(pairs, start=1):
-        rid = ip.stem.lower()
-        if rid in done_map:
-            continue
+    def _load(pair: tuple[Path, Path]) -> tuple[str, np.ndarray, np.ndarray] | None:
+        ip, mp = pair
         gray = cv2.imread(str(ip), cv2.IMREAD_GRAYSCALE)
         mask = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
         if gray is None or mask is None:
-            continue
+            return None
         if mask.shape != gray.shape:
             mask = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
-        gt_bw = mask > 0
-        if np.count_nonzero(gt_bw) < 10:
-            rec = {"id": rid, "skip": True}
-        else:
-            d_min, iou, img_sc = _score_anomaly_localization(gray, gt_bw, anomaly_dino)
-            rec = {
-                "id": rid,
-                "label": label_by_stem.get(rid, "unknown"),
-                "d_min": round(d_min, 2),
-                "iou": round(iou, 4),
-                "hit": d_min <= 24.0,
-                "score": round(img_sc, 4),
-            }
-        done_map[rid] = rec
-        batch.append(rec)
-        if tracker and (idx % 100 == 0 or idx == total):
-            tracker.append_ckpt(stage, batch)
-            batch.clear()
-            valid = [r for r in done_map.values() if not r.get("skip")]
-            hits = sum(1 for r in valid if r.get("hit"))
-            tracker.update_stage(
-                stage,
-                done=len(done_map),
-                total=total,
-                t_start=t0,
-                extra={"hit_rate_so_far": round(hits / max(len(valid), 1), 4)},
-            )
+        return ip.stem.lower(), gray, mask > 0
 
-    if tracker and batch:
-        tracker.append_ckpt(stage, batch)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for off in range(0, len(todo), 128):
+            loaded = [x for x in pool.map(_load, todo[off : off + 128]) if x is not None]
+            batch_recs: list[dict[str, Any]] = []
+            valid_items = []
+            for rid, gray, gt_bw in loaded:
+                if np.count_nonzero(gt_bw) < 10:
+                    batch_recs.append({"id": rid, "skip": True})
+                else:
+                    valid_items.append((rid, gray, gt_bw))
+
+            if valid_items:
+                scored = anomaly_dino.score_batch([x[1] for x in valid_items], batch_size=32, workers=workers)
+
+                def _eval_one(item: tuple[tuple[str, np.ndarray, np.ndarray], tuple[np.ndarray, float]]) -> dict[str, Any]:
+                    (rid, _, gt_bw), (hmap, img_sc) = item
+                    d_min, iou = _loc_metrics_from_hmap(hmap, gt_bw)
+                    return {
+                        "id": rid,
+                        "label": label_by_stem.get(rid, "unknown"),
+                        "d_min": round(d_min, 2),
+                        "iou": round(iou, 4),
+                        "hit": d_min <= 24.0,
+                        "score": round(img_sc, 4),
+                    }
+
+                batch_recs.extend(pool.map(_eval_one, zip(valid_items, scored)))
+
+            for r in batch_recs:
+                done_map[r["id"]] = r
+            if tracker:
+                tracker.append_ckpt(stage, batch_recs)
+                valid = [r for r in done_map.values() if not r.get("skip")]
+                hits = sum(1 for r in valid if r.get("hit"))
+                tracker.update_stage(
+                    stage,
+                    done=len(done_map),
+                    total=total,
+                    t_start=t0,
+                    extra={"hit_rate_so_far": round(hits / max(len(valid), 1), 4)},
+                )
 
     valid = [r for r in done_map.values() if not r.get("skip")]
     hits = sum(1 for r in valid if r.get("hit"))
@@ -462,6 +471,7 @@ def eval_semicon_sr_mems(
     data_dir: Path,
     anomaly_dino: AnomalyDINO,
     limit: int = 0,
+    workers: int = 12,
     tracker: BenchTracker | None = None,
 ) -> dict[str, Any]:
     """Validate smoothed_tenengrad autofocus monotonicity (HR > LR) + clean MEMS AnomalyDINO baseline."""
@@ -487,46 +497,49 @@ def eval_semicon_sr_mems(
     t0 = time.monotonic()
     done_map = tracker.load_ckpt(stage) if tracker else {}
     total = len(pairs)
-    batch: list[dict[str, Any]] = []
+    todo = [(sp, hr_p, lr_p) for sp, hr_p, lr_p in pairs if f"{sp}:{hr_p.stem}" not in done_map]
 
-    for idx, (sp, hr_p, lr_p) in enumerate(pairs, start=1):
-        rid = f"{sp}:{hr_p.stem}"
-        if rid in done_map:
-            continue
+    def _sharp_one(item: tuple[str, Path, Path]) -> tuple[dict[str, Any], np.ndarray | None] | None:
+        sp, hr_p, lr_p = item
         hr = cv2.imread(str(hr_p), cv2.IMREAD_GRAYSCALE)
         lr = cv2.imread(str(lr_p), cv2.IMREAD_GRAYSCALE)
         if hr is None or lr is None:
-            continue
-        # Upsample LR to HR dimensions so gradient scale matches physical FOV
+            return None
         lr_up = cv2.resize(lr, (hr.shape[1], hr.shape[0]), interpolation=cv2.INTER_CUBIC)
         s_hr = smoothed_tenengrad(hr.astype(np.uint16) * 257)
         s_lr = smoothed_tenengrad(lr_up.astype(np.uint16) * 257)
-        dino_sc = float(anomaly_dino.score(hr).image_score) if sp == "test" else -1.0
         rec = {
-            "id": rid,
+            "id": f"{sp}:{hr_p.stem}",
             "split": sp,
             "s_hr": round(s_hr, 2),
             "s_lr": round(s_lr, 2),
             "mono": s_hr > s_lr,
             "ratio": round(s_hr / max(s_lr, 1e-6), 4),
-            "test_dino": round(dino_sc, 4),
+            "test_dino": -1.0,
         }
-        done_map[rid] = rec
-        batch.append(rec)
-        if tracker and (idx % 200 == 0 or idx == total):
-            tracker.append_ckpt(stage, batch)
-            batch.clear()
-            mono_ok = sum(1 for r in done_map.values() if r.get("mono"))
-            tracker.update_stage(
-                stage,
-                done=len(done_map),
-                total=total,
-                t_start=t0,
-                extra={"monotonicity_so_far": round(mono_ok / max(len(done_map), 1), 4)},
-            )
+        return rec, (hr if sp == "test" else None)
 
-    if tracker and batch:
-        tracker.append_ckpt(stage, batch)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for off in range(0, len(todo), 256):
+            res_list = [x for x in pool.map(_sharp_one, todo[off : off + 256]) if x is not None]
+            recs = [x[0] for x in res_list]
+            test_idx = [i for i, x in enumerate(res_list) if x[1] is not None]
+            if test_idx:
+                scored = anomaly_dino.score_batch([res_list[i][1] for i in test_idx], batch_size=32, workers=workers)  # type: ignore[misc]
+                for i, (_, sc) in zip(test_idx, scored):
+                    recs[i]["test_dino"] = round(sc, 4)
+            for r in recs:
+                done_map[r["id"]] = r
+            if tracker:
+                tracker.append_ckpt(stage, recs)
+                mono_ok = sum(1 for r in done_map.values() if r.get("mono"))
+                tracker.update_stage(
+                    stage,
+                    done=len(done_map),
+                    total=total,
+                    t_start=t0,
+                    extra={"monotonicity_so_far": round(mono_ok / max(len(done_map), 1), 4)},
+                )
 
     rows = list(done_map.values())
     mono_ok = sum(1 for r in rows if r.get("mono"))
@@ -548,6 +561,7 @@ def eval_microscopy_bundle(
     data_dir: Path,
     anomaly_dino: AnomalyDINO,
     limit: int = 0,
+    workers: int = 12,
     tracker: BenchTracker | None = None,
 ) -> dict[str, Any]:
     """Evaluate all 6 extracted non-EMPS sub-datasets via minority-label localization + crack check."""
@@ -557,8 +571,7 @@ def eval_microscopy_bundle(
         sub_dir = data_dir / sub
         if not sub_dir.exists():
             continue
-        pairs = _pair_images_and_masks(sub_dir, limit=limit)
-        for ip, mp in pairs:
+        for ip, mp in _pair_images_and_masks(sub_dir, limit=limit):
             items.append((sub, ip, mp))
 
     if not items:
@@ -568,65 +581,76 @@ def eval_microscopy_bundle(
     t0 = time.monotonic()
     done_map = tracker.load_ckpt(stage) if tracker else {}
     total = len(items)
-    batch: list[dict[str, Any]] = []
+    todo = [
+        it for it in items if f"{it[0]}:{it[1].parent.parent.name}:{it[1].stem}" not in done_map
+    ]
 
-    for idx, (sub, ip, mp) in enumerate(items, start=1):
+    def _load(it: tuple[str, Path, Path]) -> tuple[str, str, np.ndarray, np.ndarray] | None:
+        sub, ip, mp = it
         rid = f"{sub}:{ip.parent.parent.name}:{ip.stem}"
-        if rid in done_map:
-            continue
         gray = cv2.imread(str(ip), cv2.IMREAD_GRAYSCALE)
         mask = cv2.imread(str(mp), cv2.IMREAD_UNCHANGED)
         if gray is None or mask is None:
-            continue
+            return None
         if mask.ndim == 3:
             mask = mask[..., 0]
         if mask.shape != gray.shape:
             mask = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
+        return rid, sub, gray, mask
 
-        uniq, counts = np.unique(mask, return_counts=True)
-        # Select smallest minority label < 35% area (works for Grain label 0 and MetalDAM/EBC rare defects)
-        cands = [(int(u), int(c)) for u, c in zip(uniq, counts) if 10 <= int(c) < 0.35 * mask.size]
-        if len(uniq) < 2 or not cands:
-            rec = {"id": rid, "sub": sub, "skip": True}
-        else:
-            min_lbl = min(cands, key=lambda x: x[1])[0]
-            gt_bw = mask == min_lbl
-            d_min, iou, _ = _score_anomaly_localization(gray, gt_bw, anomaly_dino)
-            crack_hit = None
-            if sub in ("MetalDAM", "EBC"):
-                det = detect_cracks(gray.astype(np.uint16) * 257, 1e-7)
-                if det.found:
-                    ys, xs = np.where(gt_bw)
-                    c_dist = float(np.min(np.hypot(xs - det.u_px, ys - det.v_px)))
-                    crack_hit = c_dist <= 24.0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for off in range(0, len(todo), 128):
+            loaded = [x for x in pool.map(_load, todo[off : off + 128]) if x is not None]
+            batch_recs: list[dict[str, Any]] = []
+            valid_items = []
+            for rid, sub, gray, mask in loaded:
+                uniq, counts = np.unique(mask, return_counts=True)
+                cands = [(int(u), int(c)) for u, c in zip(uniq, counts) if 10 <= int(c) < 0.35 * mask.size]
+                if len(uniq) < 2 or not cands:
+                    batch_recs.append({"id": rid, "sub": sub, "skip": True})
                 else:
-                    crack_hit = False
-            rec = {
-                "id": rid,
-                "sub": sub,
-                "min_lbl": min_lbl,
-                "d_min": round(d_min, 2),
-                "iou": round(iou, 4),
-                "hit": d_min <= 24.0,
-                "crack_hit": crack_hit,
-            }
-        done_map[rid] = rec
-        batch.append(rec)
-        if tracker and (idx % 100 == 0 or idx == total):
-            tracker.append_ckpt(stage, batch)
-            batch.clear()
-            valid = [r for r in done_map.values() if not r.get("skip")]
-            hits = sum(1 for r in valid if r.get("hit"))
-            tracker.update_stage(
-                stage,
-                done=len(done_map),
-                total=total,
-                t_start=t0,
-                extra={"hit_rate_so_far": round(hits / max(len(valid), 1), 4)},
-            )
+                    min_lbl = min(cands, key=lambda x: x[1])[0]
+                    valid_items.append((rid, sub, min_lbl, gray, mask == min_lbl))
 
-    if tracker and batch:
-        tracker.append_ckpt(stage, batch)
+            if valid_items:
+                scored = anomaly_dino.score_batch([x[3] for x in valid_items], batch_size=32, workers=workers)
+
+                def _eval_one(pair: tuple[tuple[str, str, int, np.ndarray, np.ndarray], tuple[np.ndarray, float]]) -> dict[str, Any]:
+                    (rid, sub, min_lbl, gray, gt_bw), (hmap, _) = pair
+                    d_min, iou = _loc_metrics_from_hmap(hmap, gt_bw)
+                    crack_hit = None
+                    if sub in ("MetalDAM", "EBC"):
+                        det = detect_cracks(gray.astype(np.uint16) * 257, 1e-7)
+                        if det.found:
+                            ys, xs = np.where(gt_bw)
+                            crack_hit = float(np.min(np.hypot(xs - det.u_px, ys - det.v_px))) <= 24.0
+                        else:
+                            crack_hit = False
+                    return {
+                        "id": rid,
+                        "sub": sub,
+                        "min_lbl": min_lbl,
+                        "d_min": round(d_min, 2),
+                        "iou": round(iou, 4),
+                        "hit": d_min <= 24.0,
+                        "crack_hit": crack_hit,
+                    }
+
+                batch_recs.extend(pool.map(_eval_one, zip(valid_items, scored)))
+
+            for r in batch_recs:
+                done_map[r["id"]] = r
+            if tracker:
+                tracker.append_ckpt(stage, batch_recs)
+                valid = [r for r in done_map.values() if not r.get("skip")]
+                hits = sum(1 for r in valid if r.get("hit"))
+                tracker.update_stage(
+                    stage,
+                    done=len(done_map),
+                    total=total,
+                    t_start=t0,
+                    extra={"hit_rate_so_far": round(hits / max(len(valid), 1), 4)},
+                )
 
     valid = [r for r in done_map.values() if not r.get("skip")]
     by_sub: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -673,23 +697,34 @@ def _roc_auc(y_true: list[int], y_score: list[float]) -> float:
 async def _run_vlm_concurrent(
     items: list[dict[str, Any]],
     prompt_builder: Callable[[dict[str, Any]], tuple[np.ndarray, str]],
-    vlm_url: str,
+    vlm_urls: list[str] | str,
     vlm_model: str,
     concurrency: int,
     on_batch: Callable[[list[dict[str, Any]]], None] | None = None,
-    batch_size: int = 64,
+    batch_size: int = 128,
     max_tokens: int = 80,
+    workers: int = 12,
 ) -> list[dict[str, Any]]:
+    urls = _as_url_list(vlm_urls)
+    endpoints = [f"{u}/chat/completions" for u in urls]
     sem = asyncio.Semaphore(max(1, concurrency))
-    endpoint = f"{vlm_url.rstrip('/')}/chat/completions"
     results: list[dict[str, Any]] = []
-    pending_buf: list[dict[str, Any]] = []
 
-    async with httpx.AsyncClient(timeout=90.0) as client:
+    def _encode_one(idx_item: tuple[int, dict[str, Any]]) -> tuple[int, dict[str, Any], str, str]:
+        idx, item = idx_item
+        gray, prompt_text = prompt_builder(item)
+        b64, _ = encode_png_b64(gray, max_size=512)
+        return idx, item, b64, prompt_text
 
-        async def _one(item: dict[str, Any]) -> dict[str, Any]:
-            gray, prompt_text = prompt_builder(item)
-            b64, _ = encode_png_b64(gray, max_size=512)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        encoded = list(pool.map(_encode_one, enumerate(items)))
+
+    limits = httpx.Limits(max_connections=max(64, concurrency * 2), max_keepalive_connections=max(32, concurrency))
+    async with httpx.AsyncClient(timeout=90.0, limits=limits) as client:
+
+        async def _one(rec_in: tuple[int, dict[str, Any], str, str]) -> dict[str, Any]:
+            idx, item, b64, prompt_text = rec_in
+            endpoint = endpoints[idx % len(endpoints)]
             payload = {
                 "model": vlm_model,
                 "temperature": 0.0,
@@ -715,27 +750,27 @@ async def _run_vlm_concurrent(
                         return {**item, "raw": txt, "lat": round(time.monotonic() - t0, 3), "err": None}
                     except Exception as exc:
                         last_err = str(exc)
-                        await asyncio.sleep(0.5 * (attempt + 1))
+                        endpoint = endpoints[(idx + attempt + 1) % len(endpoints)]
+                        await asyncio.sleep(0.4 * (attempt + 1))
                 return {**item, "raw": "", "lat": round(time.monotonic() - t0, 3), "err": last_err}
 
-        for off in range(0, len(items), batch_size):
-            chunk = items[off : off + batch_size]
-            out_chunk = await asyncio.gather(*(_one(it) for it in chunk))
+        for off in range(0, len(encoded), batch_size):
+            chunk = encoded[off : off + batch_size]
+            out_chunk = await asyncio.gather(*(_one(x) for x in chunk))
             results.extend(out_chunk)
-            pending_buf.extend(out_chunk)
-            if on_batch and (len(pending_buf) >= batch_size or off + len(chunk) >= len(items)):
-                on_batch(pending_buf)
-                pending_buf = []
+            if on_batch:
+                on_batch(out_chunk)
     return results
 
 
 def eval_long_tailed_wafer(
     data_dir: Path,
     anomaly_dino: AnomalyDINO,
-    vlm_url: str,
+    vlm_urls: list[str] | str,
     vlm_model: str,
     limit: int = 0,
-    concurrency: int = 16,
+    concurrency: int = 24,
+    workers: int = 12,
     tracker: BenchTracker | None = None,
 ) -> dict[str, Any]:
     sem_root = data_dir / "archive" / "SEMdata"
@@ -755,17 +790,21 @@ def eval_long_tailed_wafer(
     t0 = time.monotonic()
     done_map = tracker.load_ckpt(stage) if tracker else {}
     total = len(files)
+    todo = [(cls, p) for cls, p in files if f"{cls}/{p.name}" not in done_map]
+
+    def _load(cp: tuple[str, Path]) -> tuple[str, str, np.ndarray] | None:
+        cls, p = cp
+        gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        return (f"{cls}/{p.name}", cls, gray) if gray is not None else None
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        loaded = [x for x in pool.map(_load, todo) if x is not None]
 
     todo_items: list[dict[str, Any]] = []
-    for cls, p in files:
-        rid = f"{cls}/{p.name}"
-        if rid in done_map:
-            continue
-        gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
-        if gray is None:
-            continue
-        dino_sc = float(anomaly_dino.score(gray).image_score)
-        todo_items.append({"id": rid, "gt": cls, "gray": gray, "dino_score": round(dino_sc, 4)})
+    if loaded:
+        scored = anomaly_dino.score_batch([x[2] for x in loaded], batch_size=32, workers=workers)
+        for (rid, cls, gray), (_, dino_sc) in zip(loaded, scored):
+            todo_items.append({"id": rid, "gt": cls, "gray": gray, "dino_score": round(dino_sc, 4)})
 
     cls_list_str = ", ".join(classes)
 
@@ -804,11 +843,12 @@ def eval_long_tailed_wafer(
             _run_vlm_concurrent(
                 todo_items,
                 _prompt,
-                vlm_url=vlm_url,
+                vlm_urls=vlm_urls,
                 vlm_model=vlm_model,
                 concurrency=concurrency,
                 on_batch=_on_batch,
-                batch_size=64,
+                batch_size=128,
+                workers=workers,
             )
         )
 
@@ -869,7 +909,7 @@ def eval_nffa_vlm(
                 "Classify this real SEM micrograph into MEMS (microfabricated electrodes/structures) "
                 'or PARTICLES (loose powders/nanoparticles/spheres). Respond ONLY with JSON: {"label": "MEMS" or "PARTICLES"}.',
             ),
-            vlm_url=vlm_url,
+            vlm_urls=[vlm_url],
             vlm_model=vlm_model,
             concurrency=8,
             batch_size=30,
@@ -903,19 +943,19 @@ def eval_nffa_vlm(
 
 
 def _decode_img_bytes(raw: bytes) -> np.ndarray | None:
-    buf = np.frombuffer(raw, np.uint8)
-    return cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+    return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
 
 
 def eval_uniem3m(
     data_dir: Path,
-    vlm_url: str,
+    vlm_urls: list[str] | str,
     vlm_model: str,
     limit: int = 0,
-    concurrency: int = 16,
+    concurrency: int = 32,
+    workers: int = 12,
     tracker: BenchTracker | None = None,
 ) -> dict[str, Any]:
-    """Full stream over UniEM-3M parquet shards: CV particle density + VLM attribute check."""
+    """Full parallel stream over UniEM-3M parquet shards: CV stats + dual-GPU VLM attributes."""
     import pyarrow.parquet as pq
 
     shards = sorted((data_dir / "data").glob("*.parquet"))
@@ -944,10 +984,31 @@ def eval_uniem3m(
             "mean_watershed_count": round(float(np.mean([r["ws_count"] for r in rows])) if rows else 0.0, 2),
         }
 
-    global_idx = 0
-    buf: list[dict[str, Any]] = []
+    def _prep_raw(rec: tuple[str, bytes, dict[str, Any]]) -> dict[str, Any] | None:
+        rid, raw_bytes, attr = rec
+        gray = _decode_img_bytes(raw_bytes)
+        if gray is None:
+            return None
+        gt_type = str(attr.get("microscopy_type", "")).upper()
+        gt_type = "TEM" if ("TEM" in gt_type and "SEM" not in gt_type) else "SEM"
+        raw_dens = str(attr.get("particle_density", "")).lower()
+        gt_dens = "high" if "high" in raw_dens else ("low" if "low" in raw_dens else ("medium" if "med" in raw_dens else "other"))
+        ws_cnt = len(segment_particles_watershed(gray))
+        sharp = smoothed_tenengrad(gray.astype(np.uint16) * 257)
+        return {
+            "id": rid,
+            "gray": gray,
+            "gt_type": gt_type,
+            "gt_density": gt_dens,
+            "ws_count": ws_cnt,
+            "sharpness": round(sharp, 1),
+        }
 
-    def _flush_chunk(items_chunk: list[dict[str, Any]]) -> None:
+    def _flush_chunk(raw_items: list[tuple[str, bytes, dict[str, Any]]]) -> None:
+        if not raw_items:
+            return
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            items_chunk = [x for x in pool.map(_prep_raw, raw_items) if x is not None]
         if not items_chunk:
             return
 
@@ -962,10 +1023,11 @@ def eval_uniem3m(
             _run_vlm_concurrent(
                 items_chunk,
                 _prompt,
-                vlm_url=vlm_url,
+                vlm_urls=vlm_urls,
                 vlm_model=vlm_model,
                 concurrency=concurrency,
                 batch_size=len(items_chunk),
+                workers=workers,
             )
         )
         ckpt_recs: list[dict[str, Any]] = []
@@ -1004,6 +1066,8 @@ def eval_uniem3m(
                 partial_report=_summarize(rows),
             )
 
+    global_idx = 0
+    buf: list[tuple[str, bytes, dict[str, Any]]] = []
     for shard in shards:
         if limit > 0 and global_idx >= total:
             break
@@ -1019,32 +1083,10 @@ def eval_uniem3m(
                     break
                 rid = f"{shard.stem}:{rg}:{row_i}"
                 global_idx += 1
-                if rid in done_map:
+                if rid in done_map or not img_dict or not img_dict.get("bytes"):
                     continue
-                if not img_dict or not img_dict.get("bytes"):
-                    continue
-                gray = _decode_img_bytes(img_dict["bytes"])
-                if gray is None:
-                    continue
-                attr = attr or {}
-                gt_type = str(attr.get("microscopy_type", "")).upper()
-                if "TEM" in gt_type and "SEM" not in gt_type:
-                    gt_type = "TEM"
-                else:
-                    gt_type = "SEM"
-                raw_dens = str(attr.get("particle_density", "")).lower()
-                gt_dens = "high" if "high" in raw_dens else ("low" if "low" in raw_dens else ("medium" if "med" in raw_dens else "other"))
-                ws_cnt = len(segment_particles_watershed(gray))
-                sharp = smoothed_tenengrad(gray.astype(np.uint16) * 257)
-                buf.append({
-                    "id": rid,
-                    "gray": gray,
-                    "gt_type": gt_type,
-                    "gt_density": gt_dens,
-                    "ws_count": ws_cnt,
-                    "sharpness": round(sharp, 1),
-                })
-                if len(buf) >= 128:
+                buf.append((rid, img_dict["bytes"], attr or {}))
+                if len(buf) >= 256:
                     _flush_chunk(buf)
                     buf = []
     _flush_chunk(buf)
@@ -1056,20 +1098,20 @@ def eval_uniem3m(
 
 def eval_nffa_full(
     data_dir: Path,
-    vlm_url: str,
+    vlm_urls: list[str] | str,
     vlm_model: str,
     limit: int = 0,
-    concurrency: int = 16,
+    concurrency: int = 32,
+    workers: int = 12,
     tracker: BenchTracker | None = None,
 ) -> dict[str, Any]:
-    """Full 25,537-image 10-class NFFA-Europe parquet evaluation via concurrent VLM."""
+    """Full 25,537-image 10-class NFFA-Europe parquet evaluation via dual-GPU concurrent VLM."""
     import pyarrow.parquet as pq
 
     shards = sorted((data_dir / "data").glob("*.parquet"))
     if not shards:
         return {"dataset": "NFFA-Europe-Full", "status": "no_shards_found"}
 
-    # Discover exact labels from metadata column only (fast)
     label_set: set[str] = set()
     total = 0
     for s in shards:
@@ -1095,7 +1137,6 @@ def eval_nffa_full(
         prec = tp / max(tp + fp, 1)
         rec = tp / max(tp + fn, 1)
         f1 = 2 * prec * rec / max(prec + rec, 1e-9)
-        per_cls = dict(Counter(r["gt"] for r in rows))
         return {
             "dataset": "NFFA-Europe-Full",
             "model": vlm_model,
@@ -1104,13 +1145,19 @@ def eval_nffa_full(
             "particles_precision": round(prec, 4),
             "particles_recall": round(rec, 4),
             "particles_f1": round(f1, 4),
-            "class_counts": per_cls,
+            "class_counts": dict(Counter(r["gt"] for r in rows)),
         }
 
-    global_idx = 0
-    buf: list[dict[str, Any]] = []
+    def _decode_one(rec: tuple[str, str, bytes]) -> dict[str, Any] | None:
+        rid, lbl, raw_b = rec
+        gray = _decode_img_bytes(raw_b)
+        return {"id": rid, "gt": lbl, "gray": gray} if gray is not None else None
 
-    def _flush_chunk(items_chunk: list[dict[str, Any]]) -> None:
+    def _flush_chunk(raw_items: list[tuple[str, str, bytes]]) -> None:
+        if not raw_items:
+            return
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            items_chunk = [x for x in pool.map(_decode_one, raw_items) if x is not None]
         if not items_chunk:
             return
 
@@ -1124,10 +1171,11 @@ def eval_nffa_full(
             _run_vlm_concurrent(
                 items_chunk,
                 _prompt,
-                vlm_url=vlm_url,
+                vlm_urls=vlm_urls,
                 vlm_model=vlm_model,
                 concurrency=concurrency,
                 batch_size=len(items_chunk),
+                workers=workers,
             )
         )
         ckpt_recs: list[dict[str, Any]] = []
@@ -1153,6 +1201,8 @@ def eval_nffa_full(
                 partial_report=_summarize(rows),
             )
 
+    global_idx = 0
+    buf: list[tuple[str, str, bytes]] = []
     for shard in shards:
         if limit > 0 and global_idx >= total:
             break
@@ -1169,15 +1219,10 @@ def eval_nffa_full(
                     break
                 rid = str(fn or f"{shard.stem}:{global_idx}")
                 global_idx += 1
-                if rid in done_map:
+                if rid in done_map or not img_dict or not img_dict.get("bytes"):
                     continue
-                if not img_dict or not img_dict.get("bytes"):
-                    continue
-                gray = _decode_img_bytes(img_dict["bytes"])
-                if gray is None:
-                    continue
-                buf.append({"id": rid, "gt": str(lbl), "gray": gray})
-                if len(buf) >= 128:
+                buf.append((rid, str(lbl), img_dict["bytes"]))
+                if len(buf) >= 256:
                     _flush_chunk(buf)
                     buf = []
     _flush_chunk(buf)
