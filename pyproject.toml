@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sem-agent"
+version = "0.1.0"
+description = "Universal autonomous SEM metrology and defect-hunting agent"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "semtwin",
+    "numpy",
+    "pillow",
+    "pydantic",
+    "httpx",
+    "gymnasium",
+    "opencv-python-headless",
+    "scipy",
+    "scikit-image",
+    "networkx",
+    "python-dotenv",
+    "anthropic",
+    "torch",
+    "torchvision",
+    "timm",
+    "mlx-vlm",
+]
+
+[project.scripts]
+sem-agent = "sem_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

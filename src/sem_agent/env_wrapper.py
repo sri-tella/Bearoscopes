@@ -1,0 +1,294 @@
+"""Safe environment wrapper around semtwin.Session and LocalSEMSession."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import time
+from typing import Any, Callable, TypeVar
+
+import numpy as np
+from semtwin import TwinError
+
+T = TypeVar("T")
+
+
+@dataclass
+class TelemetryRecord:
+    """Tracks resource usage and safety invariants for one episode."""
+
+    start_wall_s: float = field(default_factory=time.monotonic)
+    actions_used: int = 0
+    waits_used: int = 0
+    frames_acquired: int = 0
+    llm_calls: int = 0
+    sim_elapsed_s: float = 0.0
+    touch_alarms_seen: int = 0
+    last_score: float | None = None
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def wall_elapsed_s(self) -> float:
+        return time.monotonic() - self.start_wall_s
+
+
+def patient_call(fn: Callable[[], T], max_tries: int = 8, max_sleep_s: float = 30.0) -> T:
+    """Execute a server call with retry on transient 503 busy/capacity and 429 rate limits."""
+    for attempt in range(max_tries):
+        try:
+            return fn()
+        except TwinError as exc:
+            is_retryable = exc.status == 503 or (exc.status == 429 and exc.retry_after is not None)
+            if attempt >= max_tries - 1 or not is_retryable:
+                raise
+            delay = min(float(exc.retry_after or 2.0), max_sleep_s)
+            time.sleep(max(delay, 0.25))
+    raise RuntimeError("patient_call exhausted retries")
+
+
+def pixel_to_stage_delta(
+    du: float,
+    dv: float,
+    pixel_m: float,
+    srot: float = 0.0,
+    tilt: float = 0.0,
+) -> tuple[float, float]:
+    """Convert image offset (du = u - 512, dv = v - 384) [px] to stage delta (dstageX, dstageY) [m].
+
+    Per /docs: at srot=0 and tilt=0, increasing stageX moves image content right (+u)
+    and increasing stageY moves image content down (+v), so centering (du, dv) requires
+    dstageX = -du * pixel_m, dstageY = -dv * pixel_m.
+    When tilted by `tilt`, image Y is foreshortened by cos(tilt), so stageY move is
+    divided by max(cos(tilt), 0.2). When scan rotation `srot` is nonzero, rotate by -srot.
+    """
+    cos_t = max(abs(math.cos(tilt)), 0.2)
+    dx_img = -du * pixel_m
+    dy_img = (-dv * pixel_m) / cos_t
+    if abs(srot) < 1e-9:
+        return dx_img, dy_img
+    c = math.cos(-srot)
+    s = math.sin(-srot)
+    return dx_img * c - dy_img * s, dx_img * s + dy_img * c
+
+
+class SEMEnvWrapper:
+    """Deterministic safety, clamping, retry, and telemetry wrapper for a SEM session."""
+
+    def __init__(
+        self,
+        session: Any,
+        budget_actions: int = 180,
+        budget_time_s: float = 600.0,
+        safety_fraction: float = 0.85,
+        timing: str = "wall",
+    ) -> None:
+        self.session = session
+        self.budget_actions = int(budget_actions)
+        self.budget_time_s = float(budget_time_s)
+        self.safety_fraction = float(safety_fraction)
+        self.timing = timing
+        self.telemetry = TelemetryRecord()
+
+        self._schema: dict[str, Any] = patient_call(self.session.schema)
+        self._controls_meta: dict[str, dict[str, Any]] = {
+            c["key"]: c for c in self._schema.get("controls", [])
+        }
+        self._allowed_actions: set[str] = set(self._schema.get("actions", []))
+        self._last_controls: dict[str, Any] = patient_call(self.session.get)
+        self._last_readouts: dict[str, Any] = patient_call(self.session.readouts)
+        self._start_sim_t: float = float(self._last_readouts.get("t", 0.0))
+
+    @property
+    def controls_meta(self) -> dict[str, dict[str, Any]]:
+        return self._controls_meta
+
+    @property
+    def allowed_actions(self) -> set[str]:
+        return self._allowed_actions
+
+    def has_control(self, key: str) -> bool:
+        return key in self._controls_meta
+
+    def control_bounds(self, key: str) -> tuple[float, float] | None:
+        meta = self._controls_meta.get(key)
+        if not meta:
+            return None
+        if "min" in meta and "max" in meta:
+            return float(meta["min"]), float(meta["max"])
+        return None
+
+    def budget_exhausted(self) -> bool:
+        """True once 85% (safety_fraction) of actions or counted time budget is consumed."""
+        action_limit = int(self.budget_actions * self.safety_fraction)
+        if self.telemetry.actions_used >= max(action_limit, 1):
+            return True
+        time_limit = self.budget_time_s * self.safety_fraction
+        elapsed = (
+            self.telemetry.sim_elapsed_s
+            if self.timing == "simulated"
+            else self.telemetry.wall_elapsed_s
+        )
+        return elapsed >= time_limit
+
+    def remaining_actions(self) -> int:
+        return max(0, self.budget_actions - self.telemetry.actions_used)
+
+    def _sanitize_controls(self, values: dict[str, Any]) -> dict[str, Any]:
+        clean: dict[str, Any] = {}
+        wd_min = float(self._last_readouts.get("wdMin", 0.003))
+        for k, v in values.items():
+            meta = self._controls_meta.get(k)
+            if meta is None:
+                continue
+            kind = meta.get("kind", "number")
+            if kind == "number":
+                val = float(v)
+                if not math.isfinite(val):
+                    continue
+                if "min" in meta:
+                    val = max(val, float(meta["min"]))
+                if "max" in meta:
+                    val = min(val, float(meta["max"]))
+                if k == "wd":
+                    val = max(val, wd_min + 0.0005)
+                clean[k] = val
+            elif kind == "int":
+                val_i = int(round(float(v)))
+                if "min" in meta:
+                    val_i = max(val_i, int(meta["min"]))
+                if "max" in meta:
+                    val_i = min(val_i, int(meta["max"]))
+                clean[k] = val_i
+            elif kind == "bool":
+                clean[k] = bool(v)
+            elif kind == "select":
+                opts = meta.get("options", [])
+                if str(v) in opts:
+                    clean[k] = str(v)
+        return clean
+
+    def get(self) -> dict[str, Any]:
+        self._last_controls = patient_call(self.session.get)
+        return self._last_controls
+
+    def readouts(self) -> dict[str, Any]:
+        self._last_readouts = patient_call(self.session.readouts)
+        if self._last_readouts.get("touchAlarm"):
+            self.telemetry.touch_alarms_seen += 1
+        self.telemetry.sim_elapsed_s = max(
+            0.0, float(self._last_readouts.get("t", 0.0)) - self._start_sim_t
+        )
+        return self._last_readouts
+
+    def state(self) -> dict[str, Any]:
+        st = patient_call(self.session.state)
+        self._last_controls = st.get("controls", self._last_controls)
+        self._last_readouts = st.get("readouts", self._last_readouts)
+        return st
+
+    def set(self, **values: Any) -> dict[str, Any]:
+        """Clamp and filter controls, then apply via batched session.set."""
+        sanitized = self._sanitize_controls(values)
+        if not sanitized:
+            return {"ok": True, "applied": {}, "errors": {}}
+        try:
+            res = patient_call(lambda: self.session.set(**sanitized))
+        except TwinError as exc:
+            if exc.status == 422 and isinstance(exc.detail, dict) and "applied" in exc.detail:
+                res = exc.detail
+            else:
+                raise
+        self.telemetry.actions_used += 1
+        if isinstance(res, dict) and isinstance(res.get("applied"), dict):
+            self._last_controls.update(res["applied"])
+        else:
+            self._last_controls.update(sanitized)
+        return res
+
+    def act(self, name: str) -> dict[str, Any]:
+        """Execute an allowed instrument action."""
+        if name not in self._allowed_actions:
+            raise TwinError(422, f"action '{name}' not in session schema", code="unknown_action")
+        res = patient_call(lambda: self.session.act(name))
+        self.telemetry.actions_used += 1
+        return res
+
+    def wait(self, seconds: float) -> dict[str, Any]:
+        """Advance simulated clock (does not consume action budget)."""
+        sec = max(0.001, min(float(seconds), 60.0))
+        res = patient_call(lambda: self.session.wait(sec))
+        self.telemetry.waits_used += 1
+        if isinstance(res, dict):
+            if "readouts" in res:
+                self._last_readouts = res["readouts"]
+            if "controls" in res:
+                self._last_controls = res["controls"]
+        self.telemetry.sim_elapsed_s = max(
+            0.0, float(self._last_readouts.get("t", 0.0)) - self._start_sim_t
+        )
+        return res
+
+    def acquire(self, margin: float = 0.05) -> tuple[np.ndarray, dict[str, Any]]:
+        """Wait for one full frame and return (uint16 (768, 1024), readouts)."""
+        img, ro = patient_call(lambda: self.session.acquire(margin=margin))
+        self.telemetry.frames_acquired += 1
+        self._last_readouts = ro
+        if ro.get("touchAlarm"):
+            self.telemetry.touch_alarms_seen += 1
+        self.telemetry.sim_elapsed_s = max(
+            0.0, float(ro.get("t", 0.0)) - self._start_sim_t
+        )
+        return np.asarray(img, dtype=np.uint16), ro
+
+    def acquire_fast(
+        self,
+        res: str = "256x192",
+        dwell: float = 3e-7,
+        **extra_controls: Any,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Batch fast scan settings (if changed) and acquire one frame."""
+        desired: dict[str, Any] = {"res": res, "dwell": dwell, **extra_controls}
+        to_set = {
+            k: v
+            for k, v in desired.items()
+            if k in self._controls_meta and self._last_controls.get(k) != v
+        }
+        if to_set:
+            self.set(**to_set)
+        return self.acquire()
+
+    def acquire_hq(
+        self,
+        res: str = "1024x768",
+        dwell: float = 1.5e-6,
+        **extra_controls: Any,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Batch high-quality scan settings (if changed) and acquire one frame."""
+        desired: dict[str, Any] = {"res": res, "dwell": dwell, **extra_controls}
+        to_set = {
+            k: v
+            for k, v in desired.items()
+            if k in self._controls_meta and self._last_controls.get(k) != v
+        }
+        if to_set:
+            self.set(**to_set)
+        return self.acquire()
+
+    def move_stage_by_pixel(self, u: float, v: float, ro: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Center pixel (u, v) in the 1024x768 frame by shifting stageX/stageY."""
+        ro = ro or self._last_readouts
+        pixel_m = float(ro["pixel"])
+        srot = float(self._last_controls.get("srot", 0.0))
+        tilt = float(ro.get("stage", {}).get("tilt", self._last_controls.get("tilt", 0.0)))
+        dx, dy = pixel_to_stage_delta(u - 512.0, v - 384.0, pixel_m, srot=srot, tilt=tilt)
+        cur_x = float(ro.get("stage", {}).get("x", self._last_controls.get("stageX", 0.0)))
+        cur_y = float(ro.get("stage", {}).get("y", self._last_controls.get("stageY", 0.0)))
+        return self.set(stageX=cur_x + dx, stageY=cur_y + dy)
+
+    def submit(self, **answer: Any) -> dict[str, Any]:
+        """Submit answer for a scored run."""
+        res = patient_call(lambda: self.session.submit(**answer))
+        self.telemetry.actions_used += 1
+        if isinstance(res, dict) and "score" in res:
+            self.telemetry.last_score = float(res["score"])
+        return res

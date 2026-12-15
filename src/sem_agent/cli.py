@@ -1,0 +1,222 @@
+"""CLI entrypoint for Universal SEM Agent (`uv run sem-agent ...`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from typing import Any
+
+from semtwin import Client, TwinError
+
+from sem_agent.agent import UniversalSEMAgent
+from sem_agent.config import AgentConfig, EnvSecrets
+from sem_agent.sim.local_sem import LocalSEMSession, build_benchmark_suite
+from sem_agent.task_spec import parse_task_deterministic
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    sec = EnvSecrets.from_env()
+    if not sec.semtwin_url or not sec.semtwin_key:
+        print("SEMTWIN_URL and SEMTWIN_KEY must be set in .env", file=sys.stderr)
+        return 1
+    info = Client.info(sec.semtwin_url)
+    c = Client(sec.semtwin_url, sec.semtwin_key)
+    try:
+        me = c.me()
+        chs = c.challenges()
+    finally:
+        c.close()
+    print(f"Server: {info['name']} v{info['version']}")
+    print(f"Team/Operator: {me['team']} / {me['operator']} (competition={me['competition']['slug']})")
+    print(f"Challenges ({len(chs)}):")
+    for ch in chs:
+        b = ch["budget"]
+        print(f"  - {ch['id']:26s} | {ch['specimen']:10s} | {ch['answer']:7s} | status={ch['status']} | attempts={b['attempts']}")
+    return 0
+
+
+def _cmd_benchmark_local(args: argparse.Namespace) -> int:
+    cfg = AgentConfig(
+        llm_backend=args.llm,
+        use_dinov2=not args.no_dino,
+        verbose=args.verbose,
+    )
+    agent = UniversalSEMAgent(config=cfg)
+    tasks = build_benchmark_suite(seed=args.seed)
+    if args.limit and args.limit > 0:
+        tasks = tasks[: args.limit]
+
+    passed = 0
+    total_score = 0.0
+    print(f"{'Challenge':26s} | {'Specimen':9s} | {'Result':7s} | {'RelErr/Dist':12s} | {'Acts':4s} | {'Wall(s)':7s} | {'Score':7s}")
+    print("-" * 92)
+    for t in tasks:
+        sess = LocalSEMSession(
+            specimen=t.specimen,
+            seed=t.seed,
+            challenge=t.challenge,
+            truth=t.truth,
+        )
+        res = agent.solve(sess, t.challenge, dry_run=False)
+        ok = bool(res.submission_reply.get("correct"))
+        score = float(res.submission_reply.get("score", 0.0))
+        if ok:
+            passed += 1
+        total_score += score
+
+        if t.challenge["answer"] == "measure":
+            err = abs(float(res.answer["value"]) - float(t.truth["value"])) / max(abs(float(t.truth["value"])), 1e-18)
+            err_str = f"{err * 100:.2f}%"
+        else:
+            import math
+            err = math.hypot(float(res.answer["x"]) - float(t.truth["x"]), float(res.answer["y"]) - float(t.truth["y"]))
+            err_str = f"{err * 1e6:.2f} um"
+
+        status_str = "PASS" if ok else "FAIL"
+        print(
+            f"{t.challenge['id']:26s} | {t.specimen:9s} | {status_str:7s} | {err_str:12s} | "
+            f"{res.actions_used:4d} | {res.wall_elapsed_s:7.2f} | {score:7.1f}"
+        )
+
+    print("-" * 92)
+    print(f"Passed: {passed}/{len(tasks)} | Total Score: {total_score:.1f} | LLM Calls: {agent.vlm.calls_used}")
+    return 0 if passed == len(tasks) else 1
+
+
+def _cmd_test_sandbox(args: argparse.Namespace) -> int:
+    sec = EnvSecrets.from_env()
+    if not sec.semtwin_url or not sec.semtwin_key:
+        print("SEMTWIN_URL and SEMTWIN_KEY must be set in .env", file=sys.stderr)
+        return 1
+    c = Client(sec.semtwin_url, sec.semtwin_key)
+    sess = None
+    try:
+        for i in range(6):
+            try:
+                sess = c.session(specimen=args.specimen, seed=args.seed)
+                break
+            except TwinError as e:
+                if e.status in (429, 503):
+                    time.sleep(min(float(e.retry_after or 5.0), 15.0))
+                else:
+                    raise
+        if sess is None:
+            print("Remote sandbox server busy (503) after retries.")
+            return 2
+
+        dummy_challenge = {
+            "id": f"sandbox-{args.specimen}",
+            "brief": f"Sandbox dry-run alignment and metrology check on {args.specimen}.",
+            "specimen": args.specimen,
+            "answer": "measure",
+            "answer_format": {"type": "measure", "tolerance": 0.05, "tolerance_unit": "relative"},
+            "budget": {"time": 300.0, "actions": 120, "attempts": 1},
+            "timing": "wall",
+        }
+        cfg = AgentConfig(llm_backend=args.llm, use_dinov2=not args.no_dino)
+        agent = UniversalSEMAgent(config=cfg, secrets=sec)
+        res = agent.solve(sess, dummy_challenge, dry_run=True)
+        print(json.dumps({
+            "challenge_id": res.challenge_id,
+            "actions_used": res.actions_used,
+            "frames_acquired": res.frames_acquired,
+            "wall_elapsed_s": round(res.wall_elapsed_s, 2),
+            "touch_alarms": res.touch_alarms,
+            "answer_dry_run": res.answer,
+        }, indent=2))
+        return 0
+    finally:
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        c.close()
+
+
+def _cmd_run_challenge(args: argparse.Namespace) -> int:
+    if not args.i_understand_one_attempt:
+        print(
+            "Refusing to run scored 1-attempt challenge without --i-understand-one-attempt.",
+            file=sys.stderr,
+        )
+        return 2
+    sec = EnvSecrets.from_env()
+    c = Client(sec.semtwin_url, sec.semtwin_key)
+    try:
+        ch_desc = c.challenge(args.challenge_id)
+        sess = c.start(args.challenge_id)
+        cfg = AgentConfig(llm_backend=args.llm)
+        agent = UniversalSEMAgent(config=cfg, secrets=sec)
+        res = agent.solve(sess, ch_desc, dry_run=args.dry_run)
+        print(json.dumps({
+            "challenge_id": res.challenge_id,
+            "answer": res.answer,
+            "submission": res.submission_reply,
+            "actions_used": res.actions_used,
+            "wall_elapsed_s": round(res.wall_elapsed_s, 2),
+        }, indent=2))
+        return 0
+    finally:
+        c.close()
+
+
+def _cmd_register_3_2(args: argparse.Namespace) -> int:
+    sec = EnvSecrets.from_env()
+    if not sec.semtwin_url or not sec.invite_code_3_2:
+        print("SEMTWIN_URL and invite_code_3_2 must be set in .env", file=sys.stderr)
+        return 1
+    reg = Client.register(sec.semtwin_url, args.team, args.operator, invite=sec.invite_code_3_2, kind="agent")
+    print(f"Registered operator '{args.operator}' in team '{args.team}' for Challenge 3.2.")
+    print("Store the returned key safely in a password manager / env var (not printed to logs).")
+    _ = reg
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="sem-agent", description="Universal SEM Autonomous Agent CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_insp = sub.add_parser("inspect", help="Read-only inspection of remote server & challenges")
+    p_insp.set_defaults(func=_cmd_inspect)
+
+    p_bm = sub.add_parser("benchmark-local", help="Run offline physics benchmark (16 metrology + 4 defect hunt)")
+    p_bm.add_argument("--llm", choices=["rule", "mlx", "kodiak", "claude"], default="rule")
+    p_bm.add_argument("--seed", type=int, default=101)
+    p_bm.add_argument("--limit", type=int, default=0)
+    p_bm.add_argument("--no-dino", action="store_true")
+    p_bm.add_argument("--verbose", action="store_true")
+    p_bm.set_defaults(func=_cmd_benchmark_local)
+
+    p_sb = sub.add_parser("test-sandbox", help="Run dry-run test against unscored remote sandbox")
+    p_sb.add_argument("--specimen", default="mems")
+    p_sb.add_argument("--seed", type=int, default=7)
+    p_sb.add_argument("--llm", choices=["rule", "mlx", "kodiak", "claude"], default="rule")
+    p_sb.add_argument("--no-dino", action="store_true")
+    p_sb.set_defaults(func=_cmd_test_sandbox)
+
+    p_rc = sub.add_parser("run-challenge", help="Run a scored challenge (1-attempt guard required)")
+    p_rc.add_argument("challenge_id")
+    p_rc.add_argument("--llm", choices=["rule", "mlx", "kodiak", "claude"], default="claude")
+    p_rc.add_argument("--dry-run", action="store_true")
+    p_rc.add_argument("--i-understand-one-attempt", action="store_true")
+    p_rc.set_defaults(func=_cmd_run_challenge)
+
+    p_reg = sub.add_parser("register-3-2", help="Register Challenge 3.2 operator with invite_code_3_2")
+    p_reg.add_argument("--team", required=True)
+    p_reg.add_argument("--operator", required=True)
+    p_reg.set_defaults(func=_cmd_register_3_2)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

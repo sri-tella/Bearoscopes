@@ -1,0 +1,492 @@
+"""Unified Universal SEM Agent supporting Challenge 3.3 (metrology) and 3.2 (defect hunt)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from sem_agent.alignment import MicroscopeAligner, smoothed_tenengrad
+from sem_agent.config import AgentConfig, EnvSecrets
+from sem_agent.env_wrapper import SEMEnvWrapper
+from sem_agent.llm import create_vision_llm
+from sem_agent.llm.base import VisionLLM
+from sem_agent.navigation import StageMap, center_pixel, spiral_tiles
+from sem_agent.perception.anomaly_dino import AnomalyDINO
+from sem_agent.perception.defect_detectors import DefectDetection, run_defect_detector
+from sem_agent.perception.metrology import MetrologyResult, run_metrology
+from sem_agent.task_spec import TaskKind, TaskSpec
+
+
+@dataclass
+class SolveResult:
+    """Outcome of a single episode."""
+
+    challenge_id: str
+    task_kind: str
+    answer: dict[str, Any]
+    submission_reply: dict[str, Any]
+    confidence: float
+    actions_used: int
+    frames_acquired: int
+    wall_elapsed_s: float
+    sim_elapsed_s: float
+    touch_alarms: int
+    llm_calls: int
+    llm_cost_usd: float
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+
+
+def _target_metrology_mag(kind: TaskKind) -> float:
+    return {
+        TaskKind.MEMS_ELECTRODE_WIDTH: 3200.0,
+        TaskKind.MEMS_ELECTRODE_PITCH: 2000.0,
+        TaskKind.MEMS_ELECTRODE_GAP: 3200.0,
+        TaskKind.MEMS_ELECTRODE_HEIGHT: 1600.0,
+        TaskKind.PIC_GRATING_PITCH: 5500.0,
+        TaskKind.PIC_GRATING_DUTY: 5500.0,
+        TaskKind.PIC_SPIRAL_PITCH: 3200.0,
+        TaskKind.PIC_CLADDING_RATIO: 1800.0,
+        TaskKind.ASIC_BOND_PAD: 1200.0,
+        TaskKind.ASIC_M1_WIDTH: 750.0,
+        TaskKind.ASIC_M2_WIDTH: 750.0,
+        TaskKind.ASIC_M3_WIDTH: 750.0,
+        TaskKind.ASIC_M4_WIDTH: 750.0,
+        TaskKind.LENS_DIAMETER: 1100.0,
+        TaskKind.LENS_LATTICE_PERIOD: 6500.0,
+        TaskKind.LENS_PILLAR_DIAMETER: 11000.0,
+    }.get(kind, 2500.0)
+
+
+def _to_u8(img_u16: np.ndarray) -> np.ndarray:
+    arr = img_u16.astype(np.float32)
+    lo, hi = np.percentile(arr, (0.5, 99.5))
+    return np.clip((arr - lo) * 255.0 / max(hi - lo, 1.0), 0, 255).astype(np.uint8)
+
+
+def _locate_landmark_overview(img_u16: np.ndarray, spec: TaskSpec) -> tuple[float, float, float]:
+    """Locate target landmark (u_px, v_px, confidence) in a wide overview frame."""
+    u8 = _to_u8(img_u16)
+    h, w = u8.shape
+    f = u8.astype(np.float32) / 255.0
+    gx = np.abs(cv2.Sobel(f, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(f, cv2.CV_32F, 0, 1, ksize=3))
+
+    if spec.specimen == "soimems":
+        # Comb fingers have strong horizontal gradient (vertical edges)
+        energy = cv2.GaussianBlur(gx, (0, 0), 15.0)
+        if spec.task_kind == TaskKind.MEMS_ELECTRODE_HEIGHT:
+            # Shift slightly toward bottom finger tips where tilted sidewall projects cleanly
+            ys, xs = np.where(energy > 0.7 * float(np.max(energy)))
+            if len(xs) > 10:
+                return float(np.mean(xs)), float(np.percentile(ys, 88)), 0.90
+        py, px = np.unravel_index(int(np.argmax(energy)), energy.shape)
+        return float(px), float(py), 0.90
+
+    if spec.specimen == "photonic":
+        if spec.task_kind in (TaskKind.PIC_GRATING_PITCH, TaskKind.PIC_GRATING_DUTY):
+            # High-frequency periodic vertical grating -> highest local Sobel X energy
+            hp = cv2.GaussianBlur(gx, (0, 0), 12.0)
+            # Suppress center spiral if weak/smooth, favor crisp high-freq grating
+            py, px = np.unravel_index(int(np.argmax(hp)), hp.shape)
+            return float(px), float(py), 0.88
+        if spec.task_kind == TaskKind.PIC_SPIRAL_PITCH:
+            # Spiral waveguide has smooth oscillatory contrast without sharp solid block edges
+            # Segment active photonic regions and pick the smooth oscillatory region (high DoG / low gy-step)
+            env_map = cv2.GaussianBlur(gx + gy, (0, 0), 16.0)
+            _, bw_reg = cv2.threshold(
+                np.clip(env_map / max(float(np.max(env_map)), 1e-6) * 255.0, 0, 255).astype(np.uint8),
+                50, 255, cv2.THRESH_BINARY,
+            )
+            n_l, _, st_l, ct_l = cv2.connectedComponentsWithStats(bw_reg)
+            best_pt = (w / 2.0, h / 2.0)
+            best_sc = -1.0
+            bp = np.abs(cv2.GaussianBlur(f, (0, 0), 1.5) - cv2.GaussianBlur(f, (0, 0), 8.0))
+            for lbl in range(1, n_l):
+                x0, y0, bwx, bwy, area = st_l[lbl]
+                if area < 400:
+                    continue
+                patch_bp = float(np.mean(bp[y0 : y0 + bwy, x0 : x0 + bwx]))
+                patch_gy = float(np.mean(gy[y0 : y0 + bwy, x0 : x0 + bwx]))
+                # Favor mid-band oscillatory region over solid cladding blocks or ultra-sharp grating
+                # Wait: grating has very high gx, cladding has high gy; spiral has moderate smooth contrast
+                patch_gx = float(np.mean(gx[y0 : y0 + bwy, x0 : x0 + bwx]))
+                sc = patch_bp / (0.01 + patch_gy + 0.35 * patch_gx)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_pt = (float(ct_l[lbl][0]), float(ct_l[lbl][1]))
+            return best_pt[0], best_pt[1], 0.85
+        if spec.task_kind == TaskKind.PIC_CLADDING_RATIO:
+            # Find isolated block pair (cladding window) away from grating and spiral
+            gy_s = cv2.GaussianBlur(gy, (0, 0), 14.0)
+            gx_s = cv2.GaussianBlur(gx, (0, 0), 14.0)
+            score_map = gy_s - 0.65 * gx_s
+            py, px = np.unravel_index(int(np.argmax(score_map)), score_map.shape)
+            # Snap vertically near middle of block structures and horizontally to centroid of local gy region
+            _, bw_gy = cv2.threshold(
+                np.clip(score_map / max(float(np.max(score_map)), 1e-6) * 255.0, 0, 255).astype(np.uint8),
+                120, 255, cv2.THRESH_BINARY,
+            )
+            n_l, _, st_l, ct_l = cv2.connectedComponentsWithStats(bw_gy)
+            if n_l > 1:
+                # Pick largest connected gy block cluster
+                best_l = 1 + int(np.argmax(st_l[1:, cv2.CC_STAT_AREA]))
+                return float(ct_l[best_l][0]), float(ct_l[best_l][1]), 0.86
+            return float(px), float(py), 0.78
+
+    if spec.specimen == "asic":
+        _, bw = cv2.threshold(u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        bw_closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        n_lbl, _, stats, centroids = cv2.connectedComponentsWithStats(bw_closed)
+        best_pad = None
+        best_pad_area = 0
+        for lbl in range(1, n_lbl):
+            x, y, bw_x, bw_y, area = stats[lbl]
+            aspect = min(bw_x, bw_y) / max(bw_x, bw_y, 1)
+            if area > best_pad_area and aspect > 0.75 and bw_x > 40:
+                best_pad_area = int(area)
+                best_pad = (float(centroids[lbl][0]), float(centroids[lbl][1]), int(x), int(y), int(x + bw_x), int(y + bw_y))
+
+        if spec.task_kind == TaskKind.ASIC_BOND_PAD and best_pad is not None:
+            return best_pad[0], best_pad[1], 0.92
+        if spec.task_kind in (
+            TaskKind.ASIC_M1_WIDTH,
+            TaskKind.ASIC_M2_WIDTH,
+            TaskKind.ASIC_M3_WIDTH,
+            TaskKind.ASIC_M4_WIDTH,
+        ):
+            # Mask out the big square bond pad and find the center of ALL vertical track bands
+            gx_masked = gx.copy()
+            if best_pad is not None:
+                _, _, x0, y0, x1, y1 = best_pad
+                gx_masked[max(0, y0 - 20) : min(h, y1 + 20), max(0, x0 - 20) : min(w, x1 + 20)] = 0.0
+            gx_s = cv2.GaussianBlur(gx_masked, (0, 0), 28.0)
+            # Centroid of active band envelope (rather than single peak!) centers M1..M4 evenly
+            band_mask = gx_s > 0.45 * float(np.max(gx_s))
+            ys_b, xs_b = np.where(band_mask)
+            if len(xs_b) > 20:
+                return float(np.mean(xs_b)), float(np.mean(ys_b)), 0.90
+            py, px = np.unravel_index(int(np.argmax(gx_s)), gx_s.shape)
+            return float(px), float(py), 0.85
+
+    if spec.specimen == "metalens":
+        # Find circular metalens via texture envelope + circularity
+        grad_env = cv2.GaussianBlur(np.hypot(gx, gy), (0, 0), 6.0)
+        u8_env = np.clip(grad_env / max(float(np.max(grad_env)), 1e-6) * 255.0, 0, 255).astype(np.uint8)
+        _, mask = cv2.threshold(u8_env, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        n_lbl, _, stats, centroids = cv2.connectedComponentsWithStats(mask)
+
+        lens_cand = None
+        best_circ_score = -1.0
+        other_cands: list[tuple[float, float, float]] = []
+        for lbl in range(1, n_lbl):
+            x, y, bw_x, bw_y, area = stats[lbl]
+            if area < 400:
+                continue
+            cx, cy = float(centroids[lbl][0]), float(centroids[lbl][1])
+            other_cands.append((cx, cy, float(area)))
+            # Measure radial fill fraction vs circle
+            aspect = min(bw_x, bw_y) / max(bw_x, bw_y, 1)
+            fill = area / max(float(bw_x * bw_y), 1.0)
+            # Circle fill ~ pi/4 = 0.785; square fill ~ 1.0
+            circ_score = aspect * area * (1.0 - abs(fill - 0.785))
+            if circ_score > best_circ_score:
+                best_circ_score = circ_score
+                lens_cand = (cx, cy, int(x), int(y), int(x + bw_x), int(y + bw_y))
+
+        if spec.task_kind == TaskKind.LENS_DIAMETER and lens_cand is not None:
+            return lens_cand[0], lens_cand[1], 0.92
+        if spec.task_kind in (TaskKind.LENS_LATTICE_PERIOD, TaskKind.LENS_PILLAR_DIAMETER) and lens_cand is not None:
+            # Pick the uniform test lattice beside the metalens (away from lens_cand)
+            lx, ly = lens_cand[0], lens_cand[1]
+            non_lens = [c for c in other_cands if math.hypot(c[0] - lx, c[1] - ly) > 80.0]
+            if non_lens:
+                best_lat = max(non_lens, key=lambda c: c[2])
+                return best_lat[0], best_lat[1], 0.90
+
+    return w / 2.0, h / 2.0, 0.45
+
+
+class UniversalSEMAgent:
+    """Hybrid hierarchical autonomous SEM agent for metrology and defect hunting."""
+
+    def __init__(self, config: AgentConfig | None = None, secrets: EnvSecrets | None = None) -> None:
+        self.config = config or AgentConfig()
+        self.secrets = secrets or EnvSecrets.from_env()
+        self.aligner = MicroscopeAligner()
+        self.vlm: VisionLLM = create_vision_llm(self.config, self.secrets)
+        self.anomaly_dino: AnomalyDINO | None = None
+
+    def _get_dino(self) -> AnomalyDINO:
+        if self.anomaly_dino is None:
+            self.anomaly_dino = AnomalyDINO(use_dinov2=self.config.use_dinov2)
+        return self.anomaly_dino
+
+    def _save_run_artifacts(
+        self,
+        cid: str,
+        annotated_rgb: np.ndarray,
+        summary: dict[str, Any],
+    ) -> Path:
+        out_dir = self.config.save_telemetry_dir / (cid or "sandbox")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out_dir / "result_overlay.png"), cv2.cvtColor(annotated_rgb, cv2.COLOR_RGB2BGR))
+        (out_dir / "telemetry.json").write_text(json.dumps(summary, indent=2))
+        return out_dir
+
+    def solve(
+        self,
+        session: Any,
+        challenge_desc: dict[str, Any],
+        dry_run: bool = False,
+    ) -> SolveResult:
+        """Run end-to-end alignment, navigation, perception, verification, and optional submit."""
+        spec = self.vlm.parse_task(challenge_desc)
+        budget = challenge_desc.get("budget", {})
+        env = SEMEnvWrapper(
+            session,
+            budget_actions=int(budget.get("actions", self.config.max_actions_default) or self.config.max_actions_default),
+            budget_time_s=float(budget.get("time", self.config.max_time_default_s) or self.config.max_time_default_s),
+            safety_fraction=self.config.budget_safety_fraction,
+            timing=str(challenge_desc.get("timing", "wall")),
+        )
+
+        # Step 1: Deterministic 4-phase microscope alignment
+        overview_mag = 300.0
+        align_rep = self.aligner.align(env, spec, preserve_stage=False, overview_mag=overview_mag)
+        stage_map = StageMap()
+
+        if spec.track == "defect_hunt":
+            return self._solve_defect_hunt(env, spec, align_rep, stage_map, dry_run=dry_run)
+        return self._solve_metrology(env, spec, align_rep, stage_map, dry_run=dry_run)
+
+    def _solve_metrology(
+        self,
+        env: SEMEnvWrapper,
+        spec: TaskSpec,
+        align_rep: Any,
+        stage_map: StageMap,
+        dry_run: bool = False,
+    ) -> SolveResult:
+        # Acquire wide overview frame
+        img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=5e-7)
+        stage_map.record(ro_ov, sharpness=smoothed_tenengrad(img_ov))
+
+        u_roi, v_roi, roi_conf = _locate_landmark_overview(img_ov, spec)
+        if self.config.llm_backend != "rule" and roi_conf < 0.85 and self.vlm.can_call():
+            vlm_roi = self.vlm.locate_roi(_to_u8(img_ov), spec, {"mag": ro_ov.get("mag")})
+            if vlm_roi.found and vlm_roi.confidence >= roi_conf:
+                u_roi, v_roi, roi_conf = vlm_roi.u_px, vlm_roi.v_px, vlm_roi.confidence
+
+        # Slew to ROI center and zoom to metrology magnification
+        center_pixel(env, u_roi, v_roi, ro=ro_ov)
+        target_mag = _target_metrology_mag(spec.task_kind)
+        env.set(mag=target_mag)
+
+        # Micro-autofocus + Auto-BC refinement at high mag
+        if not env.budget_exhausted():
+            self.aligner.micro_autofocus(env, refine_stig=True)
+            self.aligner.auto_brightness_contrast(env, max_iters=1)
+
+        # Acquire high-SNR full-resolution image for precision metrology
+        img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+        tilt_rad = float(ro_hq.get("stage", {}).get("tilt", 0.0))
+        res: MetrologyResult = run_metrology(spec.task_kind, img_hq, float(ro_hq["pixel"]), tilt_rad=tilt_rad)
+
+        # For ASIC M1..M4: band identification ran at mag=1000 (all 4 bands in view).
+        # If tracks are narrow (<20 px), slew to the chosen band and zoom 2.8x for subpixel precision!
+        if spec.task_kind in (
+            TaskKind.ASIC_M1_WIDTH,
+            TaskKind.ASIC_M2_WIDTH,
+            TaskKind.ASIC_M3_WIDTH,
+            TaskKind.ASIC_M4_WIDTH,
+        ) and res.diagnostics.get("val_px", 0.0) < 22.0 and not env.budget_exhausted():
+            band_idx = {
+                TaskKind.ASIC_M1_WIDTH: 1,
+                TaskKind.ASIC_M2_WIDTH: 2,
+                TaskKind.ASIC_M3_WIDTH: 3,
+                TaskKind.ASIC_M4_WIDTH: 4,
+            }[spec.task_kind]
+            # Locate center of the selected band from current measurement and zoom onto it
+            band_u = res.diagnostics.get("band_u_px")
+            if band_u is not None:
+                center_pixel(env, float(band_u), 384.0, ro=ro_hq)
+                env.set(mag=3000.0)
+                self.aligner.micro_autofocus(env, refine_stig=False)
+                img_zoom, ro_zoom = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+                # Measure single-band track width directly at high mag
+                from sem_agent.perception.metrology import measure_grating, _to_norm, _find_subpixel_edges, _pair_alternating_edges
+                norm_z = _to_norm(img_zoom)
+                prof_z = norm_z[256:512, :].mean(axis=0)
+                rz, fz = _find_subpixel_edges(prof_z, min_prominence_frac=0.18, min_distance=6)
+                bz, _ = _pair_alternating_edges(rz, fz)
+                wz = [b[1] - b[0] for b in bz if (b[1] - b[0]) >= 6.0]
+                if wz:
+                    res.value = float(np.median(wz)) * float(ro_zoom["pixel"])
+                    res.diagnostics["zoom_widths_px"] = wz
+                    res.diagnostics["zoom_val_m"] = res.value
+
+        # Optional VLM verification when non-rule backend is active
+        if self.config.llm_backend != "rule" and self.vlm.can_call():
+            ver = self.vlm.verify_result(
+                res.annotated_rgb,
+                spec,
+                {"value": res.value, "unit": res.unit, "confidence": res.confidence},
+            )
+            res.diagnostics["vlm_verification"] = ver.model_dump()
+
+        answer = {"value": float(res.value)}
+        sub_reply: dict[str, Any] = {"dry_run": True}
+        if not dry_run:
+            sub_reply = env.submit(**answer)
+
+        summary = {
+            "challenge_id": spec.challenge_id,
+            "task_kind": spec.task_kind.value,
+            "answer": answer,
+            "submission": sub_reply,
+            "confidence": res.confidence,
+            "alignment": {
+                "actions": align_rep.actions_spent,
+                "gun_transmission": align_rep.gun_transmission,
+                "ap_wobble_px": align_rep.ap_wobble_px,
+                "sc_shift_px": align_rep.sc_shift_px,
+            },
+            "actions_used": env.telemetry.actions_used,
+            "frames_acquired": env.telemetry.frames_acquired,
+            "wall_elapsed_s": env.telemetry.wall_elapsed_s,
+            "sim_elapsed_s": env.telemetry.sim_elapsed_s,
+            "touch_alarms": env.telemetry.touch_alarms_seen,
+            "llm_calls": self.vlm.calls_used,
+            "llm_cost_usd": self.vlm.estimated_cost_usd,
+            "diagnostics": res.diagnostics,
+        }
+        self._save_run_artifacts(spec.challenge_id, res.annotated_rgb, summary)
+
+        return SolveResult(
+            challenge_id=spec.challenge_id,
+            task_kind=spec.task_kind.value,
+            answer=answer,
+            submission_reply=sub_reply,
+            confidence=res.confidence,
+            actions_used=env.telemetry.actions_used,
+            frames_acquired=env.telemetry.frames_acquired,
+            wall_elapsed_s=env.telemetry.wall_elapsed_s,
+            sim_elapsed_s=env.telemetry.sim_elapsed_s,
+            touch_alarms=env.telemetry.touch_alarms_seen,
+            llm_calls=self.vlm.calls_used,
+            llm_cost_usd=self.vlm.estimated_cost_usd,
+            diagnostics=res.diagnostics,
+        )
+
+    def _solve_defect_hunt(
+        self,
+        env: SEMEnvWrapper,
+        spec: TaskSpec,
+        align_rep: Any,
+        stage_map: StageMap,
+        dry_run: bool = False,
+    ) -> SolveResult:
+        dino = self._get_dino()
+        img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=5e-7)
+        stage_map.record(ro_ov, sharpness=smoothed_tenengrad(img_ov))
+
+        det: DefectDetection = run_defect_detector(
+            spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino
+        )
+
+        # If first overview frame yields low confidence, sweep compact spiral tiles
+        if (not det.found or det.confidence < 0.5) and not env.budget_exhausted():
+            tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)
+            ref_tiles: list[np.ndarray] = [img_ov]
+            best_det = det
+            best_ro = ro_ov
+            for tx, ty in tiles[1:5]:
+                if env.budget_exhausted():
+                    break
+                env.set(stageX=tx, stageY=ty)
+                im_t, ro_t = env.acquire_fast(res="512x384", dwell=4e-7)
+                ref_tiles.append(im_t)
+                cand = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino)
+                if cand.found and cand.confidence > best_det.confidence:
+                    best_det, best_ro = cand, ro_t
+            det, ro_ov = best_det, best_ro
+
+        if not det.found and self.config.llm_backend != "rule" and self.vlm.can_call():
+            vlm_roi = self.vlm.locate_roi(_to_u8(img_ov), spec, {"mag": ro_ov.get("mag")})
+            if vlm_roi.found:
+                det.found = True
+                det.u_px = vlm_roi.u_px
+                det.v_px = vlm_roi.v_px
+                det.confidence = vlm_roi.confidence
+
+        # Center defect & zoom in for high-SNR verification
+        center_pixel(env, det.u_px, det.v_px, ro=ro_ov)
+        env.set(mag=2400.0)
+        if not env.budget_exhausted():
+            self.aligner.micro_autofocus(env, refine_stig=False)
+
+        img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+        det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+        if det_hq.found:
+            # Fine re-center at high mag so submission stage coordinate is sub-micron accurate
+            center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+            ro_hq = env.readouts()
+            det = det_hq
+
+        if self.config.llm_backend != "rule" and self.vlm.can_call():
+            ver = self.vlm.verify_result(
+                det.annotated_rgb,
+                spec,
+                {"u_px": det.u_px, "v_px": det.v_px, "confidence": det.confidence},
+            )
+            det.diagnostics["vlm_verification"] = ver.model_dump()
+
+        if spec.answer_type == "locate":
+            st = ro_hq.get("stage", {})
+            answer: dict[str, Any] = {"x": float(st.get("x", 0.0)), "y": float(st.get("y", 0.0))}
+        else:
+            val = det.equiv_diameter_m or det.length_m or det.gap_m or det.area_m2
+            answer = {"value": float(val)}
+
+        sub_reply: dict[str, Any] = {"dry_run": True}
+        if not dry_run:
+            sub_reply = env.submit(**answer)
+
+        summary = {
+            "challenge_id": spec.challenge_id,
+            "task_kind": spec.task_kind.value,
+            "answer": answer,
+            "submission": sub_reply,
+            "confidence": det.confidence,
+            "actions_used": env.telemetry.actions_used,
+            "frames_acquired": env.telemetry.frames_acquired,
+            "wall_elapsed_s": env.telemetry.wall_elapsed_s,
+            "sim_elapsed_s": env.telemetry.sim_elapsed_s,
+            "touch_alarms": env.telemetry.touch_alarms_seen,
+            "llm_calls": self.vlm.calls_used,
+            "llm_cost_usd": self.vlm.estimated_cost_usd,
+        }
+        self._save_run_artifacts(spec.challenge_id, det.annotated_rgb, summary)
+
+        return SolveResult(
+            challenge_id=spec.challenge_id,
+            task_kind=spec.task_kind.value,
+            answer=answer,
+            submission_reply=sub_reply,
+            confidence=det.confidence,
+            actions_used=env.telemetry.actions_used,
+            frames_acquired=env.telemetry.frames_acquired,
+            wall_elapsed_s=env.telemetry.wall_elapsed_s,
+            sim_elapsed_s=env.telemetry.sim_elapsed_s,
+            touch_alarms=env.telemetry.touch_alarms_seen,
+            llm_calls=self.vlm.calls_used,
+            llm_cost_usd=self.vlm.estimated_cost_usd,
+            diagnostics=det.diagnostics,
+        )

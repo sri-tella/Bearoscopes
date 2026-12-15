@@ -1,0 +1,36 @@
+# Secrets & environments
+.env
+.env.*
+.venv/
+
+# Local & remote datasets / logs / artifacts
+data/
+docs/
+runs/
+*.log
+*.png
+*.npz
+*.tif
+*.tiff
+
+# AI assistant & session tracking files
+STATUS.md
+TODO.md
+HANDOFF.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.gemini/
+.claude/
+.cursor/
+.codex/
+
+# Python / build / OS
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.DS_Store
+*.egg-info/
+build/
+dist/
