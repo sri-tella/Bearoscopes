@@ -1390,7 +1390,8 @@ def detect_asic_track_defect(
         if not runs:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
         ax0, ax1 = max(runs, key=lambda r: r[1] - r[0])
-        ix0, ix1 = max(20, ax0 + 24), min(w - 20, ax1 - 24)
+        ix0 = max(16, ax0 + (20 if ax0 > 12 else 0))
+        ix1 = min(w - 16, ax1 - (20 if ax1 < w - 12 else 0))
         if ix1 - ix0 < 40:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
@@ -1399,73 +1400,76 @@ def detect_asic_track_defect(
         if not r_runs:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
         ry0, ry1 = max(r_runs, key=lambda r: r[1] - r[0])
-        iy0, iy1 = max(20, ry0 + 40), min(h - 20, ry1 - 40)
+        # Keep tight 12px margin on open tile edges (no blind seam), 40px guard on real substrate step edges
+        iy0 = max(12, ry0 + (40 if ry0 > 8 else 12))
+        iy1 = min(h - 12, ry1 - (40 if ry1 < h - 8 else 12))
         if iy1 - iy0 < 60:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
-        col_med = np.median(f_blur[iy0:iy1, :], axis=0)
+        col_med = np.median(f[iy0:iy1, :], axis=0).astype(np.float32)
         cm_u8 = np.clip(col_med[ix0:ix1] * 255.0, 0, 255).astype(np.uint8)
         otsu_t, _ = cv2.threshold(cm_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         raw_wire = col_med[ix0:ix1] > (float(otsu_t) / 255.0)
-        all_w_runs = [r for r in _true_runs_1d(raw_wire) if (r[1] - r[0]) >= 2]
-        if not all_w_runs:
+        all_w = [(ix0 + r0, ix0 + r1) for r0, r1 in _true_runs_1d(raw_wire) if (r1 - r0) >= 4]
+        if not all_w:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
-        wire_w_px = float(np.median([r[1] - r[0] for r in all_w_runs]))
-        interior_runs = all_w_runs[1:-1] if len(all_w_runs) >= 6 else all_w_runs
-        wire_cols = np.zeros(w, dtype=bool)
-        for r0, r1 in interior_runs:
-            if (r1 - r0) <= max(45.0, 1.9 * wire_w_px):
-                wire_cols[ix0 + r0 : ix0 + r1] = True
-
-        drop = np.clip(col_med[None, :] - f_blur, 0.0, 1.0)
-        valid_m = np.zeros((h, w), dtype=bool)
-        valid_m[iy0:iy1, :] = wire_cols[None, :]
-        drop[~valid_m] = 0.0
-        if int(np.count_nonzero(valid_m)) < 50:
+        wire_w_px = float(np.median([r1 - r0 for r0, r1 in all_w]))
+        wires = [(r0, r1) for r0, r1 in all_w if 0.55 * wire_w_px <= (r1 - r0) <= max(50.0, 1.8 * wire_w_px)]
+        if len(wires) >= 6:
+            if ax0 > 12:
+                wires = wires[1:]
+            if ax1 < w - 12:
+                wires = wires[:-1]
+        if not wires:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
-        v_vals = drop[valid_m]
-        v_med = float(np.median(v_vals))
-        mad = float(np.median(np.abs(v_vals - v_med))) * 1.4826
-        thr = max(0.24, 5.5 * mad)
-        bw = (drop >= thr).astype(np.uint8) * 255
-        bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        # Per-wire 1D core-averaged vertical drop profile (~7x BSE shot-noise suppression)
+        ky = max(7, min(21, int(round(0.35e-6 / max(pixel_m, 1e-9))) | 1))
+        wire_drops: list[np.ndarray] = []
+        for r0, r1 in wires:
+            trim = max(1, int(round(0.15 * (r1 - r0))))
+            c0, c1 = r0 + trim, max(r0 + trim + 1, r1 - trim)
+            prof = np.mean(f[iy0:iy1, c0:c1], axis=1)
+            wire_med = float(np.median(prof))
+            sm = cv2.blur((wire_med - prof).reshape(-1, 1), (1, ky)).ravel()
+            wire_drops.append(sm)
 
-        n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
-        is_coarse_m4 = pixel_m > 4.5e-8
-        min_a_m4 = 24 if is_coarse_m4 else 36
-        min_by_m4 = 4 if is_coarse_m4 else 5
-        for lbl in range(1, n_lbl):
-            x, y, bx, by, area = stats[lbl]
-            if area < min_a_m4:
-                continue
-            if not (max(5.0, 0.35 * wire_w_px) <= bx <= max(28.0, 2.0 * wire_w_px)):
-                continue
-            if not (min_by_m4 <= by <= 120):
-                continue
-            comp = labels == lbl
-            max_drop = float(np.max(drop[comp]))
-            mean_drop = float(np.mean(drop[comp]))
-            if max_drop < (0.28 if is_coarse_m4 else 0.30) or mean_drop < (0.20 if is_coarse_m4 else 0.22):
-                continue
-            # Reject multi-wire surface scratches by checking neighbouring wire columns
-            nb_left = max(ix0, x - int(round(3.0 * wire_w_px)))
-            nb_right = min(ix1, x + bx + int(round(3.0 * wire_w_px)))
-            nb_slice = drop[max(iy0, y - 8) : min(iy1, y + by + 8), nb_left:nb_right].copy()
-            sx0 = max(0, (x - 4) - nb_left)
-            sx1 = min(nb_slice.shape[1], (x + bx + 4) - nb_left)
-            nb_slice[:, sx0:sx1] = 0.0
-            if np.count_nonzero(nb_slice > 0.25) > max(12, 0.65 * area):
-                continue
-            score = mean_drop * max_drop * min(float(area), 400.0)
-            if score > best_score:
-                best_score = score
-                best = {
-                    "cx": float(centroids[lbl][0]),
-                    "cy": float(centroids[lbl][1]),
-                    "bbox": (int(x), int(y), int(x + bx), int(y + by)),
-                    "area": float(area),
-                }
+        d_mat = np.stack(wire_drops, axis=0)
+        med_d = float(np.median(d_mat))
+        mad_d = float(np.median(np.abs(d_mat - med_d))) * 1.4826
+        sig = max(mad_d, 0.012)
+        thr_abs = max(0.15, med_d + 4.8 * sig)
+
+        for wi, (r0, r1) in enumerate(wires):
+            sm = d_mat[wi]
+            for y0_r, y1_r in _true_runs_1d(sm >= thr_abs):
+                by = y1_r - y0_r
+                if by < 2 or by > 160:
+                    continue
+                pk_rel = y0_r + int(np.argmax(sm[y0_r:y1_r]))
+                pk = float(sm[pk_rel])
+                z = (pk - med_d) / sig
+                if z < 5.2 or pk < 0.17:
+                    continue
+                # Reject multi-wire surface scratches via neighboring wire drops in same row band
+                nb_w0, nb_w1 = max(0, y0_r - 8), min(d_mat.shape[1], y1_r + 8)
+                nb_hits = 0
+                for dwi in (-2, -1, 1, 2):
+                    nj = wi + dwi
+                    if 0 <= nj < len(wires):
+                        if float(np.max(d_mat[nj, nb_w0:nb_w1])) > max(0.11, 0.52 * pk):
+                            nb_hits += 1
+                if nb_hits >= 1:
+                    continue
+                score = pk * z * min(float(by), 40.0)
+                if score > best_score:
+                    best_score = score
+                    best = {
+                        "cx": 0.5 * (r0 + r1),
+                        "cy": float(iy0 + pk_rel),
+                        "bbox": (int(r0), int(iy0 + y0_r), int(r1), int(iy0 + y1_r)),
+                        "area": float((r1 - r0) * max(by, ky)),
+                    }
     else:
         gy_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 0, 1, ksize=3))
         gx_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 1, 0, ksize=3))

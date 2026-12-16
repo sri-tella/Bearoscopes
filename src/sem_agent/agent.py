@@ -22,6 +22,7 @@ from sem_agent.perception.anomaly_dino import AnomalyDINO
 from sem_agent.perception.defect_detectors import (
     DefectDetection,
     _segment_gold_pad_interior,
+    _true_runs_1d,
     detect_asic_track_defect,
     detect_mems_gap_particle,
     detect_metalens_patch,
@@ -756,7 +757,12 @@ class UniversalSEMAgent:
             ys = np.linspace(y_min + 14e-6, max(y_min + 15e-6, y_max - 14e-6), n_steps) if y_max - y_min > 36e-6 else np.linspace(y_min, y_max, 4)
 
             strip_mag = 2500.0 if is_m4 else 2000.0
-            env.set(mag=strip_mag, stageX=band_x, stageY=float(ys[len(ys) // 2]))
+            if is_m4:
+                env.set(detector="bse", hv=20000, spot=2, mag=strip_mag, stageX=band_x, stageY=float(ys[len(ys) // 2]))
+                if not env.budget_exhausted():
+                    self.aligner.auto_brightness_contrast(env, max_iters=2)
+            else:
+                env.set(mag=strip_mag, stageX=band_x, stageY=float(ys[len(ys) // 2]))
             if not env.budget_exhausted():
                 self.aligner.coarse_focus_around_wd(
                     env,
