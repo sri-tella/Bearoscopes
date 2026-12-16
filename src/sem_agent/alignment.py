@@ -314,6 +314,9 @@ class MicroscopeAligner:
         ro = env._last_readouts or env.readouts()
         mag = float(env._last_controls.get("mag", ro.get("mag", 1000)))
         cur_f = float(env._last_controls.get("focus", ro.get("stage", {}).get("wd", 0.01)))
+        wd = float(ro.get("stage", {}).get("wd", cur_f))
+        if abs(cur_f - wd) > 2.5e-4:
+            cur_f = wd
         if span_m is None:
             # Depth of field scales inversely with magnification
             span_m = float(np.clip(0.25 / max(mag, 100.0), 4e-5, 4e-4))
@@ -399,35 +402,47 @@ class MicroscopeAligner:
         center_f = wd
         offsets = np.linspace(-8e-4, 8e-4, 5)
         scores: list[tuple[float, float]] = []
+        edge_acts: list[float] = []
         for idx_o, df in enumerate(offsets):
             if env.budget_exhausted():
                 break
             f_val = center_f + float(df)
             kw = {"focus": f_val, **({"mag": focus_mag} if idx_o == 0 else {})}
-            sc, _ = self._measure_sharpness_at(env, **kw)
+            sc, img_c = self._measure_sharpness_at(env, **kw)
             scores.append((f_val, sc))
+            edge_acts.append(_image_edge_activity(img_c))
 
+        skip_phase_3b = False
         if scores:
             best_idx = int(np.argmax([s for _, s in scores]))
             best_f, best_s = scores[best_idx]
-            if 0 < best_idx < len(scores) - 1:
-                xp = quadratic_peak(
-                    scores[best_idx - 1][0],
-                    scores[best_idx - 1][1],
-                    scores[best_idx][0],
-                    scores[best_idx][1],
-                    scores[best_idx + 1][0],
-                    scores[best_idx + 1][1],
-                )
-                if xp is not None and scores[0][0] <= xp <= scores[-1][0]:
-                    s_xp, _ = self._measure_sharpness_at(env, focus=xp)
-                    scores.append((xp, s_xp))
-                    if s_xp > best_s:
-                        best_f, best_s = xp, s_xp
-            env.set(focus=best_f)
+            max_ea = max(edge_acts) if edge_acts else 0.0
+            s_ratio = best_s / max(min(s for _, s in scores), 1e-9)
+            if max_ea < 0.12 or (best_idx in (0, len(scores) - 1) and s_ratio < 1.35):
+                best_f = wd
+                best_s = init_sharpness
+                env.set(focus=wd)
+                skip_phase_3b = True
+            else:
+                if 0 < best_idx < len(scores) - 1:
+                    xp = quadratic_peak(
+                        scores[best_idx - 1][0],
+                        scores[best_idx - 1][1],
+                        scores[best_idx][0],
+                        scores[best_idx][1],
+                        scores[best_idx + 1][0],
+                        scores[best_idx + 1][1],
+                    )
+                    if xp is not None and scores[0][0] <= xp <= scores[-1][0]:
+                        s_xp, _ = self._measure_sharpness_at(env, focus=xp)
+                        scores.append((xp, s_xp))
+                        if s_xp > best_s:
+                            best_f, best_s = xp, s_xp
+                env.set(focus=best_f)
         else:
             best_f = center_f
             best_s = init_sharpness
+            skip_phase_3b = True
 
         # Phase 3b: Alternating parabolic refinement (focus -> stigX -> stigY -> focus)
         prev_s = best_s
@@ -439,27 +454,28 @@ class MicroscopeAligner:
             ("stigX", 0.010),
             ("stigY", 0.010),
         ]
-        for idx, (pkey, pspan) in enumerate(param_schedule):
-            if env.budget_exhausted() or not env.has_control(pkey):
-                break
-            cur_v = float(env._last_controls.get(pkey, 0.0))
-            s_lo, _ = self._measure_sharpness_at(env, **{pkey: cur_v - pspan})
-            s_hi, _ = self._measure_sharpness_at(env, **{pkey: cur_v + pspan})
-            last_v = cur_v + pspan
-            pts = [(cur_v - pspan, s_lo), (cur_v, prev_s), (cur_v + pspan, s_hi)]
-            bv, bs = max(pts, key=lambda p: p[1])
-            xp = quadratic_peak(cur_v - pspan, s_lo, cur_v, prev_s, cur_v + pspan, s_hi)
-            if xp is not None and (cur_v - 1.5 * pspan) <= xp <= (cur_v + 1.5 * pspan):
-                s_xp, _ = self._measure_sharpness_at(env, **{pkey: xp})
-                last_v = xp
-                if s_xp > bs:
-                    bv, bs = xp, s_xp
-            if abs(bv - last_v) > 1e-12:
-                env.set(**{pkey: bv})
-            gain = (bs - prev_s) / max(prev_s, 1e-6)
-            prev_s = bs
-            if idx >= 3 and gain < 0.02 and pkey == "stigY":
-                break
+        if not skip_phase_3b:
+            for idx, (pkey, pspan) in enumerate(param_schedule):
+                if env.budget_exhausted() or not env.has_control(pkey):
+                    break
+                cur_v = float(env._last_controls.get(pkey, 0.0))
+                s_lo, _ = self._measure_sharpness_at(env, **{pkey: cur_v - pspan})
+                s_hi, _ = self._measure_sharpness_at(env, **{pkey: cur_v + pspan})
+                last_v = cur_v + pspan
+                pts = [(cur_v - pspan, s_lo), (cur_v, prev_s), (cur_v + pspan, s_hi)]
+                bv, bs = max(pts, key=lambda p: p[1])
+                xp = quadratic_peak(cur_v - pspan, s_lo, cur_v, prev_s, cur_v + pspan, s_hi)
+                if xp is not None and (cur_v - 1.5 * pspan) <= xp <= (cur_v + 1.5 * pspan):
+                    s_xp, _ = self._measure_sharpness_at(env, **{pkey: xp})
+                    last_v = xp
+                    if s_xp > bs:
+                        bv, bs = xp, s_xp
+                if abs(bv - last_v) > 1e-12:
+                    env.set(**{pkey: bv})
+                gain = (bs - prev_s) / max(prev_s, 1e-6)
+                prev_s = bs
+                if idx >= 3 and gain < 0.02 and pkey == "stigY":
+                    break
 
         # Restore overview mag if changed
         if float(env._last_controls.get("mag", overview_mag)) != overview_mag:

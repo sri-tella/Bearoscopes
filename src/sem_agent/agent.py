@@ -13,12 +13,12 @@ import numpy as np
 
 from sem_agent.alignment import AlignmentReport, MicroscopeAligner, compute_sharpness
 from sem_agent.config import AgentConfig, EnvSecrets
-from sem_agent.env_wrapper import SEMEnvWrapper
+from sem_agent.env_wrapper import SEMEnvWrapper, pixel_to_stage_delta
 from sem_agent.llm import create_vision_llm
 from sem_agent.llm.base import VisionLLM
 from sem_agent.navigation import StageMap, center_pixel, spiral_tiles
 from sem_agent.perception.anomaly_dino import AnomalyDINO
-from sem_agent.perception.defect_detectors import DefectDetection, run_defect_detector
+from sem_agent.perception.defect_detectors import DefectDetection, _segment_gold_pad_interior, run_defect_detector
 from sem_agent.perception.metrology import MetrologyResult, run_metrology
 from sem_agent.task_spec import TaskKind, TaskSpec
 
@@ -467,12 +467,41 @@ class UniversalSEMAgent:
     ) -> SolveResult:
         dino = self._get_dino()
         dino.reset_memory_bank()
+        best_focus: float | None = None
+
+        cid_low = spec.challenge_id.lower()
+        brief_low = spec.raw_brief.lower()
+        is_pad_crack = spec.task_kind == TaskKind.DEFECT_CRACK and "pad" in brief_low
+        is_gap_particle = "gap-particle" in cid_low or "smaller than 1" in brief_low
+        is_track_defect = "track-crack" in cid_low or "track-short" in cid_low
+        is_metalens_patch = spec.task_kind == TaskKind.DEFECT_FABRICATION and spec.specimen == "metalens"
+        min_diam_m = (
+            1.5e-6
+            if (
+                spec.task_kind == TaskKind.DEFECT_PARTICLE
+                and not is_gap_particle
+                and not is_track_defect
+                and ("large" in brief_low or "particle-find" in cid_low or "particle-size" in cid_low)
+            )
+            else 0.0
+        )
+
+        ov_mag = 220.0
+        if self.config.llm_backend != "rule":
+            ov_mag = 600.0 if is_gap_particle else (400.0 if is_track_defect else 220.0)
+            ov_ctrls: dict[str, Any] = {"mag": ov_mag}
+            if is_pad_crack:
+                ov_ctrls["detector"] = "bse"
+            env.set(**ov_ctrls)
+
+        target_mag = 5000.0 if is_gap_particle else (4000.0 if is_track_defect else (1500.0 if is_metalens_patch else 2400.0))
+
         img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=5e-7)
         stage_map.record(ro_ov, sharpness=compute_sharpness(img_ov))
 
         if self.config.llm_backend == "rule":
             det: DefectDetection = run_defect_detector(
-                spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino
+                spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m
             )
             if (not det.found or det.confidence < 0.5) and not env.budget_exhausted():
                 tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)
@@ -486,23 +515,23 @@ class UniversalSEMAgent:
                     extra_refs.append(im_t)
                     if len(extra_refs) >= 4:
                         dino.fit_reference_tiles(extra_refs, outlier_trim_frac=0.10)
-                    cand = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino)
+                    cand = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
                     if cand.found and cand.confidence > best_det.confidence:
                         best_det, best_ro = cand, ro_t
                 det, ro_ov = best_det, best_ro
 
-            center_pixel(env, det.u_px, det.v_px, ro=ro_ov, mag=2400.0)
+            center_pixel(env, det.u_px, det.v_px, ro=ro_ov, mag=target_mag)
             if not env.budget_exhausted():
                 self.aligner.micro_autofocus(env, refine_stig=False)
 
             img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
-            det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+            det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
             if det_hq.found:
                 center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
                 ro_hq = env.readouts()
                 det = det_hq
         else:
-            # Whole-die 3x3 scan at overview mag, specimen-wide DINOv2 reference bank, and contact-sheet VLM routing
+            # Whole-die 3x3 scan at overview mag, specimen-wide DINOv2 reference bank, and 1024x768 contact-sheet VLM routing
             tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)
             tile_records: list[tuple[np.ndarray, dict[str, Any]]] = [(img_ov, ro_ov)]
             for tx, ty in tiles[1:9]:
@@ -514,96 +543,240 @@ class UniversalSEMAgent:
 
             dino.fit_reference_tiles([im for im, _ in tile_records], outlier_trim_frac=0.10)
 
+            def _cand_stage_xy(ro_c: dict[str, Any], u_px: float, v_px: float) -> tuple[float, float]:
+                st_c = ro_c.get("stage", {})
+                px_m = float(ro_c.get("pixel", 1e-7))
+                dx_s, dy_s = pixel_to_stage_delta(u_px - 512.0, v_px - 384.0, px_m)
+                return float(st_c.get("x", 0.0)) + dx_s, float(st_c.get("y", 0.0)) + dy_s
+
+            def _nms_insert(
+                pool: list[tuple[np.ndarray, dict[str, Any], float, float, float]],
+                item: tuple[np.ndarray, dict[str, Any], float, float, float],
+                min_dist_m: float = 35e-6,
+                front: bool = False,
+            ) -> None:
+                sx, sy = _cand_stage_xy(item[1], item[2], item[3])
+                for _, er, eu, ev, _ in pool:
+                    ex, ey = _cand_stage_xy(er, eu, ev)
+                    if math.hypot(sx - ex, sy - ey) < min_dist_m:
+                        return
+                if front:
+                    pool.insert(0, item)
+                else:
+                    pool.append(item)
+
             scored_cands: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+            pad_cands: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+            pad_cands_fb: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
             for im_t, ro_t in tile_records:
-                d_t = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino)
                 dino_res = dino.score(im_t)
-                hm = dino_res.heatmap
+                hm = dino_res.heatmap.copy()
                 if hm.shape[0] > 48 and hm.shape[1] > 48:
-                    hm_int = hm[24:-24, 24:-24]
-                    py, px = np.unravel_index(int(np.argmax(hm_int)), hm_int.shape)
-                    du_px, dv_px = float(px + 24), float(py + 24)
-                else:
-                    du_px, dv_px = float(im_t.shape[1] / 2.0), float(im_t.shape[0] / 2.0)
+                    hm[:24, :] = 0.0
+                    hm[-24:, :] = 0.0
+                    hm[:, :24] = 0.0
+                    hm[:, -24:] = 0.0
 
+                if is_pad_crack:
+                    u8_t = _to_u8(im_t)
+                    f_t = u8_t.astype(np.float32) / 255.0
+                    f_sm = cv2.GaussianBlur(f_t, (9, 9), 2.0)
+                    bm_t = (f_sm > min(0.92, float(np.median(f_t)) + 0.16)).astype(np.uint8)
+                    pad_bin = cv2.morphologyEx(bm_t, cv2.MORPH_OPEN, np.ones((35, 35), np.uint8))
+                    n_pads, lbl_pads, st_pads, ct_pads = cv2.connectedComponentsWithStats(pad_bin)
+                    d_pad = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino, pad_only=True)
+                    for plbl in range(1, n_pads):
+                        px0, py0, pbx, pby, parea = st_pads[plbl]
+                        if parea < 1200:
+                            continue
+                        paspect = min(pbx, pby) / max(pbx, pby, 1)
+                        if paspect < 0.55:
+                            continue
+                        comp_m = lbl_pads == plbl
+                        pad_med = float(np.median(f_t[comp_m]))
+                        pad_p5 = float(np.percentile(f_t[comp_m], 5.0))
+                        pad_dino_pk = float(np.max(hm[comp_m]))
+                        pcx, pcy = float(ct_pads[plbl][0]), float(ct_pads[plbl][1])
+                        d_pad_hit = d_pad.found and (px0 <= d_pad.u_px <= px0 + pbx) and (py0 <= d_pad.v_px <= py0 + pby)
+                        pick_u = d_pad.u_px if d_pad_hit else pcx
+                        pick_v = d_pad.v_px if d_pad_hit else pcy
+                        sc_pad = 1.0 + pad_dino_pk + (1.0 if d_pad_hit else 0.0) + max(0.0, pad_med - pad_p5)
+                        entry = (im_t, ro_t, pick_u, pick_v, sc_pad)
+                        if parea >= 5000 and paspect >= 0.70:
+                            pad_cands.append(entry)
+                        else:
+                            pad_cands_fb.append(entry)
+
+                d_t = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
                 if d_t.found:
-                    u_pick, v_pick = d_t.u_px, d_t.v_px
-                    sc = float(d_t.confidence) + 0.30 * float(dino_res.max_score)
-                else:
-                    u_pick, v_pick = du_px, dv_px
-                    sc = 0.30 * float(dino_res.max_score)
-                scored_cands.append((im_t, ro_t, u_pick, v_pick, sc))
+                    scored_cands.append((im_t, ro_t, d_t.u_px, d_t.v_px, float(dino_res.max_score) + 0.45 * float(d_t.confidence)))
 
-            scored_cands.sort(key=lambda item: item[4], reverse=True)
-            candidates = list(scored_cands[:3])
+                # Extract up to 2 distinct DINOv2 heatmap peaks per tile
+                hm_work = hm.copy()
+                for peak_idx in range(2):
+                    py, px = np.unravel_index(int(np.argmax(hm_work)), hm_work.shape)
+                    pk_val = float(hm_work[py, px])
+                    if peak_idx > 0 and pk_val < 0.30:
+                        break
+                    scored_cands.append((im_t, ro_t, float(px), float(py), pk_val))
+                    y0m, y1m = max(0, py - 80), min(hm_work.shape[0], py + 80)
+                    x0m, x1m = max(0, px - 80), min(hm_work.shape[1], px + 80)
+                    hm_work[y0m:y1m, x0m:x1m] = 0.0
 
-            # Build 3x3 labeled contact sheet (960x720) for 1-shot VLM global tile + ROI selection
-            if self.vlm.can_call() and len(tile_records) >= 1:
-                cells: list[np.ndarray] = []
-                for idx_cell in range(9):
-                    if idx_cell < len(tile_records):
-                        cell = cv2.resize(_to_u8(tile_records[idx_cell][0]), (320, 240), interpolation=cv2.INTER_AREA)
-                    else:
-                        cell = np.zeros((240, 320), dtype=np.uint8)
-                    cell_rgb = cv2.cvtColor(cell, cv2.COLOR_GRAY2RGB)
-                    cv2.putText(cell_rgb, f"T{idx_cell}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
-                    cv2.rectangle(cell_rgb, (0, 0), (319, 239), (60, 60, 60), 1)
-                    cells.append(cell_rgb)
-                sheet = np.vstack([
-                    np.hstack(cells[0:3]),
-                    np.hstack(cells[3:6]),
-                    np.hstack(cells[6:9]),
-                ])
-                vlm_roi = self.vlm.locate_roi(
-                    sheet,
-                    spec,
-                    {"note": "3x3 tile grid T0..T8; locate defect in 1024x768 sheet coordinates"},
-                )
-                if vlm_roi.found:
-                    col = min(2, max(0, int(vlm_roi.u_px / (1024.0 / 3.0))))
-                    row = min(2, max(0, int(vlm_roi.v_px / (768.0 / 3.0))))
-                    tidx = min(len(tile_records) - 1, row * 3 + col)
-                    u_loc = ((vlm_roi.u_px - col * (1024.0 / 3.0)) / (1024.0 / 3.0)) * 1024.0
-                    v_loc = ((vlm_roi.v_px - row * (768.0 / 3.0)) / (768.0 / 3.0)) * 768.0
-                    u_loc = float(np.clip(u_loc, 32.0, 992.0))
-                    v_loc = float(np.clip(v_loc, 32.0, 736.0))
-                    im_v, ro_v = tile_records[tidx]
-                    candidates.insert(0, (im_v, ro_v, u_loc, v_loc, max(0.95, float(vlm_roi.confidence))))
+            pad_selected = pad_cands if pad_cands else pad_cands_fb
+            active_pool = pad_selected if (is_pad_crack and pad_selected) else scored_cands
+            active_pool.sort(key=lambda item: item[4], reverse=True)
+            max_cands = 10 if is_pad_crack else 6
+            nms_dist = 50e-6 if is_pad_crack else 35e-6
+            candidates: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+            for item in active_pool:
+                _nms_insert(candidates, item, min_dist_m=nms_dist)
+                if len(candidates) >= max_cands:
+                    break
 
-            det = run_defect_detector(spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino)
+            # Save 1024x768 3x3 overview contact sheet & candidate coordinates for forensic debugging
+            out_dir = self.config.save_telemetry_dir / (spec.challenge_id or "sandbox")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if len(tile_records) >= 1:
+                w_cells = [341, 341, 342]
+                h_cell = 256
+                rows_rgb: list[np.ndarray] = []
+                for row_i in range(3):
+                    row_cells: list[np.ndarray] = []
+                    for col_i in range(3):
+                        idx_cell = row_i * 3 + col_i
+                        wc = w_cells[col_i]
+                        if idx_cell < len(tile_records):
+                            cell = cv2.resize(_to_u8(tile_records[idx_cell][0]), (wc, h_cell), interpolation=cv2.INTER_AREA)
+                        else:
+                            cell = np.zeros((h_cell, wc), dtype=np.uint8)
+                        cell_rgb = cv2.cvtColor(cell, cv2.COLOR_GRAY2RGB)
+                        cv2.putText(cell_rgb, f"T{idx_cell}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
+                        cv2.rectangle(cell_rgb, (0, 0), (wc - 1, h_cell - 1), (60, 60, 60), 1)
+                        row_cells.append(cell_rgb)
+                    rows_rgb.append(np.hstack(row_cells))
+                sheet = np.vstack(rows_rgb)
+                cv2.imwrite(str(out_dir / "overview_sheet.png"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
+            cand_debug = []
+            for idx_dbg, (_, cr, cu, cv_p, cs) in enumerate(candidates):
+                csx, csy = _cand_stage_xy(cr, cu, cv_p)
+                cand_debug.append({"rank": idx_dbg, "stage_x_um": round(csx * 1e6, 2), "stage_y_um": round(csy * 1e6, 2), "score": round(float(cs), 4), "u_px": round(float(cu), 1), "v_px": round(float(cv_p), 1)})
+            (out_dir / "candidates_debug.json").write_text(json.dumps(cand_debug, indent=2))
+
+            det = run_defect_detector(spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
             img_hq, ro_hq = img_ov, ro_ov
             best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, -1.0
-            for _, c_ro, u_c, v_c, _ in candidates[:2]:
-                if env.budget_exhausted():
+
+            candidates_to_inspect = list(candidates[:max_cands])
+            if is_pad_crack and candidates_to_inspect:
+                pad_frames: list[tuple[np.ndarray, dict[str, Any]]] = []
+                for _, c_ro, u_c, v_c, _ in candidates_to_inspect:
+                    if env.budget_exhausted() or env.telemetry.actions_used >= int(0.65 * max(env.budget_actions, 1)):
+                        break
+                    center_pixel(env, u_c, v_c, ro=c_ro, mag=1500.0)
+                    im_p, ro_p = env.acquire_hq(res="1024x768", dwell=8e-7)
+                    pad_frames.append((im_p, ro_p))
+                if pad_frames:
+                    # Save labeled contact gallery of all screened pads for forensics
+                    cols_g = min(4, len(pad_frames))
+                    rows_g = math.ceil(len(pad_frames) / cols_g)
+                    g_rows: list[np.ndarray] = []
+                    for r_i in range(rows_g):
+                        r_cells: list[np.ndarray] = []
+                        for c_i in range(cols_g):
+                            p_i = r_i * cols_g + c_i
+                            if p_i < len(pad_frames):
+                                pc_img = cv2.resize(_to_u8(pad_frames[p_i][0]), (320, 240), interpolation=cv2.INTER_AREA)
+                                pc_rgb = cv2.cvtColor(pc_img, cv2.COLOR_GRAY2RGB)
+                                cv2.putText(pc_rgb, f"P{p_i}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
+                            else:
+                                pc_rgb = np.zeros((240, 320, 3), dtype=np.uint8)
+                            r_cells.append(pc_rgb)
+                        g_rows.append(np.hstack(r_cells))
+                    cv2.imwrite(str(out_dir / "pad_gallery.png"), cv2.cvtColor(np.vstack(g_rows), cv2.COLOR_RGB2BGR))
+
+                    if len(pad_frames) >= 2 and self.config.use_dinov2:
+                        dino.reset_memory_bank()
+                        dino.fit_reference_tiles([im for im, _ in pad_frames], outlier_trim_frac=0.10)
+
+                    ranked_pads: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+                    for im_p, ro_p in pad_frames:
+                        u8_p = _to_u8(im_p)
+                        f_p = u8_p.astype(np.float32) / 255.0
+                        pad_int = _segment_gold_pad_interior(f_p)
+                        det_p = run_defect_detector(spec.task_kind, im_p, float(ro_p["pixel"]), anomaly_dino=dino, pad_only=True)
+                        pk_p = 0.0
+                        du_p, dv_p = 512.0, 384.0
+                        if self.config.use_dinov2:
+                            dino_p = dino.score(im_p)
+                            hm_pad = np.where(pad_int, dino_p.heatmap, 0.0) if np.any(pad_int) else dino_p.heatmap
+                            py_p, px_p = np.unravel_index(int(np.argmax(hm_pad)), hm_pad.shape)
+                            pk_p = float(hm_pad[py_p, px_p])
+                            du_p, dv_p = float(px_p), float(py_p)
+                        sc_p = (2.0 if det_p.found else 0.0) + pk_p
+                        pick_u_p = det_p.u_px if det_p.found else du_p
+                        pick_v_p = det_p.v_px if det_p.found else dv_p
+                        ranked_pads.append((im_p, ro_p, pick_u_p, pick_v_p, sc_p))
+                    ranked_pads.sort(key=lambda item: item[4], reverse=True)
+                    candidates_to_inspect = ranked_pads[:2]
+
+            for _, c_ro, u_c, v_c, _ in candidates_to_inspect:
+                if env.budget_exhausted() or env.telemetry.actions_used >= int(0.75 * max(env.budget_actions, 1)):
                     break
-                if spec.task_kind == TaskKind.DEFECT_CRACK and spec.specimen == "soimems":
+                if is_pad_crack:
+                    center_pixel(env, u_c, v_c, ro=c_ro, mag=target_mag)
+                elif spec.task_kind == TaskKind.DEFECT_CRACK and spec.specimen == "soimems":
                     center_pixel(env, u_c, v_c, ro=c_ro, mag=1000.0)
                     im_mid, ro_mid = env.acquire_fast(res="512x384", dwell=5e-7)
-                    det_mid = run_defect_detector(spec.task_kind, im_mid, float(ro_mid["pixel"]), anomaly_dino=dino)
+                    det_mid = run_defect_detector(spec.task_kind, im_mid, float(ro_mid["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
                     if det_mid.found:
-                        center_pixel(env, det_mid.u_px, det_mid.v_px, ro=ro_mid, mag=2400.0)
+                        center_pixel(env, det_mid.u_px, det_mid.v_px, ro=ro_mid, mag=target_mag)
                     else:
-                        env.set(mag=2400.0)
+                        env.set(mag=target_mag)
                 else:
-                    center_pixel(env, u_c, v_c, ro=c_ro, mag=2400.0)
+                    if ov_mag <= 300.0 and target_mag >= 2000.0 and not is_pad_crack:
+                        center_pixel(env, u_c, v_c, ro=c_ro, mag=800.0)
+                        im_mid, ro_mid = env.acquire_fast(res="512x384", dwell=5e-7)
+                        det_mid = run_defect_detector(spec.task_kind, im_mid, float(ro_mid["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
+                        if det_mid.found:
+                            center_pixel(env, det_mid.u_px, det_mid.v_px, ro=ro_mid, mag=target_mag)
+                        elif self.config.use_dinov2:
+                            dm = dino.score(im_mid)
+                            if dm.boxes and dm.max_score > 0.30:
+                                bx0, by0, bx1, by1, _ = dm.boxes[0]
+                                center_pixel(env, 0.5 * (bx0 + bx1), 0.5 * (by0 + by1), ro=ro_mid, mag=target_mag)
+                            else:
+                                env.set(mag=target_mag)
+                        else:
+                            env.set(mag=target_mag)
+                    else:
+                        center_pixel(env, u_c, v_c, ro=c_ro, mag=target_mag)
                 if not env.budget_exhausted():
                     self.aligner.micro_autofocus(env, refine_stig=False)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
-                det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+                det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
 
                 recenter_xy: tuple[float, float] | None = None
                 if det_hq.found:
                     recenter_xy = (det_hq.u_px, det_hq.v_px)
                 elif self.config.use_dinov2:
                     dino_hq = dino.score(img_hq)
-                    if dino_hq.boxes and dino_hq.max_score > 0.35:
+                    if is_pad_crack:
+                        u8_hq = _to_u8(img_hq)
+                        f_hq = u8_hq.astype(np.float32) / 255.0
+                        pad_hq_int = _segment_gold_pad_interior(f_hq)
+                        hm_hq = np.where(pad_hq_int, dino_hq.heatmap, 0.0) if np.any(pad_hq_int) else dino_hq.heatmap
+                        py_hq, px_hq = np.unravel_index(int(np.argmax(hm_hq)), hm_hq.shape)
+                        if float(hm_hq[py_hq, px_hq]) > 0.20:
+                            recenter_xy = (float(px_hq), float(py_hq))
+                    elif dino_hq.boxes and dino_hq.max_score > 0.35:
                         x0, y0, x1, y1, _ = dino_hq.boxes[0]
                         recenter_xy = (0.5 * (x0 + x1), 0.5 * (y0 + y1))
 
                 if recenter_xy is not None and not env.budget_exhausted():
                     center_pixel(env, recenter_xy[0], recenter_xy[1], ro=ro_hq)
                     img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
-                    det_centered = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+                    det_centered = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
                     det = det_centered if det_centered.found else det_hq
                     if not det.found:
                         cv2.drawMarker(det.annotated_rgb, (512, 384), (255, 0, 0), cv2.MARKER_CROSS, 24, 2)
@@ -613,7 +786,7 @@ class UniversalSEMAgent:
 
                 approved = False
                 should_break = False
-                if self.vlm.can_call():
+                if det.found and self.vlm.can_call():
                     ver = self.vlm.verify_result(
                         det.annotated_rgb,
                         spec,
@@ -628,25 +801,85 @@ class UniversalSEMAgent:
                         if 4.0 <= math.hypot(dx, dy) < 200.0:
                             center_pixel(env, 512.0 + dx, 384.0 + dy, ro=ro_hq)
                             img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
-                            det_retry = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+                            det_retry = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
                             if det_retry.found:
                                 det = det_retry
                             det.diagnostics["vlm_recentered_shift_px"] = [dx, dy]
-                            should_break = True
+                            if det.found and self.vlm.can_call():
+                                ver_retry = self.vlm.verify_result(
+                                    det.annotated_rgb,
+                                    spec,
+                                    {"u_px": det.u_px, "v_px": det.v_px, "confidence": det.confidence},
+                                )
+                                det.diagnostics["vlm_verification_retry"] = ver_retry.model_dump()
+                                if ver_retry.approved:
+                                    approved = True
+                                    should_break = True
 
-                cand_rank = (1.0 if approved else 0.0) + (det.confidence if det.found else 0.0)
+                cand_rank = (2.0 if approved else 0.0) + (det.confidence if det.found else 0.0)
                 if cand_rank > best_rank:
                     best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, cand_rank
+                    best_focus = float(env.get().get("focus", ro_hq.get("stage", {}).get("wd", 0.011)))
                 if should_break:
                     break
 
             det, img_hq, ro_hq = best_det, best_img_hq, best_ro_hq
 
+            if (
+                spec.answer_type == "measure"
+                and spec.task_kind == TaskKind.DEFECT_PARTICLE
+                and det.found
+                and 0.0 < det.equiv_diameter_m < 14e-6
+                and not env.budget_exhausted()
+            ):
+                env.set(mag=4000.0)
+                self.aligner.micro_autofocus(env, refine_stig=False)
+                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+                det_sz = run_defect_detector(
+                    spec.task_kind,
+                    img_sz,
+                    float(ro_sz["pixel"]),
+                    anomaly_dino=dino,
+                    min_diam_m=min_diam_m,
+                )
+                if det_sz.found and det_sz.equiv_diameter_m > 0.0:
+                    det, img_hq, ro_hq = det_sz, img_sz, ro_sz
+
         if spec.answer_type == "locate":
             st = ro_hq.get("stage", {})
-            answer: dict[str, Any] = {"x": float(st.get("x", 0.0)), "y": float(st.get("y", 0.0))}
+            tx = float(st.get("x", 0.0))
+            ty = float(st.get("y", 0.0))
+            if self.config.llm_backend != "rule":
+                if det.found:
+                    srot_cur = float(env._last_controls.get("srot", 0.0))
+                    tilt_cur = float(st.get("tilt", env._last_controls.get("tilt", 0.0)))
+                    dx_m, dy_m = pixel_to_stage_delta(
+                        det.u_px - 512.0,
+                        det.v_px - 384.0,
+                        float(ro_hq.get("pixel", 1e-7)),
+                        srot=srot_cur,
+                        tilt=tilt_cur,
+                    )
+                    tx += dx_m
+                    ty += dy_m
+                cur_ro = env.readouts()
+                cur_st = cur_ro.get("stage", {})
+                cur_x = float(cur_st.get("x", 0.0))
+                cur_y = float(cur_st.get("y", 0.0))
+                cur_mag = float(cur_ro.get("mag", 0.0))
+                t_mag = float(ro_hq.get("mag", target_mag))
+                if (math.hypot(cur_x - tx, cur_y - ty) > 0.5e-6 or abs(cur_mag - t_mag) > 50.0) and not env.budget_exhausted():
+                    back_ctrl: dict[str, Any] = {"stageX": tx, "stageY": ty, "mag": t_mag}
+                    if best_focus is not None:
+                        back_ctrl["focus"] = best_focus
+                    env.set(**back_ctrl)
+                    env.wait(0.1)
+            answer: dict[str, Any] = {"x": tx, "y": ty}
         else:
-            val = det.equiv_diameter_m or det.length_m or det.gap_m or det.area_m2
+            if ("side length" in brief_low or "square" in brief_low) and det.area_m2 > 0:
+                val = math.sqrt(det.area_m2)
+            else:
+                val = det.equiv_diameter_m or det.length_m or det.gap_m or det.area_m2
             answer = {"value": float(val)}
 
         sub_reply: dict[str, Any] = {"dry_run": True}

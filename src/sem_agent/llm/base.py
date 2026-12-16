@@ -43,11 +43,14 @@ class Verification(BaseModel):
 
 
 def build_verify_prompt(spec: TaskSpec, proposal: dict[str, Any]) -> str:
-    """Shared self-verification prompt asking whether the overlay matches the target."""
+    """Strict visual-QC prompt requiring genuine defect evidence before approval."""
     return (
-        "You are verifying an automated SEM metrology/defect measurement overlay.\n"
+        "You are a strict quality-control verifier inspecting an SEM micrograph overlay.\n"
         f"Task: {spec.task_kind.value} ({spec.target_hint}). Proposed: {proposal}.\n"
-        "Does the red caliper/crosshair accurately span the requested target without locking onto an unrelated background structure?\n"
+        "First check whether the requested defect is ACTUALLY visible under the green box / red crosshair. "
+        "Normal semiconductor structures (straight pad edges/corners, MEMS comb fingers, regular metal tracks, "
+        "uniform pillar arrays, or blank noisy substrate) are NOT defects and MUST be rejected with approved=false.\n"
+        "Set approved=true ONLY if you clearly see the true requested defect accurately centered by the marker.\n"
         'Respond ONLY with JSON: {"approved": bool, "confidence": float, '
         '"issue": "short string or empty", "shift_px": [dx_px, dy_px]}.'
     )

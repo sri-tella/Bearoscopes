@@ -9,7 +9,7 @@ from typing import Any
 import cv2
 import networkx as nx
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import binary_fill_holes, distance_transform_edt
 from skimage.feature import peak_local_max
 from skimage.filters import frangi
 from skimage.measure import regionprops
@@ -101,23 +101,174 @@ def refine_mask_sam2(
     return bw
 
 
-def _suppress_periodic_background(img_u16: np.ndarray) -> np.ndarray:
-    """Suppress repeating structures via periodic self-subtraction when strong lattice/comb exists."""
+def _suppress_periodic_background_with_shift(img_u16: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
+    """Suppress repeating structures via periodic self-subtraction and report the applied shift."""
     res, shift = periodic_self_subtraction(img_u16)
     if shift == (0, 0):
-        return img_u16.astype(np.float32)
+        return img_u16.astype(np.float32), (0, 0)
     raw = img_u16.astype(np.float32)
     # Check if periodic shift cancels most of image variance -> periodic sample
     var_raw = float(np.var(raw))
     var_res = float(np.var(res))
     if var_raw > 1.0 and var_res < 0.45 * var_raw:
-        return res
-    return raw
+        return res, shift
+    return raw, (0, 0)
 
 
-def detect_particles(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
+def _suppress_periodic_background(img_u16: np.ndarray) -> np.ndarray:
+    """Suppress repeating structures via periodic self-subtraction when strong lattice/comb exists."""
+    res, _ = _suppress_periodic_background_with_shift(img_u16)
+    return res
+
+
+def _contour_solidity_circularity(comp_u8: np.ndarray, area: float) -> tuple[float, float]:
+    """Return contour (solidity, circularity) for compact particle filtering."""
+    cnts, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return 0.0, 0.0
+    cnt = max(cnts, key=cv2.contourArea)
+    hull = cv2.convexHull(cnt)
+    hull_area = max(float(cv2.contourArea(hull)), 1.0)
+    perim = max(float(cv2.arcLength(cnt, True)), 1.0)
+    sol = float(area) / hull_area
+    circ = 4.0 * math.pi * float(area) / (perim * perim)
+    return sol, circ
+
+
+def _detect_large_sphere_otsu(
+    img_u16: np.ndarray,
+    raw_u8: np.ndarray,
+    sm_raw: np.ndarray,
+    diff_pos: np.ndarray,
+    diff_abs: np.ndarray,
+    pixel_m: float,
+    min_diam_m: float = 0.0,
+) -> dict[str, Any] | None:
+    """Detect high-mag isolated large sphere via smoothed Otsu + linear-16bit 48-angle upper-limb gradient."""
+    h, w = raw_u8.shape
+    target_diff = diff_pos if float(np.max(diff_pos)) >= 25.0 else diff_abs
+    diff_u8 = np.clip(target_diff * 255.0 / max(float(np.max(target_diff)), 1.0), 0, 255).astype(np.uint8)
+    _, bw_lg = cv2.threshold(diff_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    n_lg, lbl_lg, st_lg, ct_lg = cv2.connectedComponentsWithStats(bw_lg)
+
+    best: dict[str, Any] | None = None
+    best_mask: np.ndarray | None = None
+    best_score = -1.0
+    for lbl in range(1, n_lg):
+        x, y, bw_x, bw_y, area = st_lg[lbl]
+        if area < 400 or area > 0.40 * h * w:
+            continue
+        if x <= 4 or y <= 4 or x + bw_x >= w - 4 or y + bw_y >= h - 4:
+            continue
+        cx_l, cy_l = float(ct_lg[lbl][0]), float(ct_lg[lbl][1])
+        if cx_l < 32.0 or cx_l > w - 32.0 or cy_l < 32.0 or cy_l > h - 32.0:
+            continue
+        aspect = min(bw_x, bw_y) / max(bw_x, bw_y, 1)
+        fill = area / max(float(bw_x * bw_y), 1.0)
+        if aspect < 0.55 or fill < 0.50:
+            continue
+        comp_mask = lbl_lg == lbl
+        sol, circ = _contour_solidity_circularity(comp_mask.astype(np.uint8), float(area))
+        if sol < 0.75 or circ < 0.45:
+            continue
+        eq_d_cand = 2.0 * math.sqrt(float(area) / math.pi) * pixel_m
+        if min_diam_m > 0.0 and eq_d_cand < min_diam_m:
+            continue
+        contrast = float(np.mean(diff_abs[comp_mask]))
+        if contrast < 22.0:
+            continue
+        sc = contrast * math.sqrt(area) * aspect * fill
+        if sc > best_score:
+            best_score = sc
+            best_mask = comp_mask
+            best = {
+                "cx": cx_l,
+                "cy": cy_l,
+                "bbox": (int(x), int(y), int(x + bw_x), int(y + bw_y)),
+                "area": float(area),
+                "peak": min(95.0, contrast * 1.2),
+                "aspect": aspect,
+                "mode": "otsu_large_sphere",
+            }
+
+    if best is not None and best_mask is not None:
+        r_area = math.sqrt(best["area"] / math.pi)
+        cx_l, cy_l = best["cx"], best["cy"]
+        # Use unclipped linear 16-bit frame (sigma=0.6) & upper+horizontal semicircle to avoid rim clipping & bottom shadow
+        gblur = cv2.GaussianBlur(img_u16.astype(np.float32), (3, 3), 0.6)
+        max_r_in_bounds = int(min(cx_l, w - 1 - cx_l, cy_l, h - 1 - cy_l))
+        r_end = min(int(round(1.6 * r_area)) + 10, max_r_in_bounds)
+        rs = np.arange(0.0, float(max(r_end, 1)), 0.5)
+        if len(rs) >= max(20, int(1.3 * r_area / 0.5)):
+            # Sample horizontal-band cones (+-0.30 rad around 0 and pi) to avoid bottom shadow & top-lit vertical shift
+            thetas = np.concatenate([
+                np.linspace(-0.30, 0.30, 18),
+                np.linspace(math.pi - 0.30, math.pi + 0.30, 18),
+            ])
+            cos_t = np.cos(thetas)
+            sin_t = np.sin(thetas)
+            prof = np.empty(len(rs), dtype=np.float32)
+            for k_r, r_val in enumerate(rs):
+                xs = np.clip(np.round(cx_l + r_val * cos_t).astype(int), 0, w - 1)
+                ys = np.clip(np.round(cy_l + r_val * sin_t).astype(int), 0, h - 1)
+                prof[k_r] = float(np.median(gblur[ys, xs]))
+            lo_i = max(2, int(0.45 * r_area / 0.5))
+            hi_i = min(len(prof) - 4, int(1.15 * r_area / 0.5))
+            if hi_i > lo_i + 1:
+                band = prof[lo_i:hi_i]
+                rim_hits = np.where(band >= 0.99 * float(np.max(band)))[0]
+                rim_i = lo_i + int(rim_hits[-1]) if len(rim_hits) else lo_i + int(np.argmax(band))
+                grad = np.diff(prof) / 0.5
+                search_end = min(len(grad) - 1, rim_i + max(6, int(0.45 * r_area / 0.5)))
+                if search_end > rim_i:
+                    outer_i = rim_i + int(np.argmin(grad[rim_i:search_end]))
+                    r_outer = float(rs[outer_i]) + 0.25
+                    if 0 < outer_i < len(grad) - 1:
+                        y0, y1, y2 = float(-grad[outer_i - 1]), float(-grad[outer_i]), float(-grad[outer_i + 1])
+                        den = y0 - 2.0 * y1 + y2
+                        if abs(den) > 1e-9:
+                            r_outer += float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5)) * 0.5
+                    diam_px = 0.985 * 2.0 * r_outer
+                    if 0.75 * r_area <= (0.5 * diam_px) <= 1.30 * r_area:
+                        best["grad_outer_diam_px"] = diam_px
+                        best["equiv_diam_px"] = diam_px
+    return best
+
+
+def detect_particles(img_u16: np.ndarray, pixel_m: float, min_diam_m: float = 0.0) -> DefectDetection:
     """Detect bright/dark particle contamination via periodic suppression + multi-scale morphology."""
-    bg_suppressed = _suppress_periodic_background(img_u16)
+    raw_u8 = _to_u8(img_u16)
+    h, w = raw_u8.shape
+    sm_raw = cv2.GaussianBlur(raw_u8, (15, 15), 4.0)
+    bg_med = float(np.median(sm_raw))
+    diff_pos = np.clip(sm_raw.astype(np.float32) - bg_med, 0.0, 255.0)
+    diff_abs = np.abs(sm_raw.astype(np.float32) - bg_med)
+
+    if min_diam_m >= 1.5e-6 and pixel_m <= 1.2e-7:
+        best_lg = _detect_large_sphere_otsu(img_u16, raw_u8, sm_raw, diff_pos, diff_abs, pixel_m, min_diam_m=min_diam_m)
+        if best_lg is not None:
+            vis_lg = cv2.cvtColor(raw_u8, cv2.COLOR_GRAY2RGB)
+            diam_px = float(best_lg.get("equiv_diam_px", 2.0 * math.sqrt(best_lg["area"] / math.pi)))
+            eq_d = diam_px * pixel_m
+            area_m2 = best_lg["area"] * pixel_m * pixel_m
+            x0, y0, x1, y1 = best_lg["bbox"]
+            cv2.rectangle(vis_lg, (x0, y0), (x1, y1), (0, 255, 0), 2)
+            cv2.drawMarker(vis_lg, (int(round(best_lg["cx"])), int(round(best_lg["cy"]))), (255, 0, 0), cv2.MARKER_CROSS, 16, 2)
+            return DefectDetection(
+                found=True,
+                u_px=best_lg["cx"],
+                v_px=best_lg["cy"],
+                bbox=best_lg["bbox"],
+                confidence=min(0.96, best_lg["peak"] / 80.0),
+                equiv_diameter_m=eq_d,
+                area_m2=area_m2,
+                annotated_rgb=vis_lg,
+                diagnostics=best_lg,
+            )
+
+    bg_suppressed, used_shift = _suppress_periodic_background_with_shift(img_u16)
     lo, hi = np.percentile(bg_suppressed, (0.5, 99.5))
     u8 = np.clip((bg_suppressed - float(lo)) * 255.0 / max(float(hi - lo), 1.0), 0, 255).astype(np.uint8)
     blur = cv2.GaussianBlur(u8, (5, 5), 1.0)
@@ -130,19 +281,29 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
     dev = np.abs(blur.astype(np.float32) - med)
     resp = np.maximum(np.maximum(wth, bth).astype(np.float32), 0.85 * dev)
 
+    diff_abs_u8 = np.clip(diff_abs * 255.0 / max(float(np.max(diff_abs)), 1.0), 0, 255).astype(np.uint8)
+    _, bw_raw_host = cv2.threshold(diff_abs_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bw_raw_host = cv2.morphologyEx(bw_raw_host, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    bw_raw_host = cv2.morphologyEx(bw_raw_host, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    _, lbl_raw, st_raw, _ = cv2.connectedComponentsWithStats(bw_raw_host)
+
     thr = max(float(np.mean(resp) + 3.5 * np.std(resp)), 24.0)
     bw = (resp >= thr).astype(np.uint8) * 255
     bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
     n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
-    h, w = u8.shape
     best: dict[str, Any] | None = None
     best_score = -1.0
+    ring_kernel = np.ones((19, 19), np.uint8)
+    mx = max(4, abs(used_shift[0]) + 8) if used_shift != (0, 0) else 4
+    my = max(4, abs(used_shift[1]) + 8) if used_shift != (0, 0) else 4
 
     for lbl in range(1, n_lbl):
         x, y, bw_x, bw_y, area = stats[lbl]
         if area < 30 or area > 0.20 * h * w:
+            continue
+        if x <= mx or y <= my or x + bw_x >= w - mx or y + bw_y >= h - my:
             continue
         cx_l, cy_l = float(centroids[lbl][0]), float(centroids[lbl][1])
         if cx_l < 16.0 or cx_l > w - 16.0 or cy_l < 16.0 or cy_l > h - 16.0:
@@ -150,11 +311,40 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
         aspect = min(bw_x, bw_y) / max(bw_x, bw_y, 1)
         if aspect < 0.45:
             continue
-        # Circularity check favors compact particles over leftover straight edge slivers
+        # Circularity & solidity checks reject comb-tip rims and edge slivers
         fill = area / max(float(bw_x * bw_y), 1.0)
         if fill < 0.40:
             continue
-        peak_resp = float(np.max(resp[labels == lbl]))
+        comp_mask = labels == lbl
+        comp_u8 = comp_mask.astype(np.uint8)
+        sol, circ = _contour_solidity_circularity(comp_u8, float(area))
+        if sol < 0.65 or circ < 0.35:
+            continue
+        eq_d_cand = 2.0 * math.sqrt(float(area) / math.pi) * pixel_m
+        if min_diam_m > 0.0 and eq_d_cand < min_diam_m:
+            continue
+        # Verify positive contrast in the raw frame so dark groove shadows & periodic ghosts are rejected
+        ring = (cv2.dilate(comp_u8, ring_kernel) > 0) & (~comp_mask)
+        in_raw = float(np.mean(raw_u8[comp_mask]))
+        ring_raw = float(np.mean(raw_u8[ring])) if np.any(ring) else in_raw
+        if np.any(ring) and (in_raw - ring_raw) < 18.0:
+            continue
+        # Reject bright speckles within 4 px of a border-touching host (comb/pad walls) unless large or extreme contrast
+        host_patch = lbl_raw[max(0, y - 4) : min(h, y + bw_y + 4), max(0, x - 4) : min(w, x + bw_x + 4)]
+        host_ids = [int(hid) for hid in np.unique(host_patch) if hid > 0]
+        on_border_host = any(
+            (st_raw[hid][0] <= 2 or st_raw[hid][1] <= 2 or st_raw[hid][0] + st_raw[hid][2] >= w - 2 or st_raw[hid][1] + st_raw[hid][3] >= h - 2)
+            and st_raw[hid][4] > 5 * area
+            for hid in host_ids
+        )
+        if on_border_host and eq_d_cand < max(min_diam_m, 1.0e-6) and (in_raw - ring_raw) < 55.0:
+            continue
+        if on_border_host and np.any(ring):
+            in_mean = float(np.mean(sm_raw[comp_mask]))
+            ring_mean = float(np.mean(sm_raw[ring]))
+            if in_mean - ring_mean < 28.0:
+                continue
+        peak_resp = float(np.max(resp[comp_mask]))
         score = peak_resp * math.sqrt(area) * aspect * fill
         if score > best_score:
             best_score = score
@@ -168,47 +358,14 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
             }
 
     if best is None and pixel_m <= 1.2e-7:
-        raw_u8 = _to_u8(img_u16)
-        sm = cv2.GaussianBlur(raw_u8, (15, 15), 4.0)
-        bg_med = float(np.median(sm))
-        diff = np.abs(sm.astype(np.float32) - bg_med)
-        diff_u8 = np.clip(diff * 255.0 / max(float(np.max(diff)), 1.0), 0, 255).astype(np.uint8)
-        _, bw_lg = cv2.threshold(diff_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-        bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
-        n_lg, lbl_lg, st_lg, ct_lg = cv2.connectedComponentsWithStats(bw_lg)
-        for lbl in range(1, n_lg):
-            x, y, bw_x, bw_y, area = st_lg[lbl]
-            if area < 400 or area > 0.40 * h * w:
-                continue
-            cx_l, cy_l = float(ct_lg[lbl][0]), float(ct_lg[lbl][1])
-            if cx_l < 32.0 or cx_l > w - 32.0 or cy_l < 32.0 or cy_l > h - 32.0:
-                continue
-            aspect = min(bw_x, bw_y) / max(bw_x, bw_y, 1)
-            fill = area / max(float(bw_x * bw_y), 1.0)
-            if aspect < 0.45 or fill < 0.45:
-                continue
-            contrast = float(np.mean(diff[lbl_lg == lbl]))
-            if contrast < 22.0:
-                continue
-            sc = contrast * math.sqrt(area) * aspect * fill
-            if sc > best_score:
-                best_score = sc
-                best = {
-                    "cx": cx_l,
-                    "cy": cy_l,
-                    "bbox": (int(x), int(y), int(x + bw_x), int(y + bw_y)),
-                    "area": float(area),
-                    "peak": min(95.0, contrast * 1.2),
-                    "aspect": aspect,
-                    "mode": "otsu_large_sphere",
-                }
+        best = _detect_large_sphere_otsu(img_u16, raw_u8, sm_raw, diff_pos, diff_abs, pixel_m, min_diam_m=min_diam_m)
 
     vis = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
     if best is None:
         return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
-    eq_d = 2.0 * math.sqrt(best["area"] / math.pi) * pixel_m
+    diam_px = float(best.get("equiv_diam_px", 2.0 * math.sqrt(best["area"] / math.pi)))
+    eq_d = diam_px * pixel_m
     area_m2 = best["area"] * pixel_m * pixel_m
     x0, y0, x1, y1 = best["bbox"]
     cv2.rectangle(vis, (x0, y0), (x1, y1), (0, 255, 0), 2)
@@ -290,10 +447,105 @@ def _is_truly_periodic(img_u16: np.ndarray, shift: tuple[int, int]) -> bool:
     return v_raw > 1.0 and float(np.var(diff)) < 0.35 * v_raw
 
 
-def detect_cracks(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
+def _segment_gold_pad_interior(f: np.ndarray) -> np.ndarray:
+    """Segment the flat bright interior of gold bond pads while filling interior cracks."""
+    h, w = f.shape
+    f_sm = cv2.GaussianBlur(f, (15, 15), 3.0)
+    p05, p50, p90 = np.percentile(f_sm, (5.0, 50.0, 90.0))
+    if float(p90 - p05) < 0.25:
+        pad_int = np.zeros((h, w), dtype=bool)
+        if float(p50) >= 0.30 and h > 48 and w > 48:
+            pad_int[24 : h - 24, 24 : w - 24] = True
+        return pad_int
+    u8_sm = np.clip(f_sm * 255.0, 0, 255).astype(np.uint8)
+    _, otsu = cv2.threshold(u8_sm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    closed = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, np.ones((45, 45), np.uint8))
+    filled = binary_fill_holes(closed > 0).astype(np.uint8) * 255
+    eroded = cv2.erode(filled, np.ones((41, 41), np.uint8)) > 0
+    if h > 48 and w > 48:
+        eroded[:24, :] = False
+        eroded[-24:, :] = False
+        eroded[:, :24] = False
+        eroded[:, -24:] = False
+    return eroded
+
+
+def _detect_pad_crack(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
+    """Detect dark cracks strictly inside gold bond pad interiors using MAD-gated dark_blur."""
+    u8 = _to_u8(img_u16)
+    h, w = u8.shape
+    f = u8.astype(np.float32) / 255.0
+    pad_int = _segment_gold_pad_interior(f)
+    vis = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
+    if int(np.count_nonzero(pad_int)) < 800:
+        return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+
+    f_blur = cv2.GaussianBlur(f, (5, 5), 1.5)
+    vals_b = f_blur[pad_int]
+    pad_med_b = float(np.median(vals_b))
+    mad_b = float(np.median(np.abs(vals_b - pad_med_b))) * 1.4826
+    dark_blur = np.clip(pad_med_b - f_blur, 0.0, 1.0)
+    dark_blur[~pad_int] = 0.0
+
+    thr_db = max(0.18, 5.5 * mad_b)
+    bw = (dark_blur >= thr_db).astype(np.uint8)
+    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
+
+    best: dict[str, Any] | None = None
+    best_mask: np.ndarray | None = None
+    best_score = -1.0
+    for lbl in range(1, n_lbl):
+        x, y, bx, by, area = stats[lbl]
+        if area < 30:
+            continue
+        diag = math.hypot(bx, by)
+        if diag < 25.0:
+            continue
+        comp_mask = labels == lbl
+        mdb = float(np.mean(dark_blur[comp_mask]))
+        mxdb = float(np.max(dark_blur[comp_mask]))
+        elong = diag / max(math.sqrt(area), 1.0)
+        if mdb < 0.20 or mxdb < 0.32 or elong < 1.6:
+            continue
+        score = diag * elong * mdb
+        if score > best_score:
+            best_score = score
+            best_mask = comp_mask
+            best = {
+                "cx": float(centroids[lbl][0]),
+                "cy": float(centroids[lbl][1]),
+                "bbox": (int(x), int(y), int(x + bx), int(y + by)),
+                "diag": diag,
+                "area": float(area),
+            }
+
+    if best is None or best_mask is None:
+        return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+
+    skel = skeletonize(best_mask)
+    length_px = max(float(np.count_nonzero(skel)), best["diag"])
+    x0, y0, x1, y1 = best["bbox"]
+    cv2.rectangle(vis, (x0, y0), (x1, y1), (0, 255, 0), 2)
+    return DefectDetection(
+        found=True,
+        u_px=best["cx"],
+        v_px=best["cy"],
+        bbox=best["bbox"],
+        confidence=0.88,
+        length_m=length_px * pixel_m,
+        area_m2=best["area"] * pixel_m * pixel_m,
+        annotated_rgb=vis,
+    )
+
+
+def detect_cracks(img_u16: np.ndarray, pixel_m: float, pad_only: bool = False) -> DefectDetection:
     """Detect dark microcracks via periodic/substrate suppression + Frangi ridge filter."""
+    if pad_only:
+        return _detect_pad_crack(img_u16, pixel_m)
     res, shift = periodic_self_subtraction(img_u16)
     is_per = _is_truly_periodic(img_u16, shift)
+    dark_blur: np.ndarray | None = None
     if is_per:
         lo, hi = np.percentile(res, (0.5, 99.5))
         f = np.clip((res - float(lo)) / max(float(hi - lo), 1.0), 0.0, 1.0).astype(np.float32)
@@ -301,26 +553,37 @@ def detect_cracks(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
         ridge = frangi(f, sigmas=range(1, 4), black_ridges=False).astype(np.float32)
     else:
         u8 = _to_u8(img_u16)
+        h_u8, w_u8 = u8.shape
         f = u8.astype(np.float32) / 255.0
         sub_med = float(np.median(f))
         f_smooth = cv2.GaussianBlur(f, (9, 9), 2.0)
         bright_mask = (f_smooth > min(0.92, sub_med + 0.22)).astype(np.uint8)
-        near_bright = cv2.dilate(bright_mask, np.ones((17, 17), np.uint8)) > 0
+        pad_int = cv2.erode(bright_mask, np.ones((21, 21), np.uint8)) > 0
+        bright_edge = (cv2.dilate(bright_mask, np.ones((17, 17), np.uint8)) > 0) & (~pad_int)
+
+        f_blur = cv2.GaussianBlur(f, (5, 5), 1.5)
         raw_f = img_u16.astype(np.float32)
         ea = float(np.var(cv2.GaussianBlur(raw_f, (7, 7), 2.0))) / max(float(np.var(raw_f)), 1e-8)
+        mask_out = bright_edge
         if ea < 0.08:
-            f_blur = cv2.GaussianBlur(f, (5, 5), 1.5)
             rb = frangi(f_blur, sigmas=range(1, 4), black_ridges=True).astype(np.float32)
-            rb[near_bright] = 0.0
+            rb[mask_out] = 0.0
             rb_rat = float(np.max(rb)) / max(float(np.percentile(rb, 99.0)), 1e-8)
             if rb_rat < 3.8:
-                h_u8, w_u8 = u8.shape
                 vis_blank = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
                 return DefectDetection(False, w_u8 / 2.0, h_u8 / 2.0, (0, 0, w_u8, h_u8), 0.1, annotated_rgb=vis_blank)
-        dark_below_sub = np.clip(sub_med - f, 0.0, 1.0)
-        dark_below_sub[near_bright] = 0.0
+
         ridge = frangi(f, sigmas=range(1, 4), black_ridges=True).astype(np.float32)
-        ridge[near_bright] = 0.0
+        dark_below_sub = np.clip(sub_med - f, 0.0, 1.0)
+        dark_blur = np.clip(float(np.median(f_blur)) - f_blur, 0.0, 1.0)
+        if int(np.count_nonzero(pad_int)) >= 1500:
+            pad_med = float(np.median(f[pad_int]))
+            dark_below_sub[pad_int] = np.clip(pad_med - f[pad_int], 0.0, 1.0)
+            pad_med_b = float(np.median(f_blur[pad_int]))
+            dark_blur[pad_int] = np.clip(pad_med_b - f_blur[pad_int], 0.0, 1.0)
+        dark_below_sub[bright_edge] = 0.0
+        dark_blur[bright_edge] = 0.0
+        ridge[bright_edge] = 0.0
 
     u8 = _to_u8(img_u16)
     ridge_norm = ridge / max(float(np.max(ridge)), 1e-8)
@@ -346,6 +609,10 @@ def detect_cracks(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
         darkness = float(np.mean(dark_below_sub[comp_mask]))
         if darkness < 0.03:
             continue
+        if dark_blur is not None:
+            mean_db = float(np.mean(dark_blur[comp_mask]))
+            if mean_db < 0.045:
+                continue
         elongation = diag / max(math.sqrt(area), 1.0)
         score = diag * elongation * darkness
         if score > best_score:
@@ -582,12 +849,14 @@ def run_defect_detector(
     img_u16: np.ndarray,
     pixel_m: float,
     anomaly_dino: AnomalyDINO | None = None,
+    pad_only: bool = False,
+    min_diam_m: float = 0.0,
 ) -> DefectDetection:
     """Route to the defect-specific detector."""
     if task_kind == TaskKind.DEFECT_PARTICLE:
-        return detect_particles(img_u16, pixel_m)
+        return detect_particles(img_u16, pixel_m, min_diam_m=min_diam_m)
     if task_kind == TaskKind.DEFECT_CRACK:
-        return detect_cracks(img_u16, pixel_m)
+        return detect_cracks(img_u16, pixel_m, pad_only=pad_only)
     if task_kind == TaskKind.DEFECT_BROKEN_CONNECTION:
         return detect_broken_connection(img_u16, pixel_m)
     return detect_fabrication_defect(img_u16, pixel_m, anomaly_dino=anomaly_dino)

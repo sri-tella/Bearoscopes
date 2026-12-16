@@ -37,10 +37,10 @@ class MiniMaxCodingPlanVisionLLM(VisionLLM):
         self.timeout_s = timeout_s
         self._fallback = RuleVisionLLM(max_calls=max_calls)
 
-    def _call_vlm(self, img_u8: np.ndarray, prompt: str) -> str:
+    def _call_vlm(self, img_u8: np.ndarray, prompt: str, max_size: int = 768) -> str:
         if not self.api_key:
             raise RuntimeError("MINIMAX_API_KEY not set")
-        b64, _ = encode_png_b64(img_u8, max_size=512)
+        b64, _ = encode_png_b64(img_u8, max_size=max_size)
         payload = {
             "prompt": prompt,
             "image_url": f"data:image/png;base64,{b64}",
@@ -74,16 +74,17 @@ class MiniMaxCodingPlanVisionLLM(VisionLLM):
             return self._fallback.locate_roi(img_u8, spec, meta)
         grid = draw_grid_overlay(img_u8)
         h, w = img_u8.shape[:2]
+        note = f" Grid context: {meta['note']}." if isinstance(meta, dict) and meta.get("note") else ""
         prompt = (
-            "You are inspecting a 1024x768 SEM micrograph with cyan pixel grid labels.\n"
+            f"You are inspecting a {w}x{h} SEM micrograph with cyan pixel grid labels.{note}\n"
             f"Specimen: {spec.specimen}. Target: {spec.target_hint}.\n"
-            "Locate the target region in full 1024x768 pixel coordinates.\n"
+            f"Locate the target region in full {w}x{h} pixel coordinates.\n"
             'Respond ONLY with JSON: {"found": true, "u_px": float, "v_px": float, '
             '"x0_px": float, "y0_px": float, "x1_px": float, "y1_px": float, '
             '"confidence": float, "reason": "short string"}.'
         )
         try:
-            text = self._call_vlm(grid, prompt)
+            text = self._call_vlm(grid, prompt, max_size=max(w, h, 1024))
             data = extract_json_block(text)
             box = ROIBox(**data)
             box.u_px = float(np.clip(box.u_px, 0.0, float(w)))
@@ -104,7 +105,7 @@ class MiniMaxCodingPlanVisionLLM(VisionLLM):
             return self._fallback.verify_result(annotated_rgb, spec, proposal)
         prompt = build_verify_prompt(spec, proposal)
         try:
-            text = self._call_vlm(annotated_rgb, prompt)
+            text = self._call_vlm(annotated_rgb, prompt, max_size=768)
             data = extract_json_block(text)
             return Verification(**data)
         except Exception as exc:
