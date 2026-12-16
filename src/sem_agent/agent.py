@@ -773,7 +773,7 @@ class UniversalSEMAgent:
             else:
                 env.set(mag=8000.0)
             if not env.budget_exhausted():
-                self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=1.5e-6)
+                self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=1.0e-6)
             img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
             det = measure_pillar_cone_angle_rad(img_hq, float(ro_hq["pixel"]), pillar_height_m=pillar_h_m)
         elif is_track_defect:
@@ -1686,6 +1686,12 @@ class UniversalSEMAgent:
             "answer": answer,
             "submission": sub_reply,
             "confidence": det.confidence,
+            "alignment": {
+                "actions": align_rep.actions_spent,
+                "gun_transmission": align_rep.gun_transmission,
+                "ap_wobble_px": align_rep.ap_wobble_px,
+                "sc_shift_px": align_rep.sc_shift_px,
+            },
             "actions_used": env.telemetry.actions_used,
             "frames_acquired": env.telemetry.frames_acquired,
             "wall_elapsed_s": env.telemetry.wall_elapsed_s,

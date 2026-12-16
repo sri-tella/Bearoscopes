@@ -1161,10 +1161,11 @@ def measure_pillar_cone_angle_rad(
     map_x = (70.0 + rr_grid * np.cos(th)).astype(np.float32)
     map_y = (70.0 + rr_grid * np.sin(th)).astype(np.float32)
     rad_prof = cv2.remap(c0.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR).mean(axis=0).astype(np.float64)
+    rps = cv2.GaussianBlur(rad_prof.reshape(1, -1).astype(np.float32), (0, 0), 0.8).ravel().astype(np.float64)
     lo_in = max(2, int(0.15 * len(rs)))
     pk_start = max(lo_in + 1, int(0.20 * len(rs)))
     pk_end = max(pk_start + 1, min(len(rs) - 2, int(0.88 * len(rs))))
-    pk_idx = pk_start + int(np.argmax(rad_prof[pk_start:pk_end]))
+    pk_idx = pk_start + int(np.argmax(rps[pk_start:pk_end]))
     def _interp_crossing(rs_arr: np.ndarray, prof: np.ndarray, target: float, i0: int, i1: int) -> float:
         i0_c = max(0, min(len(rs_arr) - 1, i0))
         i1_c = max(i0_c, min(len(rs_arr) - 1, i1))
@@ -1178,21 +1179,23 @@ def measure_pillar_cone_angle_rad(
                 return float(rseg[k] + (target - va) / (vb - va) * (rseg[k + 1] - rseg[k]))
         return float(rseg[int(np.argmin(np.abs(seg - target)))])
 
-    dr = np.gradient(rad_prof, 0.5)
+    dr = np.gradient(rps, 0.5)
     out_end = max(pk_idx + 1, len(rs) - 1)
     out_idx = pk_idx + int(np.argmin(dr[pk_idx:out_end]))
     in_idx = lo_in + int(np.argmax(dr[lo_in : pk_idx + 1]))
     rt_grad = float(rs[0]) + 0.5 * _subpixel_peak_1d(dr, in_idx)
     r_base_px = float(rs[0]) + 0.5 * _subpixel_peak_1d(-dr, out_idx)
-    pk = float(rad_prof[pk_idx])
-    min_out = float(np.min(rad_prof[pk_idx:]))
-    w2080_px: float | None = None
-    if (pk - min_out) > 100.0:
-        r_o80 = _interp_crossing(rs, rad_prof, min_out + 0.80 * (pk - min_out), pk_idx, len(rs) - 1)
-        r_o20 = _interp_crossing(rs, rad_prof, min_out + 0.20 * (pk - min_out), pk_idx, len(rs) - 1)
-        r_base_px = _interp_crossing(rs, rad_prof, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
-        w2080_px = float(r_o20 - r_o80)
-        dr_px = 3.05 * (w2080_px + 0.6)
+    core = float(np.mean(rps[: max(4, int(0.12 * len(rs)))]))
+    pk = float(rps[pk_idx])
+    min_out = float(np.min(rps[pk_idx:]))
+    fwhm_c_px: float | None = None
+    r_in50_px: float | None = None
+    if (pk - min_out) > 100.0 and (pk - core) > 50.0:
+        r_base_px = _interp_crossing(rs, rps, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
+        r_in50_px = _interp_crossing(rs, rps, core + 0.50 * (pk - core), 0, pk_idx)
+        fwhm_c_px = float(r_base_px - r_in50_px)
+        c0_px = 40.3e-9 / max(pixel_size_m, 1e-12)
+        dr_px = 2.0 * max(fwhm_c_px - c0_px, 0.25)
         r_top_px = max(1.0, r_base_px - dr_px)
     else:
         r_top_px = rt_grad
@@ -1225,8 +1228,10 @@ def measure_pillar_cone_angle_rad(
         "folds": cnt,
         "pillar_height_m": pillar_height_m,
     }
-    if w2080_px is not None:
-        diag["w2080_px"] = w2080_px
+    if fwhm_c_px is not None:
+        diag["fwhm_c_px"] = fwhm_c_px
+    if r_in50_px is not None:
+        diag["r_in50_px"] = r_in50_px
     return DefectDetection(
         found=cnt >= 4 and r_base_px > r_top_px,
         u_px=w / 2.0,
