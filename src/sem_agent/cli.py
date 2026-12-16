@@ -166,6 +166,8 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
         return 1
     c = Client(sec.semtwin_url, key, timeout=90.0)
     sess = None
+    is_practice = False
+    run_status: str | None = None
     try:
         ch_desc = c.challenge(args.challenge_id)
         is_practice = (
@@ -187,6 +189,7 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
         cfg = AgentConfig(llm_backend=args.llm, use_dinov2=not getattr(args, "no_dino", False))
         agent = UniversalSEMAgent(config=cfg, secrets=sec)
         res = agent.solve(sess, ch_desc, dry_run=args.dry_run)
+        run_status = str((res.submission_reply or {}).get("status", ""))
         print(json.dumps({
             "challenge_id": res.challenge_id,
             "answer": res.answer,
@@ -199,6 +202,11 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
         return 0
     finally:
         if sess is not None:
+            if is_practice and run_status in ("open", "", None):
+                try:
+                    sess.give_up()
+                except Exception:
+                    pass
             try:
                 sess.close()
             except Exception:

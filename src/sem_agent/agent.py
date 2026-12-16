@@ -572,22 +572,47 @@ class UniversalSEMAgent:
 
             det = run_defect_detector(spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino)
             img_hq, ro_hq = img_ov, ro_ov
+            best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, -1.0
             for _, c_ro, u_c, v_c, _ in candidates[:2]:
                 if env.budget_exhausted():
                     break
-                center_pixel(env, u_c, v_c, ro=c_ro, mag=2400.0)
+                if spec.task_kind == TaskKind.DEFECT_CRACK and spec.specimen == "soimems":
+                    center_pixel(env, u_c, v_c, ro=c_ro, mag=1000.0)
+                    im_mid, ro_mid = env.acquire_fast(res="512x384", dwell=5e-7)
+                    det_mid = run_defect_detector(spec.task_kind, im_mid, float(ro_mid["pixel"]), anomaly_dino=dino)
+                    if det_mid.found:
+                        center_pixel(env, det_mid.u_px, det_mid.v_px, ro=ro_mid, mag=2400.0)
+                    else:
+                        env.set(mag=2400.0)
+                else:
+                    center_pixel(env, u_c, v_c, ro=c_ro, mag=2400.0)
                 if not env.budget_exhausted():
                     self.aligner.micro_autofocus(env, refine_stig=False)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                 det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+
+                recenter_xy: tuple[float, float] | None = None
                 if det_hq.found:
-                    center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
-                    ro_hq = env.readouts()
-                    det = det_hq
+                    recenter_xy = (det_hq.u_px, det_hq.v_px)
+                elif self.config.use_dinov2:
+                    dino_hq = dino.score(img_hq)
+                    if dino_hq.boxes and dino_hq.max_score > 0.35:
+                        x0, y0, x1, y1, _ = dino_hq.boxes[0]
+                        recenter_xy = (0.5 * (x0 + x1), 0.5 * (y0 + y1))
+
+                if recenter_xy is not None and not env.budget_exhausted():
+                    center_pixel(env, recenter_xy[0], recenter_xy[1], ro=ro_hq)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                    det_centered = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+                    det = det_centered if det_centered.found else det_hq
+                    if not det.found:
+                        cv2.drawMarker(det.annotated_rgb, (512, 384), (255, 0, 0), cv2.MARKER_CROSS, 24, 2)
                 else:
                     det = det_hq
                     cv2.drawMarker(det.annotated_rgb, (512, 384), (255, 0, 0), cv2.MARKER_CROSS, 24, 2)
 
+                approved = False
+                should_break = False
                 if self.vlm.can_call():
                     ver = self.vlm.verify_result(
                         det.annotated_rgb,
@@ -596,8 +621,9 @@ class UniversalSEMAgent:
                     )
                     det.diagnostics["vlm_verification"] = ver.model_dump()
                     if ver.approved:
-                        break
-                    if ver.shift_px and len(ver.shift_px) >= 2 and not env.budget_exhausted():
+                        approved = True
+                        should_break = True
+                    elif ver.shift_px and len(ver.shift_px) >= 2 and not env.budget_exhausted():
                         dx, dy = float(ver.shift_px[0]), float(ver.shift_px[1])
                         if 4.0 <= math.hypot(dx, dy) < 200.0:
                             center_pixel(env, 512.0 + dx, 384.0 + dy, ro=ro_hq)
@@ -606,7 +632,15 @@ class UniversalSEMAgent:
                             if det_retry.found:
                                 det = det_retry
                             det.diagnostics["vlm_recentered_shift_px"] = [dx, dy]
-                            break
+                            should_break = True
+
+                cand_rank = (1.0 if approved else 0.0) + (det.confidence if det.found else 0.0)
+                if cand_rank > best_rank:
+                    best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, cand_rank
+                if should_break:
+                    break
+
+            det, img_hq, ro_hq = best_det, best_img_hq, best_ro_hq
 
         if spec.answer_type == "locate":
             st = ro_hq.get("stage", {})

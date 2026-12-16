@@ -167,6 +167,43 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
                 "aspect": aspect,
             }
 
+    if best is None and pixel_m <= 1.2e-7:
+        raw_u8 = _to_u8(img_u16)
+        sm = cv2.GaussianBlur(raw_u8, (15, 15), 4.0)
+        bg_med = float(np.median(sm))
+        diff = np.abs(sm.astype(np.float32) - bg_med)
+        diff_u8 = np.clip(diff * 255.0 / max(float(np.max(diff)), 1.0), 0, 255).astype(np.uint8)
+        _, bw_lg = cv2.threshold(diff_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+        bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        n_lg, lbl_lg, st_lg, ct_lg = cv2.connectedComponentsWithStats(bw_lg)
+        for lbl in range(1, n_lg):
+            x, y, bw_x, bw_y, area = st_lg[lbl]
+            if area < 400 or area > 0.40 * h * w:
+                continue
+            cx_l, cy_l = float(ct_lg[lbl][0]), float(ct_lg[lbl][1])
+            if cx_l < 32.0 or cx_l > w - 32.0 or cy_l < 32.0 or cy_l > h - 32.0:
+                continue
+            aspect = min(bw_x, bw_y) / max(bw_x, bw_y, 1)
+            fill = area / max(float(bw_x * bw_y), 1.0)
+            if aspect < 0.45 or fill < 0.45:
+                continue
+            contrast = float(np.mean(diff[lbl_lg == lbl]))
+            if contrast < 22.0:
+                continue
+            sc = contrast * math.sqrt(area) * aspect * fill
+            if sc > best_score:
+                best_score = sc
+                best = {
+                    "cx": cx_l,
+                    "cy": cy_l,
+                    "bbox": (int(x), int(y), int(x + bw_x), int(y + bw_y)),
+                    "area": float(area),
+                    "peak": min(95.0, contrast * 1.2),
+                    "aspect": aspect,
+                    "mode": "otsu_large_sphere",
+                }
+
     vis = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
     if best is None:
         return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
@@ -256,7 +293,8 @@ def _is_truly_periodic(img_u16: np.ndarray, shift: tuple[int, int]) -> bool:
 def detect_cracks(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
     """Detect dark microcracks via periodic/substrate suppression + Frangi ridge filter."""
     res, shift = periodic_self_subtraction(img_u16)
-    if _is_truly_periodic(img_u16, shift):
+    is_per = _is_truly_periodic(img_u16, shift)
+    if is_per:
         lo, hi = np.percentile(res, (0.5, 99.5))
         f = np.clip((res - float(lo)) / max(float(hi - lo), 1.0), 0.0, 1.0).astype(np.float32)
         dark_below_sub = f
@@ -268,6 +306,17 @@ def detect_cracks(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
         f_smooth = cv2.GaussianBlur(f, (9, 9), 2.0)
         bright_mask = (f_smooth > min(0.92, sub_med + 0.22)).astype(np.uint8)
         near_bright = cv2.dilate(bright_mask, np.ones((17, 17), np.uint8)) > 0
+        raw_f = img_u16.astype(np.float32)
+        ea = float(np.var(cv2.GaussianBlur(raw_f, (7, 7), 2.0))) / max(float(np.var(raw_f)), 1e-8)
+        if ea < 0.08:
+            f_blur = cv2.GaussianBlur(f, (5, 5), 1.5)
+            rb = frangi(f_blur, sigmas=range(1, 4), black_ridges=True).astype(np.float32)
+            rb[near_bright] = 0.0
+            rb_rat = float(np.max(rb)) / max(float(np.percentile(rb, 99.0)), 1e-8)
+            if rb_rat < 3.8:
+                h_u8, w_u8 = u8.shape
+                vis_blank = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
+                return DefectDetection(False, w_u8 / 2.0, h_u8 / 2.0, (0, 0, w_u8, h_u8), 0.1, annotated_rgb=vis_blank)
         dark_below_sub = np.clip(sub_med - f, 0.0, 1.0)
         dark_below_sub[near_bright] = 0.0
         ridge = frangi(f, sigmas=range(1, 4), black_ridges=True).astype(np.float32)
