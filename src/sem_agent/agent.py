@@ -466,68 +466,147 @@ class UniversalSEMAgent:
         dry_run: bool = False,
     ) -> SolveResult:
         dino = self._get_dino()
-        dino._ref_patches = None
+        dino.reset_memory_bank()
         img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=5e-7)
         stage_map.record(ro_ov, sharpness=compute_sharpness(img_ov))
 
-        det: DefectDetection = run_defect_detector(
-            spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino
-        )
+        if self.config.llm_backend == "rule":
+            det: DefectDetection = run_defect_detector(
+                spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino
+            )
+            if (not det.found or det.confidence < 0.5) and not env.budget_exhausted():
+                tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)
+                extra_refs: list[np.ndarray] = [img_ov]
+                best_det = det
+                best_ro = ro_ov
+                for tx, ty in tiles[1:5]:
+                    if env.budget_exhausted():
+                        break
+                    im_t, ro_t = env.acquire_fast(res="512x384", dwell=4e-7, stageX=tx, stageY=ty)
+                    extra_refs.append(im_t)
+                    if len(extra_refs) >= 4:
+                        dino.fit_reference_tiles(extra_refs, outlier_trim_frac=0.10)
+                    cand = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino)
+                    if cand.found and cand.confidence > best_det.confidence:
+                        best_det, best_ro = cand, ro_t
+                det, ro_ov = best_det, best_ro
 
-        # If first overview frame yields low confidence, sweep compact spiral tiles
-        if (not det.found or det.confidence < 0.5) and not env.budget_exhausted():
+            center_pixel(env, det.u_px, det.v_px, ro=ro_ov, mag=2400.0)
+            if not env.budget_exhausted():
+                self.aligner.micro_autofocus(env, refine_stig=False)
+
+            img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+            det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+            if det_hq.found:
+                center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                ro_hq = env.readouts()
+                det = det_hq
+        else:
+            # Whole-die 3x3 scan at overview mag, specimen-wide DINOv2 reference bank, and contact-sheet VLM routing
             tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)
-            extra_refs: list[np.ndarray] = [img_ov]
-            best_det = det
-            best_ro = ro_ov
-            for tx, ty in tiles[1:5]:
+            tile_records: list[tuple[np.ndarray, dict[str, Any]]] = [(img_ov, ro_ov)]
+            for tx, ty in tiles[1:9]:
                 if env.budget_exhausted():
                     break
                 im_t, ro_t = env.acquire_fast(res="512x384", dwell=4e-7, stageX=tx, stageY=ty)
-                extra_refs.append(im_t)
-                if len(extra_refs) >= 4:
-                    dino.fit_reference_tiles(extra_refs, outlier_trim_frac=0.10)
-                cand = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino)
-                if cand.found and cand.confidence > best_det.confidence:
-                    best_det, best_ro = cand, ro_t
-            det, ro_ov = best_det, best_ro
+                tile_records.append((im_t, ro_t))
+                stage_map.record(ro_t, sharpness=compute_sharpness(im_t))
 
-        if not det.found and self.config.llm_backend != "rule" and self.vlm.can_call():
-            vlm_roi = self.vlm.locate_roi(_to_u8(img_ov), spec, {"mag": ro_ov.get("mag")})
-            if vlm_roi.found:
-                det.found = True
-                det.u_px = vlm_roi.u_px
-                det.v_px = vlm_roi.v_px
-                det.confidence = vlm_roi.confidence
+            dino.fit_reference_tiles([im for im, _ in tile_records], outlier_trim_frac=0.10)
 
-        # Batch slew + mag=2400 into ONE set() call
-        center_pixel(env, det.u_px, det.v_px, ro=ro_ov, mag=2400.0)
-        if not env.budget_exhausted():
-            self.aligner.micro_autofocus(env, refine_stig=False)
+            scored_cands: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+            for im_t, ro_t in tile_records:
+                d_t = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino)
+                dino_res = dino.score(im_t)
+                hm = dino_res.heatmap
+                if hm.shape[0] > 48 and hm.shape[1] > 48:
+                    hm_int = hm[24:-24, 24:-24]
+                    py, px = np.unravel_index(int(np.argmax(hm_int)), hm_int.shape)
+                    du_px, dv_px = float(px + 24), float(py + 24)
+                else:
+                    du_px, dv_px = float(im_t.shape[1] / 2.0), float(im_t.shape[0] / 2.0)
 
-        img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
-        det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
-        if det_hq.found:
-            center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
-            ro_hq = env.readouts()
-            det = det_hq
+                if d_t.found:
+                    u_pick, v_pick = d_t.u_px, d_t.v_px
+                    sc = float(d_t.confidence) + 0.30 * float(dino_res.max_score)
+                else:
+                    u_pick, v_pick = du_px, dv_px
+                    sc = 0.30 * float(dino_res.max_score)
+                scored_cands.append((im_t, ro_t, u_pick, v_pick, sc))
 
-        if self.config.llm_backend != "rule" and self.vlm.can_call():
-            ver = self.vlm.verify_result(
-                det.annotated_rgb,
-                spec,
-                {"u_px": det.u_px, "v_px": det.v_px, "confidence": det.confidence},
-            )
-            det.diagnostics["vlm_verification"] = ver.model_dump()
-            if not ver.approved and ver.shift_px and len(ver.shift_px) >= 2 and not env.budget_exhausted():
-                dx, dy = float(ver.shift_px[0]), float(ver.shift_px[1])
-                if math.hypot(dx, dy) >= 4.0:
-                    center_pixel(env, 512.0 + dx, 384.0 + dy, ro=ro_hq)
-                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
-                    det_retry = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
-                    if det_retry.found:
-                        det = det_retry
-                    det.diagnostics["vlm_recentered_shift_px"] = [dx, dy]
+            scored_cands.sort(key=lambda item: item[4], reverse=True)
+            candidates = list(scored_cands[:3])
+
+            # Build 3x3 labeled contact sheet (960x720) for 1-shot VLM global tile + ROI selection
+            if self.vlm.can_call() and len(tile_records) >= 1:
+                cells: list[np.ndarray] = []
+                for idx_cell in range(9):
+                    if idx_cell < len(tile_records):
+                        cell = cv2.resize(_to_u8(tile_records[idx_cell][0]), (320, 240), interpolation=cv2.INTER_AREA)
+                    else:
+                        cell = np.zeros((240, 320), dtype=np.uint8)
+                    cell_rgb = cv2.cvtColor(cell, cv2.COLOR_GRAY2RGB)
+                    cv2.putText(cell_rgb, f"T{idx_cell}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
+                    cv2.rectangle(cell_rgb, (0, 0), (319, 239), (60, 60, 60), 1)
+                    cells.append(cell_rgb)
+                sheet = np.vstack([
+                    np.hstack(cells[0:3]),
+                    np.hstack(cells[3:6]),
+                    np.hstack(cells[6:9]),
+                ])
+                vlm_roi = self.vlm.locate_roi(
+                    sheet,
+                    spec,
+                    {"note": "3x3 tile grid T0..T8; locate defect in 1024x768 sheet coordinates"},
+                )
+                if vlm_roi.found:
+                    col = min(2, max(0, int(vlm_roi.u_px / (1024.0 / 3.0))))
+                    row = min(2, max(0, int(vlm_roi.v_px / (768.0 / 3.0))))
+                    tidx = min(len(tile_records) - 1, row * 3 + col)
+                    u_loc = ((vlm_roi.u_px - col * (1024.0 / 3.0)) / (1024.0 / 3.0)) * 1024.0
+                    v_loc = ((vlm_roi.v_px - row * (768.0 / 3.0)) / (768.0 / 3.0)) * 768.0
+                    u_loc = float(np.clip(u_loc, 32.0, 992.0))
+                    v_loc = float(np.clip(v_loc, 32.0, 736.0))
+                    im_v, ro_v = tile_records[tidx]
+                    candidates.insert(0, (im_v, ro_v, u_loc, v_loc, max(0.95, float(vlm_roi.confidence))))
+
+            det = run_defect_detector(spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino)
+            img_hq, ro_hq = img_ov, ro_ov
+            for _, c_ro, u_c, v_c, _ in candidates[:2]:
+                if env.budget_exhausted():
+                    break
+                center_pixel(env, u_c, v_c, ro=c_ro, mag=2400.0)
+                if not env.budget_exhausted():
+                    self.aligner.micro_autofocus(env, refine_stig=False)
+                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+                if det_hq.found:
+                    center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                    ro_hq = env.readouts()
+                    det = det_hq
+                else:
+                    det = det_hq
+                    cv2.drawMarker(det.annotated_rgb, (512, 384), (255, 0, 0), cv2.MARKER_CROSS, 24, 2)
+
+                if self.vlm.can_call():
+                    ver = self.vlm.verify_result(
+                        det.annotated_rgb,
+                        spec,
+                        {"u_px": det.u_px, "v_px": det.v_px, "confidence": det.confidence},
+                    )
+                    det.diagnostics["vlm_verification"] = ver.model_dump()
+                    if ver.approved:
+                        break
+                    if ver.shift_px and len(ver.shift_px) >= 2 and not env.budget_exhausted():
+                        dx, dy = float(ver.shift_px[0]), float(ver.shift_px[1])
+                        if 4.0 <= math.hypot(dx, dy) < 200.0:
+                            center_pixel(env, 512.0 + dx, 384.0 + dy, ro=ro_hq)
+                            img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                            det_retry = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+                            if det_retry.found:
+                                det = det_retry
+                            det.diagnostics["vlm_recentered_shift_px"] = [dx, dy]
+                            break
 
         if spec.answer_type == "locate":
             st = ro_hq.get("stage", {})

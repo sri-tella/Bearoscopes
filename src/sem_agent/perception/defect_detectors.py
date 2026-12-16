@@ -43,31 +43,62 @@ def _to_u8(img_u16: np.ndarray) -> np.ndarray:
     return np.clip((arr - lo) * 255.0 / max(hi - lo, 1.0), 0, 255).astype(np.uint8)
 
 
+_SAM2_CACHE: dict[str, Any] = {}
+
+
 def refine_mask_sam2(
     img_u8: np.ndarray,
     bbox: tuple[int, int, int, int],
 ) -> np.ndarray | None:
-    """Optional SegSEM-gated box-prompted SAM2 mask refinement with graceful fallback."""
+    """Optional SegSEM-gated box-prompted SAM2 mask refinement (sam2 or HuggingFace transformers)."""
+    rgb = cv2.cvtColor(img_u8, cv2.COLOR_GRAY2RGB) if img_u8.ndim == 2 else img_u8
+    bw: np.ndarray | None = None
+
     try:
         from sam2.build_sam import build_sam2  # type: ignore[import-not-found]
         from sam2.sam2_image_predictor import SAM2ImagePredictor  # type: ignore[import-not-found]
-    except Exception:
-        return None
-    try:
-        predictor = SAM2ImagePredictor(build_sam2("sam2_hiera_t.yaml", "sam2_hiera_tiny.pt"))
-        rgb = cv2.cvtColor(img_u8, cv2.COLOR_GRAY2RGB) if img_u8.ndim == 2 else img_u8
+
+        if "sam2_pred" not in _SAM2_CACHE:
+            _SAM2_CACHE["sam2_pred"] = SAM2ImagePredictor(build_sam2("sam2_hiera_t.yaml", "sam2_hiera_tiny.pt"))
+        predictor = _SAM2_CACHE["sam2_pred"]
         predictor.set_image(rgb)
-        masks, scores, _ = predictor.predict(box=np.array(bbox, dtype=np.float32), multimask_output=False)
+        masks, _, _ = predictor.predict(box=np.array(bbox, dtype=np.float32), multimask_output=False)
         bw = (masks[0] > 0.5).astype(np.uint8)
-        h, w = bw.shape
-        area = int(np.count_nonzero(bw))
-        n_cc, _ = cv2.connectedComponents(bw)
-        if area < 20 or area > int(0.35 * h * w) or (n_cc - 1) > 3:
-            return None
-        _ = scores
-        return bw
     except Exception:
+        try:
+            import torch
+            from PIL import Image
+            from transformers import Sam2Model, Sam2Processor  # type: ignore[attr-defined]
+
+            if "hf_sam2" not in _SAM2_CACHE:
+                dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+                try:
+                    proc = Sam2Processor.from_pretrained("facebook/sam2.1-hiera-small", local_files_only=True)
+                    mod = Sam2Model.from_pretrained("facebook/sam2.1-hiera-small", local_files_only=True).to(dev).eval()
+                except Exception:
+                    proc = Sam2Processor.from_pretrained("facebook/sam2.1-hiera-small")
+                    mod = Sam2Model.from_pretrained("facebook/sam2.1-hiera-small").to(dev).eval()
+                _SAM2_CACHE["hf_sam2"] = (proc, mod, dev)
+            proc, mod, dev = _SAM2_CACHE["hf_sam2"]
+            pil = Image.fromarray(rgb)
+            x0, y0, x1, y1 = [float(v) for v in bbox]
+            inputs = proc(images=pil, input_boxes=[[[x0, y0, x1, y1]]], return_tensors="pt").to(dev)
+            with torch.no_grad():
+                outputs = mod(**inputs, multimask_output=False)
+            post = proc.post_process_masks(outputs.pred_masks.cpu(), inputs["original_sizes"])
+            m = post[0][0, 0].numpy() > 0.0
+            bw = m.astype(np.uint8)
+        except Exception:
+            return None
+
+    if bw is None:
         return None
+    h, w = bw.shape
+    area = int(np.count_nonzero(bw))
+    n_cc, _ = cv2.connectedComponents(bw)
+    if area < 20 or area > int(0.35 * h * w) or (n_cc - 1) > 3:
+        return None
+    return bw
 
 
 def _suppress_periodic_background(img_u16: np.ndarray) -> np.ndarray:
@@ -112,6 +143,9 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
     for lbl in range(1, n_lbl):
         x, y, bw_x, bw_y, area = stats[lbl]
         if area < 30 or area > 0.20 * h * w:
+            continue
+        cx_l, cy_l = float(centroids[lbl][0]), float(centroids[lbl][1])
+        if cx_l < 16.0 or cx_l > w - 16.0 or cy_l < 16.0 or cy_l > h - 16.0:
             continue
         aspect = min(bw_x, bw_y) / max(bw_x, bw_y, 1)
         if aspect < 0.45:

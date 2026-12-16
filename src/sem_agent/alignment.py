@@ -135,15 +135,16 @@ def _parse_px_metric(text: str) -> float:
 
 
 def _image_edge_activity(img_u16: np.ndarray) -> float:
-    """Measure structured dynamic range (p99 - p1) to detect blank chamber regions."""
-    p1, p99 = np.percentile(img_u16, (1.0, 99.0))
-    span = float(p99 - p1)
-    if span < 500.0:
+    """Measure spatially correlated variance ratio var(blur)/var(raw) to detect blank noise."""
+    arr = img_u16.astype(np.float32)
+    p1, p99 = np.percentile(arr, (1.0, 99.0))
+    if float(p99 - p1) < 500.0:
         return 0.0
-    arr = np.clip((img_u16.astype(np.float32) - p1) / max(span, 1.0), 0.0, 1.0)
-    gx = np.abs(np.diff(arr, axis=1))
-    gy = np.abs(np.diff(arr, axis=0))
-    return float(np.mean(gx) + np.mean(gy))
+    v_raw = float(np.var(arr))
+    if v_raw < 1.0:
+        return 0.0
+    smooth = cv2.GaussianBlur(arr, (0, 0), 2.0)
+    return float(np.var(smooth)) / v_raw
 
 
 class MicroscopeAligner:
@@ -281,10 +282,10 @@ class MicroscopeAligner:
         """Zoom out and step in a compact spiral if the FOV is empty noise."""
         escapes = 0
         img, ro = env.acquire_fast(res="512x384", dwell=4e-7)
-        if _image_edge_activity(img) >= 0.02:
+        if _image_edge_activity(img) >= 0.08:
             return 0
-        img, ro = env.acquire_fast(res="512x384", dwell=4e-7, mag=200)
-        if _image_edge_activity(img) >= 0.02:
+        img, ro = env.acquire_fast(res="512x384", dwell=4e-7, mag=120)
+        if _image_edge_activity(img) >= 0.08:
             return 1
 
         hfw = float(ro.get("hfw", 0.0006))
@@ -295,7 +296,7 @@ class MicroscopeAligner:
                 break
             escapes += 1
             img, _ = env.acquire_fast(res="512x384", dwell=4e-7, stageX=ix * step, stageY=iy * step)
-            if _image_edge_activity(img) >= 0.02:
+            if _image_edge_activity(img) >= 0.08:
                 break
         return escapes
 
@@ -311,7 +312,7 @@ class MicroscopeAligner:
     ) -> float:
         """Fast 3-5 step local focus (+ optional micro-stig) refinement at current mag."""
         ro = env._last_readouts or env.readouts()
-        mag = float(ro.get("mag", env._last_controls.get("mag", 1000)))
+        mag = float(env._last_controls.get("mag", ro.get("mag", 1000)))
         cur_f = float(env._last_controls.get("focus", ro.get("stage", {}).get("wd", 0.01)))
         if span_m is None:
             # Depth of field scales inversely with magnification

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import os
 from typing import Any
 
 import cv2
@@ -45,12 +46,26 @@ def _extract_classical_patch_descriptors(img_u8: np.ndarray, grid_hw: tuple[int,
     return (vec / norms).astype(np.float32)
 
 
+_DINO_MODELS: dict[str, tuple[str, str]] = {
+    "small": ("vit_small_patch14_dinov2.lvd142m", "dinov2_vits14"),
+    "base": ("vit_base_patch14_dinov2.lvd142m", "dinov2_vitb14"),
+    "large": ("vit_large_patch14_dinov2.lvd142m", "dinov2_vitl14"),
+}
+
+
 class AnomalyDINO:
     """Training-free patch-memory anomaly detector using frozen DINOv2 (with classical fallback)."""
 
-    def __init__(self, use_dinov2: bool = True, device: str | None = None) -> None:
+    def __init__(
+        self,
+        use_dinov2: bool = True,
+        device: str | None = None,
+        model_name: str | None = None,
+    ) -> None:
         self.use_dinov2 = use_dinov2
         self.device = device or ("mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu"))
+        req = (model_name or os.environ.get("SEM_DINO_MODEL", "small")).strip().lower()
+        self._timm_name, self._target_backend = _DINO_MODELS.get(req, (req, f"dinov2_{req}"))
         self._model: Any = None
         self._backend: str = "classical_patch"
         self._memory_bank: np.ndarray | None = None
@@ -59,6 +74,10 @@ class AnomalyDINO:
         if self.use_dinov2:
             self._try_load_dinov2()
 
+    def reset_memory_bank(self) -> None:
+        """Clear in-episode normal patch bank between runs."""
+        self._memory_bank = None
+
     def _try_load_dinov2(self) -> None:
         try:
             import timm
@@ -66,20 +85,20 @@ class AnomalyDINO:
             # Try local cached weights first so offline runs never hang downloading
             try:
                 model = timm.create_model(
-                    "vit_small_patch14_dinov2.lvd142m",
+                    self._timm_name,
                     pretrained=True,
                     num_classes=0,
                     pretrained_cfg_overlay={"local_files_only": True},
                 )
             except Exception:
                 model = timm.create_model(
-                    "vit_small_patch14_dinov2.lvd142m",
+                    self._timm_name,
                     pretrained=True,
                     num_classes=0,
                 )
             model.eval().to(self.device)
             self._model = model
-            self._backend = "dinov2_vits14"
+            self._backend = self._target_backend
             self._grid_hw = (37, 37)  # 518 / 14 = 37
         except Exception:
             self._model = None

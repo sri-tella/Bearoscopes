@@ -28,6 +28,7 @@ class EnvSecrets:
     semtwin_key: str = field(default="", repr=False)
     semtwin_key_3_2: str = field(default="", repr=False)
     anthropic_api_key: str = field(default="", repr=False)
+    minimax_api_key: str = field(default="", repr=False)
     invite_code_3_2: str = field(default="", repr=False)
     invite_code_3_3: str = field(default="", repr=False)
 
@@ -39,6 +40,7 @@ class EnvSecrets:
             semtwin_key=os.environ.get("SEMTWIN_KEY", "").strip(),
             semtwin_key_3_2=os.environ.get("SEMTWIN_KEY_3_2", "").strip(),
             anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", "").strip(),
+            minimax_api_key=os.environ.get("MINIMAX_API_KEY", "").strip(),
             invite_code_3_2=os.environ.get("invite_code_3_2", "").strip(),
             invite_code_3_3=os.environ.get("invite_code_3_3", "").strip(),
         )
@@ -51,7 +53,7 @@ class EnvSecrets:
 class AgentConfig:
     """Configuration for UniversalSEMAgent execution and budgets."""
 
-    llm_backend: Literal["rule", "mlx", "kodiak", "claude"] = "rule"
+    llm_backend: Literal["rule", "mlx", "kodiak", "minimax", "claude"] = "rule"
     mlx_model: str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
     kodiak_vlm_url: str = field(
         default_factory=lambda: os.environ.get("KODIAK_VLM_URL", "http://127.0.0.1:8000/v1")
@@ -59,8 +61,11 @@ class AgentConfig:
     kodiak_vlm_model: str = field(
         default_factory=lambda: os.environ.get("KODIAK_VLM_MODEL", "Qwen/Qwen2.5-VL-7B-Instruct")
     )
+    minimax_vlm_url: str = field(
+        default_factory=lambda: os.environ.get("MINIMAX_VLM_URL", "https://api.minimax.io/v1/coding_plan/vlm")
+    )
     claude_model: str = "claude-sonnet-4-5-20250929"
-    max_llm_calls: int = 3
+    max_llm_calls: int = 5
     budget_safety_fraction: float = 0.85
     max_actions_default: int = 180
     max_time_default_s: float = 600.0
