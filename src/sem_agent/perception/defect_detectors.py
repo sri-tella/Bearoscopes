@@ -1466,7 +1466,7 @@ def detect_asic_track_defect(
                     best_score = score
                     best = {
                         "cx": 0.5 * (r0 + r1),
-                        "cy": float(iy0 + pk_rel),
+                        "cy": float(iy0) + _subpixel_peak_1d(sm, pk_rel),
                         "bbox": (int(r0), int(iy0 + y0_r), int(r1), int(iy0 + y1_r)),
                         "area": float((r1 - r0) * max(by, ky)),
                     }

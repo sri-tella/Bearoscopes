@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable, TypeVar
 
+import cv2
 import numpy as np
 from semtwin import TwinError
 
@@ -24,6 +25,11 @@ class TelemetryRecord:
     waits_used: int = 0
     frames_acquired: int = 0
     llm_calls: int = 0
+    http_calls: int = 0
+    set_wall_s: float = 0.0
+    wait_wall_s: float = 0.0
+    img_wall_s: float = 0.0
+    other_http_wall_s: float = 0.0
     sim_elapsed_s: float = 0.0
     touch_alarms_seen: int = 0
     last_score: float | None = None
@@ -32,6 +38,23 @@ class TelemetryRecord:
     @property
     def wall_elapsed_s(self) -> float:
         return time.monotonic() - self.start_wall_s
+
+    def timing_summary(self, llm_latency_s: float = 0.0) -> dict[str, Any]:
+        """Return breakdown separating engine wait from client network, compute, and LLM time."""
+        tot = self.wall_elapsed_s
+        compute_s = max(0.0, tot - self.set_wall_s - self.wait_wall_s - self.img_wall_s - self.other_http_wall_s - llm_latency_s)
+        non_wait_s = max(0.0, tot - self.wait_wall_s)
+        return {
+            "total_wall_s": round(tot, 3),
+            "http_calls": self.http_calls,
+            "set_wall_s": round(self.set_wall_s, 3),
+            "wait_wall_s": round(self.wait_wall_s, 3),
+            "img_wall_s": round(self.img_wall_s, 3),
+            "other_http_wall_s": round(self.other_http_wall_s, 3),
+            "llm_latency_s": round(llm_latency_s, 3),
+            "client_compute_s": round(compute_s, 3),
+            "non_wait_wall_s": round(non_wait_s, 3),
+        }
 
 
 def patient_call(fn: Callable[[], T], max_tries: int = 8, max_sleep_s: float = 30.0) -> T:
@@ -91,14 +114,36 @@ class SEMEnvWrapper:
         self.timing = timing
         self.telemetry = TelemetryRecord()
 
+        t_init = time.monotonic()
         self._schema: dict[str, Any] = patient_call(self.session.schema)
+        self.telemetry.http_calls += 1
         self._controls_meta: dict[str, dict[str, Any]] = {
             c["key"]: c for c in self._schema.get("controls", [])
         }
         self._allowed_actions: set[str] = set(self._schema.get("actions", []))
-        self._last_controls: dict[str, Any] = patient_call(self.session.get)
-        self._last_readouts: dict[str, Any] = patient_call(self.session.readouts)
+        self._frame_time_cache: dict[tuple[str, float], float] = {}
+        if hasattr(self.session, "state"):
+            st = patient_call(self.session.state)
+            self.telemetry.http_calls += 1
+            self._last_controls = st.get("controls", {})
+            self._last_readouts = st.get("readouts", {})
+        else:
+            self._last_controls = patient_call(self.session.get)
+            self._last_readouts = patient_call(self.session.readouts)
+            self.telemetry.http_calls += 2
+        self.telemetry.other_http_wall_s += time.monotonic() - t_init
         self._start_sim_t: float = float(self._last_readouts.get("t", 0.0))
+        if "frameTime" in self._last_readouts:
+            ft_k = (
+                str(self._last_controls.get("res", "")),
+                round(float(self._last_controls.get("dwell", 0.0)), 10),
+            )
+            self._frame_time_cache[ft_k] = float(self._last_readouts["frameTime"])
+
+    def fast_res(self) -> str:
+        """Return fastest low-res option supported by schema ('256x192' if available, else '512x384')."""
+        opts = self._controls_meta.get("res", {}).get("options", [])
+        return "256x192" if "256x192" in opts else "512x384"
 
     @property
     def controls_meta(self) -> dict[str, dict[str, Any]]:
@@ -170,11 +215,17 @@ class SEMEnvWrapper:
         return clean
 
     def get(self) -> dict[str, Any]:
+        t0 = time.monotonic()
         self._last_controls = patient_call(self.session.get)
+        self.telemetry.other_http_wall_s += time.monotonic() - t0
+        self.telemetry.http_calls += 1
         return self._last_controls
 
     def readouts(self) -> dict[str, Any]:
+        t0 = time.monotonic()
         self._last_readouts = patient_call(self.session.readouts)
+        self.telemetry.other_http_wall_s += time.monotonic() - t0
+        self.telemetry.http_calls += 1
         if self._last_readouts.get("touchAlarm"):
             self.telemetry.touch_alarms_seen += 1
         self.telemetry.sim_elapsed_s = max(
@@ -183,7 +234,10 @@ class SEMEnvWrapper:
         return self._last_readouts
 
     def state(self) -> dict[str, Any]:
+        t0 = time.monotonic()
         st = patient_call(self.session.state)
+        self.telemetry.other_http_wall_s += time.monotonic() - t0
+        self.telemetry.http_calls += 1
         self._last_controls = st.get("controls", self._last_controls)
         self._last_readouts = st.get("readouts", self._last_readouts)
         return st
@@ -193,6 +247,7 @@ class SEMEnvWrapper:
         sanitized = self._sanitize_controls(values)
         if not sanitized:
             return {"ok": True, "applied": {}, "errors": {}}
+        t0 = time.monotonic()
         try:
             res = patient_call(lambda: self.session.set(**sanitized))
         except TwinError as exc:
@@ -200,6 +255,9 @@ class SEMEnvWrapper:
                 res = exc.detail
             else:
                 raise
+        finally:
+            self.telemetry.set_wall_s += time.monotonic() - t0
+            self.telemetry.http_calls += 1
         self.telemetry.actions_used += 1
         if isinstance(res, dict) and isinstance(res.get("applied"), dict):
             self._last_controls.update(res["applied"])
@@ -220,7 +278,10 @@ class SEMEnvWrapper:
         """Execute an allowed instrument action."""
         if name not in self._allowed_actions:
             raise TwinError(422, f"action '{name}' not in session schema", code="unknown_action")
+        t0 = time.monotonic()
         res = patient_call(lambda: self.session.act(name))
+        self.telemetry.other_http_wall_s += time.monotonic() - t0
+        self.telemetry.http_calls += 1
         self.telemetry.actions_used += 1
         self.telemetry.events.append({
             "op": "act",
@@ -233,7 +294,10 @@ class SEMEnvWrapper:
     def wait(self, seconds: float) -> dict[str, Any]:
         """Advance simulated clock (does not consume action budget)."""
         sec = max(0.001, min(float(seconds), 60.0))
+        t0 = time.monotonic()
         res = patient_call(lambda: self.session.wait(sec))
+        self.telemetry.wait_wall_s += time.monotonic() - t0
+        self.telemetry.http_calls += 1
         self.telemetry.waits_used += 1
         if isinstance(res, dict):
             if "readouts" in res:
@@ -247,7 +311,37 @@ class SEMEnvWrapper:
 
     def acquire(self, margin: float = 0.05) -> tuple[np.ndarray, dict[str, Any]]:
         """Wait for one full frame and return (uint16 (768, 1024), readouts)."""
-        img, ro = patient_call(lambda: self.session.acquire(margin=margin))
+        if hasattr(self.session, "client") and getattr(self.session, "clock", {}).get("mode") == "simulated":
+            ft_key = (
+                str(self._last_controls.get("res", "512x384")),
+                round(float(self._last_controls.get("dwell", 1e-6)), 10),
+            )
+            ft = self._frame_time_cache.get(ft_key)
+            if ft is None:
+                ft = float(self.readouts().get("frameTime", 1.0))
+                self._frame_time_cache[ft_key] = ft
+            dt = min(ft + margin, 60.0)
+            wait_res = self.wait(dt)
+            ro = wait_res.get("readouts") if isinstance(wait_res, dict) else None
+            if not isinstance(ro, dict):
+                ro = self.readouts()
+            if "frameTime" in ro:
+                self._frame_time_cache[ft_key] = float(ro["frameTime"])
+            t_img = time.monotonic()
+            r = patient_call(lambda: self.session.client.request("GET", self.session.base + "/image"))
+            self.telemetry.http_calls += 1
+            decoded = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_UNCHANGED)
+            if decoded is None:
+                img = patient_call(self.session.image)
+                self.telemetry.http_calls += 1
+            else:
+                img = decoded
+            self.telemetry.img_wall_s += time.monotonic() - t_img
+        else:
+            t_acq = time.monotonic()
+            img, ro = patient_call(lambda: self.session.acquire(margin=margin))
+            self.telemetry.wait_wall_s += time.monotonic() - t_acq
+            self.telemetry.http_calls += 3
         self.telemetry.frames_acquired += 1
         self._last_readouts = ro
         if ro.get("touchAlarm"):
@@ -319,7 +413,10 @@ class SEMEnvWrapper:
 
     def submit(self, **answer: Any) -> dict[str, Any]:
         """Submit answer for a scored run."""
+        t0 = time.monotonic()
         res = patient_call(lambda: self.session.submit(**answer))
+        self.telemetry.other_http_wall_s += time.monotonic() - t0
+        self.telemetry.http_calls += 1
         self.telemetry.actions_used += 1
         if isinstance(res, dict) and "score" in res:
             self.telemetry.last_score = float(res["score"])

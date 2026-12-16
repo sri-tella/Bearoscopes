@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import sys
 import time
 from typing import Any
 
+import httpx
 from semtwin import Client, TwinError
 
 from sem_agent.agent import UniversalSEMAgent
 from sem_agent.config import AgentConfig, EnvSecrets
 from sem_agent.sim.local_sem import LocalSEMSession, build_benchmark_suite
 from sem_agent.task_spec import parse_task_deterministic
+
+
+def _enable_http2(client: Client, timeout: float = 90.0) -> None:
+    """Upgrade semtwin.Client HTTP transport to HTTP/2 when h2 is installed."""
+    if importlib.util.find_spec("h2") is not None:
+        old = client.http
+        client.http = httpx.Client(
+            http2=True,
+            base_url=client.url,
+            headers={"X-API-Key": client.key},
+            timeout=timeout,
+        )
+        old.close()
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -107,6 +122,7 @@ def _cmd_test_sandbox(args: argparse.Namespace) -> int:
         print(f"SEMTWIN_URL and track {args.track} key must be set in .env", file=sys.stderr)
         return 1
     c = Client(sec.semtwin_url, key, timeout=90.0)
+    _enable_http2(c, timeout=90.0)
     sess = None
     try:
         for i in range(6):
@@ -165,6 +181,9 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
         print(f"SEMTWIN_URL and track {args.track} key must be set in .env", file=sys.stderr)
         return 1
     c = Client(sec.semtwin_url, key, timeout=90.0)
+    _enable_http2(c, timeout=90.0)
+    cfg = AgentConfig(llm_backend=args.llm, use_dinov2=not getattr(args, "no_dino", False))
+    agent = UniversalSEMAgent(config=cfg, secrets=sec)
     sess = None
     is_practice = False
     run_status: str | None = None
@@ -186,8 +205,6 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
             c.request("POST", f"/v1/challenges/{args.challenge_id}/restart")
             ch_desc = c.challenge(args.challenge_id)
         sess = c.start(args.challenge_id)
-        cfg = AgentConfig(llm_backend=args.llm, use_dinov2=not getattr(args, "no_dino", False))
-        agent = UniversalSEMAgent(config=cfg, secrets=sec)
         res = agent.solve(sess, ch_desc, dry_run=args.dry_run)
         run_status = str((res.submission_reply or {}).get("status", ""))
         print(json.dumps({

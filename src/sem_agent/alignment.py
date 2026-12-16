@@ -242,7 +242,7 @@ class MicroscopeAligner:
         env: SEMEnvWrapper,
         key: str,
         step_size: float,
-        eval_fn: Callable[[], float],
+        eval_fn: Callable[[dict[str, Any]], float],
         maximize: bool = True,
         iters: int = 2,
         extrapolate_factor: float = 1.0,
@@ -252,16 +252,16 @@ class MicroscopeAligner:
         if not env.has_control(key) or env.budget_exhausted():
             return
         bounds = env.control_bounds(key)
-        cur = float(env.get().get(key, 0.0))
+        cur = float((env._last_controls if key in env._last_controls else env.get()).get(key, 0.0))
 
         def score_at(val: float) -> tuple[float, float]:
             if bounds:
                 val = float(np.clip(val, bounds[0], bounds[1]))
             env.set(**{key: val})
             env.wait(0.1)
-            return val, eval_fn()
+            return val, eval_fn(env._last_readouts)
 
-        s0 = eval_fn()
+        s0 = eval_fn(env._last_readouts or env.readouts())
         span = step_size
         last_set = cur
         for _ in range(iters):
@@ -298,94 +298,69 @@ class MicroscopeAligner:
     def _align_column_readouts(self, env: SEMEnvWrapper) -> tuple[float, float, float]:
         """Phase 1: Align gun, aperture wobble, and stigmator centering via live readouts."""
         env.wait(0.1)
-        ro = env.readouts()
+        ro = env._last_readouts or env.readouts()
         gun = float(ro.get("gunTransmission", 1.0))
         gun_log_floor = math.log(5e-5)
+        gun_fn = lambda r: math.log(max(float(r.get("gunTransmission", 1.0)), 1e-6))
+        ap_fn = lambda r: _parse_px_metric(str((r.get("panel") or {}).get("apMeta", ""))) ** 2
+        sc_fn = lambda r: _parse_px_metric(str((r.get("panel") or {}).get("scMeta", ""))) ** 2
         if gun < 0.985:
             for key in ("gtX", "gtY", "gsX", "gsY"):
-                if float(env.readouts().get("gunTransmission", 1.0)) >= 0.992:
+                if float((env._last_readouts or {}).get("gunTransmission", 1.0)) >= 0.992:
                     break
                 self._optimize_1d_scalar(
                     env,
                     key,
                     0.30,
-                    lambda: math.log(max(float(env.readouts().get("gunTransmission", 1.0)), 1e-6)),
+                    gun_fn,
                     maximize=True,
                     iters=1,
                     extrapolate_factor=2.2,
                     min_valid_score=gun_log_floor,
                 )
-            if float(env.readouts().get("gunTransmission", 1.0)) < 0.985:
+            if float((env._last_readouts or {}).get("gunTransmission", 1.0)) < 0.985:
                 for key in ("gtX", "gtY", "gsX", "gsY"):
-                    if float(env.readouts().get("gunTransmission", 1.0)) >= 0.992:
+                    if float((env._last_readouts or {}).get("gunTransmission", 1.0)) >= 0.992:
                         break
                     self._optimize_1d_scalar(
                         env,
                         key,
                         0.25,
-                        lambda: math.log(max(float(env.readouts().get("gunTransmission", 1.0)), 1e-6)),
+                        gun_fn,
                         maximize=True,
                         iters=1,
                         extrapolate_factor=1.8,
                         min_valid_score=gun_log_floor,
                     )
 
-        panel = env.readouts().get("panel", {}) or {}
+        panel = (env._last_readouts or {}).get("panel", {}) or {}
         ap_px = _parse_px_metric(str(panel.get("apMeta", "")))
         if ap_px > 0.5:
             for key in ("apX", "apY"):
-                if _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) <= 0.4:
+                if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("apMeta", ""))) <= 0.4:
                     break
                 # Minimize squared error; run a second fine pass only if wobble stays > 0.6 px
-                self._optimize_1d_scalar(
-                    env,
-                    key,
-                    0.55,
-                    lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) ** 2,
-                    maximize=False,
-                    iters=1,
-                )
-            if _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) > 0.6:
+                self._optimize_1d_scalar(env, key, 0.55, ap_fn, maximize=False, iters=1)
+            if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("apMeta", ""))) > 0.6:
                 for key in ("apX", "apY"):
-                    if _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) <= 0.4:
+                    if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("apMeta", ""))) <= 0.4:
                         break
-                    self._optimize_1d_scalar(
-                        env,
-                        key,
-                        0.25,
-                        lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) ** 2,
-                        maximize=False,
-                        iters=1,
-                    )
+                    self._optimize_1d_scalar(env, key, 0.25, ap_fn, maximize=False, iters=1)
 
-        panel = env.readouts().get("panel", {}) or {}
+        panel = (env._last_readouts or {}).get("panel", {}) or {}
         sc_px = _parse_px_metric(str(panel.get("scMeta", "")))
         if sc_px > 0.5:
             for key in ("scX", "scY"):
-                if _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) <= 0.4:
+                if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("scMeta", ""))) <= 0.4:
                     break
-                self._optimize_1d_scalar(
-                    env,
-                    key,
-                    0.55,
-                    lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) ** 2,
-                    maximize=False,
-                    iters=1,
-                )
-            if _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) > 0.6:
+                self._optimize_1d_scalar(env, key, 0.55, sc_fn, maximize=False, iters=1)
+            if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("scMeta", ""))) > 0.6:
                 for key in ("scX", "scY"):
-                    if _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) <= 0.4:
+                    if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("scMeta", ""))) <= 0.4:
                         break
-                    self._optimize_1d_scalar(
-                        env,
-                        key,
-                        0.25,
-                        lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) ** 2,
-                        maximize=False,
-                        iters=1,
-                    )
+                    self._optimize_1d_scalar(env, key, 0.25, sc_fn, maximize=False, iters=1)
 
-        ro_final = env.readouts()
+        ro_final = env._last_readouts or env.readouts()
         panel_final = ro_final.get("panel", {}) or {}
         return (
             float(ro_final.get("gunTransmission", 1.0)),
@@ -770,7 +745,7 @@ class MicroscopeAligner:
     ) -> AlignmentReport:
         """Execute full 4-phase alignment from severely misaligned initial state."""
         start_actions = env.telemetry.actions_used
-        ro0 = env.readouts()
+        ro0 = env._last_readouts or env.readouts()
         wd = float(ro0.get("stage", {}).get("wd", 0.01))
 
         # Phase 0: Kinematic & imaging baseline reset at high mag (10,000x) so apMeta/scMeta swing is full sensitivity
@@ -826,8 +801,8 @@ class MicroscopeAligner:
         init_sharpness = compute_sharpness(img_bc)
         self._use_nlag1 = False
 
-        if is_cone:
-            self._use_nlag1 = True
+        if is_cone or is_track_defect:
+            self._use_nlag1 = is_cone
             ctrl_cone = env._last_controls
             return AlignmentReport(
                 actions_spent=env.telemetry.actions_used - start_actions,
