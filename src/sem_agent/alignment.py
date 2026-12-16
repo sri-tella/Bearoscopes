@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from sem_agent.env_wrapper import SEMEnvWrapper
-from sem_agent.task_spec import TaskSpec
+from sem_agent.task_spec import TaskKind, TaskSpec
 
 
 @dataclass
@@ -749,15 +749,25 @@ class MicroscopeAligner:
         wd = float(ro0.get("stage", {}).get("wd", 0.01))
 
         # Phase 0: Kinematic & imaging baseline reset at high mag (10,000x) so apMeta/scMeta swing is full sensitivity
-        is_cone = "cone-angle" in (spec.challenge_id or "").lower()
+        cid_low = (spec.challenge_id or "").lower()
+        brief_low = (spec.raw_brief or "").lower()
+        is_cone = "cone-angle" in cid_low
         is_patch_etched = (
-            "patch-etched" in (spec.challenge_id or "").lower()
-            or "missing pillars" in (spec.raw_brief or "").lower()
+            "patch-etched" in cid_low
+            or "missing pillars" in brief_low
+        )
+        is_metalens_patch = (
+            "patch-" in cid_low
+            or (spec.task_kind == TaskKind.DEFECT_FABRICATION and spec.specimen == "metalens")
+        )
+        is_large_particle = (
+            "particle-find" in cid_low
+            or "particle-size" in cid_low
         )
         is_track_defect = (
-            "track-short" in (spec.challenge_id or "").lower()
-            or "track-crack" in (spec.challenge_id or "").lower()
-            or "stepped window" in (spec.raw_brief or "").lower()
+            "track-short" in cid_low
+            or "track-crack" in cid_low
+            or "stepped window" in brief_low
         )
         is_low_hv_etd = (
             (not spec.requires_bse_high_hv)
@@ -765,6 +775,8 @@ class MicroscopeAligner:
             and (not is_patch_etched)
             and (
                 is_track_defect
+                or (is_metalens_patch and not is_patch_etched)
+                or is_large_particle
                 or ((spec.track == "defect_hunt") and (spec.specimen == "soimems"))
             )
         )
@@ -778,7 +790,7 @@ class MicroscopeAligner:
             "stigY": 0.0,
             "focus": wd,
             "mag": 10000.0,
-            "spot": 2 if (is_cone or is_patch_etched or is_track_defect) else (4 if spec.requires_bse_high_hv else 3),
+            "spot": 2 if (is_cone or is_metalens_patch or is_track_defect or is_large_particle) else (4 if spec.requires_bse_high_hv else 3),
             "hv": 1500 if is_cone else (25000 if spec.requires_bse_high_hv else (15000 if is_patch_etched else (4000 if is_low_hv_etd else 10000))),
             "detector": "bse" if (spec.requires_bse_high_hv or is_patch_etched) else "etd",
             "res": "512x384",
@@ -801,7 +813,7 @@ class MicroscopeAligner:
         init_sharpness = compute_sharpness(img_bc)
         self._use_nlag1 = False
 
-        if is_cone or is_track_defect:
+        if is_cone or is_track_defect or is_metalens_patch:
             self._use_nlag1 = is_cone
             ctrl_cone = env._last_controls
             return AlignmentReport(
@@ -876,7 +888,7 @@ class MicroscopeAligner:
             skip_phase_3b = True
 
         # Phase 3b: Pre-stig Circle-of-Least-Confusion medium focus -> comp stig -> 2-step comp fine focus
-        if is_patch_etched:
+        if is_patch_etched or is_large_particle:
             skip_phase_3b = True
         prev_s = best_s
         if not skip_phase_3b and not env.budget_exhausted():

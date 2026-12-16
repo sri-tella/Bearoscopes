@@ -523,22 +523,34 @@ class UniversalSEMAgent:
         is_track_defect = "track-crack" in cid_low or "track-short" in cid_low
         is_cone_angle = "cone-angle" in cid_low or "cone angle" in brief_low
         is_metalens_patch = spec.task_kind == TaskKind.DEFECT_FABRICATION and spec.specimen == "metalens"
+        is_large_particle = "particle-find" in cid_low or "particle-size" in cid_low
         min_diam_m = (
             1.5e-6
             if (
                 spec.task_kind == TaskKind.DEFECT_PARTICLE
                 and not is_gap_particle
                 and not is_track_defect
-                and ("large" in brief_low or "particle-find" in cid_low or "particle-size" in cid_low)
+                and ("large" in brief_low or is_large_particle)
             )
             else 0.0
         )
 
         has_specialized_pipeline = (
-            is_pad_crack or is_metalens_patch or is_cone_angle or is_track_defect or is_gap_particle
+            is_pad_crack
+            or is_metalens_patch
+            or is_cone_angle
+            or is_track_defect
+            or is_gap_particle
+            or is_large_particle
         )
         ov_mag = 220.0
-        skip_ov_acq = is_metalens_patch or is_cone_angle or is_track_defect or is_gap_particle
+        skip_ov_acq = (
+            is_metalens_patch
+            or is_cone_angle
+            or is_track_defect
+            or is_gap_particle
+            or is_large_particle
+        )
         if not skip_ov_acq and (self.config.llm_backend != "rule" or has_specialized_pipeline):
             ov_mag = 220.0
             ov_ctrls: dict[str, Any] = {"mag": ov_mag}
@@ -671,7 +683,7 @@ class UniversalSEMAgent:
                 hq_mag = max(
                     1200.0,
                     min(
-                        1800.0 if patch_mode == "etched" else 3000.0,
+                        1800.0 if patch_mode == "etched" else 2200.0,
                         1500.0
                         if not det_c.found
                         else (0.30 * 1024.0 * float(ro_c["pixel"]) * float(ro_c["mag"])) / max(det_c.equiv_diameter_m, 4e-6),
@@ -684,7 +696,7 @@ class UniversalSEMAgent:
                         span_m=1.2e-4 if patch_mode == "etched" else None,
                         refine_stig=False,
                     )
-                hq_dwell = 8e-7 if patch_mode == "etched" else 2.0e-6
+                hq_dwell = 8e-7 if patch_mode == "etched" else 1.2e-6
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=hq_dwell)
                 det_hq = detect_metalens_patch(img_hq, float(ro_hq["pixel"]), mode=patch_mode)
                 if det_hq.found and not env.budget_exhausted():
@@ -714,7 +726,7 @@ class UniversalSEMAgent:
                 cand_rank = (2.0 if approved else 0.0) + (det.confidence if det.found else 0.0)
                 if cand_rank > best_rank:
                     best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, cand_rank
-                    best_focus = float(env.get().get("focus", ro_hq.get("stage", {}).get("wd", 0.011)))
+                    best_focus = float(env._last_controls.get("focus", ro_hq.get("stage", {}).get("wd", 0.011)))
                 if should_break:
                     break
             det, img_hq, ro_hq = best_det, best_img_hq, best_ro_hq
@@ -746,7 +758,7 @@ class UniversalSEMAgent:
                 env.set(mag=8000.0)
             if not env.budget_exhausted():
                 self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=1.5e-6)
-            img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=2.0e-6)
+            img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
             det = measure_pillar_cone_angle_rad(img_hq, float(ro_hq["pixel"]), pillar_height_m=pillar_h_m)
         elif is_track_defect:
             out_dir = self.config.save_telemetry_dir / (spec.challenge_id or "sandbox")
@@ -1133,6 +1145,124 @@ class UniversalSEMAgent:
                 if should_break:
                     break
             det, img_hq, ro_hq = best_det, best_img_hq, best_ro_hq
+        elif is_large_particle:
+            lp_tiles = [(-340e-6, -255e-6), (340e-6, -255e-6), (-340e-6, 255e-6), (340e-6, 255e-6)]
+            lp_records: list[tuple[np.ndarray, dict[str, Any]]] = []
+            raw_lp_cands: list[tuple[float, float, float, DefectDetection, dict[str, Any]]] = []
+            for tx, ty in lp_tiles:
+                if env.budget_exhausted():
+                    break
+                im_t, ro_t = env.acquire_hq(res="1024x768", dwell=8e-7, mag=140.0, stageX=tx, stageY=ty)
+                lp_records.append((im_t, ro_t))
+                stage_map.record(ro_t, sharpness=compute_sharpness(im_t))
+                det_t = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), min_diam_m=3.5e-6)
+                if det_t.found:
+                    st_t = ro_t.get("stage", {})
+                    dx_m, dy_m = pixel_to_stage_delta(det_t.u_px - 512.0, det_t.v_px - 384.0, float(ro_t["pixel"]))
+                    sx_c = float(st_t.get("x", 0.0)) + dx_m
+                    sy_c = float(st_t.get("y", 0.0)) + dy_m
+                    rank_t = float(det_t.confidence) * (1.0 + 0.1 * min(float(det_t.equiv_diameter_m) * 1e6, 15.0))
+                    raw_lp_cands.append((rank_t, sx_c, sy_c, det_t, ro_t))
+
+            used_lp_dino_fb = False
+            if not raw_lp_cands and lp_records:
+                used_lp_dino_fb = True
+                dino = _ensure_dino()
+                dino.fit_reference_tiles([im for im, _ in lp_records], outlier_trim_frac=0.10)
+                for im_t, ro_t in lp_records:
+                    det_t = run_defect_detector(
+                        spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino, min_diam_m=3.5e-6
+                    )
+                    if det_t.found:
+                        st_t = ro_t.get("stage", {})
+                        dx_m, dy_m = pixel_to_stage_delta(det_t.u_px - 512.0, det_t.v_px - 384.0, float(ro_t["pixel"]))
+                        sx_c = float(st_t.get("x", 0.0)) + dx_m
+                        sy_c = float(st_t.get("y", 0.0)) + dy_m
+                        rank_t = float(det_t.confidence) * (1.0 + 0.1 * min(float(det_t.equiv_diameter_m) * 1e6, 15.0))
+                        raw_lp_cands.append((rank_t, sx_c, sy_c, det_t, ro_t))
+
+            raw_lp_cands.sort(key=lambda item: item[0], reverse=True)
+            lp_cands: list[tuple[float, float, float, DefectDetection, dict[str, Any]]] = []
+            for item in raw_lp_cands:
+                if all(math.hypot(item[1] - kept[1], item[2] - kept[2]) >= 20e-6 for kept in lp_cands):
+                    lp_cands.append(item)
+
+            if lp_records:
+                best_img_hq, best_ro_hq = lp_records[0]
+            else:
+                best_img_hq, best_ro_hq = img_ov, ro_ov
+            best_det = run_defect_detector(
+                spec.task_kind, best_img_hq, float(best_ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=3.5e-6
+            )
+            best_rank = -1.0
+
+            for _, _, _, det_c, ro_c in lp_cands[:3]:
+                if env.budget_exhausted():
+                    break
+                center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=800.0)
+                im_mid, ro_mid = env.acquire_fast(res="512x384", dwell=5e-7)
+                det_mid = run_defect_detector(
+                    spec.task_kind, im_mid, float(ro_mid["pixel"]), anomaly_dino=dino, min_diam_m=3.5e-6
+                )
+                if det_mid.found:
+                    center_pixel(env, det_mid.u_px, det_mid.v_px, ro=ro_mid, mag=2400.0)
+                else:
+                    env.set(mag=2400.0)
+                if not env.budget_exhausted():
+                    self.aligner.micro_autofocus(env, refine_stig=False)
+                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                det_hq = run_defect_detector(
+                    spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=3.5e-6
+                )
+                if det_hq.found and not env.budget_exhausted():
+                    center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                    det_centered = run_defect_detector(
+                        spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=3.5e-6
+                    )
+                    det = det_centered if det_centered.found else det_hq
+                else:
+                    det = det_hq
+
+                approved = False
+                should_break = False
+                if self._should_vlm_verify(det.found, det.confidence, n_cands=len(lp_cands), used_fallback=used_lp_dino_fb):
+                    ver = self.vlm.verify_result(
+                        det.annotated_rgb,
+                        spec,
+                        {"u_px": det.u_px, "v_px": det.v_px, "confidence": det.confidence},
+                    )
+                    det.diagnostics["vlm_verification"] = ver.model_dump()
+                    if ver.approved:
+                        approved = True
+                        should_break = True
+                elif det.found:
+                    should_break = True
+                    if self.config.llm_backend != "rule":
+                        det.diagnostics["vlm_skipped_high_conf"] = True
+
+                cand_rank = (2.0 if approved else 0.0) + (det.confidence if det.found else 0.0)
+                if cand_rank > best_rank:
+                    best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, cand_rank
+                    best_focus = float(env._last_controls.get("focus", ro_hq.get("stage", {}).get("wd", 0.011)))
+                if should_break:
+                    break
+
+            det, img_hq, ro_hq = best_det, best_img_hq, best_ro_hq
+            if (
+                spec.answer_type == "measure"
+                and det.found
+                and 0.0 < det.equiv_diameter_m < 14e-6
+                and not env.budget_exhausted()
+            ):
+                env.set(mag=4000.0)
+                self.aligner.micro_autofocus(env, refine_stig=False)
+                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+                det_sz = run_defect_detector(
+                    spec.task_kind, img_sz, float(ro_sz["pixel"]), anomaly_dino=dino, min_diam_m=3.5e-6
+                )
+                if det_sz.found and det_sz.equiv_diameter_m > 0.0:
+                    det, img_hq, ro_hq = det_sz, img_sz, ro_sz
         else:
             # Whole-die 3x3 scan at overview mag, specimen-wide DINOv2 reference bank, and 1024x768 contact-sheet VLM routing
             dino = _ensure_dino()
@@ -1441,7 +1571,7 @@ class UniversalSEMAgent:
             ):
                 env.set(mag=4000.0)
                 self.aligner.micro_autofocus(env, refine_stig=False)
-                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=2.0e-6)
+                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.5e-6)
                 det_sz = run_defect_detector(
                     spec.task_kind,
                     img_sz,

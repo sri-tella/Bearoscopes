@@ -1186,7 +1186,7 @@ def measure_pillar_cone_angle_rad(
         i_e = max(i_s + 1, i_rt - 4)
         i_pl = i_s + int(np.argmin(dr[i_s:i_e]))
         pl_v = float(rad_prof[i_pl])
-        r_top_px = _interp_crossing(rs, rad_prof, pl_v + 0.10 * max(pk - pl_v, 1.0), i_pl, pk_idx)
+        r_top_px = _interp_crossing(rs, rad_prof, pl_v + 0.06 * max(pk - pl_v, 1.0), i_pl, pk_idx)
         r_base_px = _interp_crossing(rs, rad_prof, bg + 0.50 * max(pk - bg, 1.0), pk_idx, len(rs) - 1)
     else:
         r_top_px = rt_grad
