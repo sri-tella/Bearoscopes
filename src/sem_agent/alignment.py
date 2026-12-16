@@ -295,7 +295,95 @@ class MicroscopeAligner:
             cur, s0 = best_x, best_s
             span *= 0.45
 
-    def _align_column_readouts(self, env: SEMEnvWrapper) -> tuple[float, float, float]:
+    def _align_separable_group(
+        self,
+        env: SEMEnvWrapper,
+        keys: tuple[str, ...],
+        span: float,
+        eval_fn: Callable[[dict[str, Any]], float],
+        maximize: bool = True,
+        extrapolate_factor: float = 1.0,
+        min_valid_score: float | None = None,
+        final_extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Probe orthogonal column axes in sequence and apply their optima in a single batched set."""
+        avail_keys = [k for k in keys if env.has_control(k)]
+        if not avail_keys or env.budget_exhausted():
+            return
+        ro_now = env._last_readouts or env.readouts()
+        s0 = eval_fn(ro_now)
+        if min_valid_score is not None and s0 <= min_valid_score:
+            for key in avail_keys:
+                if env.budget_exhausted():
+                    break
+                self._optimize_1d_scalar(
+                    env,
+                    key,
+                    span,
+                    eval_fn,
+                    maximize=maximize,
+                    iters=1,
+                    extrapolate_factor=extrapolate_factor,
+                    min_valid_score=min_valid_score,
+                )
+            if final_extra and not env.budget_exhausted():
+                env.set(**final_extra)
+            return
+
+        base = {
+            k: float((env._last_controls if k in env._last_controls else env.get()).get(k, 0.0))
+            for k in avail_keys
+        }
+        opt: dict[str, float] = {}
+        prev_key: str | None = None
+        for key in avail_keys:
+            if env.budget_exhausted():
+                break
+            bounds = env.control_bounds(key)
+            cur = base[key]
+            lo_val = float(np.clip(cur - span, bounds[0], bounds[1])) if bounds else (cur - span)
+            hi_val = float(np.clip(cur + span, bounds[0], bounds[1])) if bounds else (cur + span)
+            set_lo: dict[str, float] = {key: lo_val}
+            if prev_key is not None:
+                set_lo[prev_key] = base[prev_key]
+            env.set(**set_lo)
+            env.wait(0.1)
+            s_lo = eval_fn(env._last_readouts)
+
+            env.set(**{key: hi_val})
+            env.wait(0.1)
+            s_hi = eval_fn(env._last_readouts)
+            prev_key = key
+
+            pts = [(lo_val, s_lo), (cur, s0), (hi_val, s_hi)]
+            best_x, _ = max(pts, key=lambda p: p[1]) if maximize else min(pts, key=lambda p: p[1])
+            y1, y2, y3 = (s_lo, s0, s_hi) if maximize else (-s_lo, -s0, -s_hi)
+            xp = quadratic_peak(lo_val, y1, cur, y2, hi_val, y3)
+            if xp is not None:
+                if extrapolate_factor > 1.0 and (min_valid_score is None or min(y1, y2, y3) > min_valid_score):
+                    e_lo = cur - extrapolate_factor * span
+                    e_hi = cur + extrapolate_factor * span
+                    if bounds:
+                        e_lo = max(float(bounds[0]), e_lo)
+                        e_hi = min(float(bounds[1]), e_hi)
+                else:
+                    e_lo, e_hi = lo_val, hi_val
+                if e_lo <= xp <= e_hi:
+                    best_x = float(xp)
+            opt[key] = float(best_x)
+
+        if opt and not env.budget_exhausted():
+            payload: dict[str, Any] = dict(opt)
+            if final_extra:
+                payload.update(final_extra)
+            env.set(**payload)
+            env.wait(0.1)
+
+    def _align_column_readouts(
+        self,
+        env: SEMEnvWrapper,
+        final_mag: float | None = None,
+    ) -> tuple[float, float, float]:
         """Phase 1: Align gun, aperture wobble, and stigmator centering via live readouts."""
         env.wait(0.1)
         ro = env._last_readouts or env.readouts()
@@ -305,60 +393,55 @@ class MicroscopeAligner:
         ap_fn = lambda r: _parse_px_metric(str((r.get("panel") or {}).get("apMeta", ""))) ** 2
         sc_fn = lambda r: _parse_px_metric(str((r.get("panel") or {}).get("scMeta", ""))) ** 2
         if gun < 0.985:
-            for key in ("gtX", "gtY", "gsX", "gsY"):
-                if float((env._last_readouts or {}).get("gunTransmission", 1.0)) >= 0.992:
-                    break
-                self._optimize_1d_scalar(
+            self._align_separable_group(
+                env,
+                ("gtX", "gtY", "gsX", "gsY"),
+                span=0.30,
+                eval_fn=gun_fn,
+                maximize=True,
+                extrapolate_factor=2.2,
+                min_valid_score=gun_log_floor,
+            )
+            if float((env._last_readouts or {}).get("gunTransmission", 1.0)) < 0.985:
+                self._align_separable_group(
                     env,
-                    key,
-                    0.30,
-                    gun_fn,
+                    ("gtX", "gtY", "gsX", "gsY"),
+                    span=0.25,
+                    eval_fn=gun_fn,
                     maximize=True,
-                    iters=1,
-                    extrapolate_factor=2.2,
+                    extrapolate_factor=1.8,
                     min_valid_score=gun_log_floor,
                 )
-            if float((env._last_readouts or {}).get("gunTransmission", 1.0)) < 0.985:
-                for key in ("gtX", "gtY", "gsX", "gsY"):
-                    if float((env._last_readouts or {}).get("gunTransmission", 1.0)) >= 0.992:
-                        break
-                    self._optimize_1d_scalar(
-                        env,
-                        key,
-                        0.25,
-                        gun_fn,
-                        maximize=True,
-                        iters=1,
-                        extrapolate_factor=1.8,
-                        min_valid_score=gun_log_floor,
-                    )
 
         panel = (env._last_readouts or {}).get("panel", {}) or {}
         ap_px = _parse_px_metric(str(panel.get("apMeta", "")))
         if ap_px > 0.5:
-            for key in ("apX", "apY"):
-                if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("apMeta", ""))) <= 0.4:
-                    break
-                # Minimize squared error; run a second fine pass only if wobble stays > 0.6 px
-                self._optimize_1d_scalar(env, key, 0.55, ap_fn, maximize=False, iters=1)
+            self._align_separable_group(env, ("apX", "apY"), span=0.55, eval_fn=ap_fn, maximize=False)
             if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("apMeta", ""))) > 0.6:
-                for key in ("apX", "apY"):
-                    if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("apMeta", ""))) <= 0.4:
-                        break
-                    self._optimize_1d_scalar(env, key, 0.25, ap_fn, maximize=False, iters=1)
+                self._align_separable_group(env, ("apX", "apY"), span=0.25, eval_fn=ap_fn, maximize=False)
 
         panel = (env._last_readouts or {}).get("panel", {}) or {}
         sc_px = _parse_px_metric(str(panel.get("scMeta", "")))
         if sc_px > 0.5:
-            for key in ("scX", "scY"):
-                if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("scMeta", ""))) <= 0.4:
-                    break
-                self._optimize_1d_scalar(env, key, 0.55, sc_fn, maximize=False, iters=1)
+            self._align_separable_group(
+                env,
+                ("scX", "scY"),
+                span=0.55,
+                eval_fn=sc_fn,
+                maximize=False,
+                final_extra={"mag": final_mag} if final_mag is not None and _parse_px_metric(str(panel.get("scMeta", ""))) <= 0.6 else None,
+            )
             if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("scMeta", ""))) > 0.6:
-                for key in ("scX", "scY"):
-                    if _parse_px_metric(str(((env._last_readouts or {}).get("panel") or {}).get("scMeta", ""))) <= 0.4:
-                        break
-                    self._optimize_1d_scalar(env, key, 0.25, sc_fn, maximize=False, iters=1)
+                self._align_separable_group(
+                    env,
+                    ("scX", "scY"),
+                    span=0.25,
+                    eval_fn=sc_fn,
+                    maximize=False,
+                    final_extra={"mag": final_mag} if final_mag is not None else None,
+                )
+            elif final_mag is not None and float(env._last_controls.get("mag", 0.0)) != final_mag:
+                env.set(mag=final_mag)
 
         ro_final = env._last_readouts or env.readouts()
         panel_final = ro_final.get("panel", {}) or {}
@@ -634,19 +717,26 @@ class MicroscopeAligner:
             vals: list[float],
             sw_dwell: float,
             allow_quad: bool = True,
+            verify_quad: bool = True,
             hyst: float = 1.0,
+            cached_pt: tuple[float, float] | None = None,
+            extrap_bounds: tuple[float, float] | None = None,
         ) -> tuple[float, float]:
             pts: list[tuple[float, float]] = []
             last_set = float(env._last_controls.get(key, vals[0]))
             cur_base = last_set
             s_cur = 0.0
             for v in vals:
-                if env.budget_exhausted():
-                    break
-                sc, _ = self._measure_sharpness_at(env, metric="fft_geo4", dwell=sw_dwell, **{key: float(v)})
-                pts.append((float(v), sc))
-                last_set = float(v)
-                if abs(float(v) - cur_base) < 1e-9:
+                fv = float(v)
+                if cached_pt is not None and abs(fv - float(cached_pt[0])) < 1e-9:
+                    sc = float(cached_pt[1])
+                else:
+                    if env.budget_exhausted():
+                        break
+                    sc, _ = self._measure_sharpness_at(env, metric="fft_geo4", dwell=sw_dwell, **{key: fv})
+                    last_set = fv
+                pts.append((fv, sc))
+                if abs(fv - cur_base) < 1e-9:
                     s_cur = sc
             if not pts:
                 return cur_base, 0.0
@@ -659,11 +749,15 @@ class MicroscopeAligner:
                     pts[bi][0], pts[bi][1],
                     pts[bi + 1][0], pts[bi + 1][1],
                 )
-                if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
-                    sxp, _ = self._measure_sharpness_at(env, metric="fft_geo4", dwell=sw_dwell, **{key: xp})
-                    last_set = xp
-                    if sxp > bs:
-                        bv, bs = xp, sxp
+                lo_lim, hi_lim = extrap_bounds if extrap_bounds is not None else (pts[0][0], pts[-1][0])
+                if xp is not None and lo_lim <= xp <= hi_lim:
+                    if verify_quad:
+                        sxp, _ = self._measure_sharpness_at(env, metric="fft_geo4", dwell=sw_dwell, **{key: xp})
+                        last_set = xp
+                        if sxp > bs:
+                            bv, bs = xp, sxp
+                    else:
+                        bv = float(xp)
             if hyst > 1.0 and bs <= hyst * max(s_cur, 1e-12):
                 bv, bs = cur_base, s_cur
             tol = 1e-12 if key == "focus" else 1e-9
@@ -675,32 +769,41 @@ class MicroscopeAligner:
             b = env.control_bounds(key)
             return (float(b[0]), float(b[1])) if b else (-1.0, 1.0)
 
-        # 1. Coarse 6-pt focus sweep around WD at coarse_mag (8000x)
+        # 1. Coarse 4-pt focus sweep around WD at coarse_mag (8000x)
         bf, bs = _sweep_1d_geo4(
             "focus",
-            [wd + df for df in (-1.5e-4, -1.0e-4, -5.0e-5, 0.0, 5.0e-5, 1.0e-4)],
-            sw_dwell=1.2e-6,
+            [wd + df for df in (-1.2e-4, -6.0e-5, 0.0, 6.0e-5)],
+            sw_dwell=1.0e-6,
+            verify_quad=True,
         )
 
-        # 2. Round 0 (8000x): global 5-pt stigX -> stigY -> 5-pt focus
-        for sk in ("stigX", "stigY"):
+        # 2. Round 0 (8000x): 3-pt stigX (cached 0.0) -> stigY (unverified quad) -> 3-pt focus
+        for idx_s, sk in enumerate(("stigX", "stigY")):
             if env.has_control(sk) and not env.budget_exhausted():
                 lo_b, hi_b = _axis_bounds(sk)
-                _, bs = _sweep_1d_geo4(sk, [float(np.clip(v, lo_b, hi_b)) for v in (-0.8, -0.4, 0.0, 0.4, 0.8)], dwell)
+                eb = (max(lo_b, -0.85), min(hi_b, 0.85))
+                _, bs = _sweep_1d_geo4(
+                    sk,
+                    [float(np.clip(v, lo_b, hi_b)) for v in (-0.55, 0.0, 0.55)],
+                    dwell,
+                    verify_quad=False,
+                    cached_pt=(0.0, bs) if idx_s == 0 else None,
+                    extrap_bounds=eb,
+                )
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", bf))
-            cur_f, bs = _sweep_1d_geo4("focus", [cur_f + df for df in (-8.0e-5, -4.0e-5, 0.0, 4.0e-5, 8.0e-5)], dwell)
+            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 4.5e-5, cur_f, cur_f + 4.5e-5], dwell, verify_quad=True)
 
-        # 3. Round 1 (8000x): 5-pt stigX -> stigY (+-0.40) -> 3-pt focus
+        # 3. Round 1 (8000x): 3-pt stigX -> stigY (+-0.18) -> 3-pt focus
         for sk in ("stigX", "stigY"):
             if env.has_control(sk) and not env.budget_exhausted():
                 lo_b, hi_b = _axis_bounds(sk)
                 cur_s = float(env._last_controls.get(sk, 0.0))
-                vals = sorted({float(np.clip(cur_s + ds, lo_b, hi_b)) for ds in (-0.40, -0.20, 0.0, 0.20, 0.40)})
-                _, bs = _sweep_1d_geo4(sk, vals, dwell)
+                vals = sorted({float(np.clip(cur_s + ds, lo_b, hi_b)) for ds in (-0.18, 0.0, 0.18)})
+                _, bs = _sweep_1d_geo4(sk, vals, dwell, verify_quad=True)
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", bf))
-            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell)
+            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell, verify_quad=True)
 
         # Recovery pass if 8000x fft_geo4 trapped on diagonal/astigmatic plateau
         if bs < recovery_thresh and not env.budget_exhausted():
@@ -715,24 +818,25 @@ class MicroscopeAligner:
                 cur_f, bs = _sweep_1d_geo4("focus", [rec_f + df for df in (-6.0e-5, -3.0e-5, 0.0, 3.0e-5, 6.0e-5)], dwell)
                 cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell)
 
-        # 4. Fine polish at 20000x: 5-pt focus -> 3-pt +-0.06 stig (+2% hyst) -> 3-pt +-3um focus
+        # 4. Fine polish at 20000x: 3-pt focus -> 3-pt +-0.05 stig (+2% hyst) -> 3-pt +-2.5um focus
         env.set(mag=fine_mag)
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", cur_f))
             cur_f, bs = _sweep_1d_geo4(
                 "focus",
-                [cur_f + df for df in (-1.0e-5, -5.0e-6, 0.0, 5.0e-6, 1.0e-5)],
+                [cur_f - 8.0e-6, cur_f, cur_f + 8.0e-6],
                 dwell,
+                verify_quad=True,
             )
         for sk in ("stigX", "stigY"):
             if env.has_control(sk) and not env.budget_exhausted():
                 lo_b, hi_b = _axis_bounds(sk)
                 cur_s = float(env._last_controls.get(sk, 0.0))
-                vals = [float(np.clip(cur_s - 0.06, lo_b, hi_b)), cur_s, float(np.clip(cur_s + 0.06, lo_b, hi_b))]
-                _, bs = _sweep_1d_geo4(sk, vals, dwell, hyst=1.02)
+                vals = [float(np.clip(cur_s - 0.05, lo_b, hi_b)), cur_s, float(np.clip(cur_s + 0.05, lo_b, hi_b))]
+                _, bs = _sweep_1d_geo4(sk, vals, dwell, verify_quad=True, hyst=1.02)
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", cur_f))
-            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 3.0e-6, cur_f, cur_f + 3.0e-6], dwell)
+            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 2.5e-6, cur_f, cur_f + 2.5e-6], dwell, verify_quad=True)
 
         return bs
 
@@ -801,8 +905,9 @@ class MicroscopeAligner:
         env.set(**baseline)
 
         # Phase 1: Column alignment from live readout meters at 10,000x, then restore overview_mag
-        gun_t, ap_px, sc_px = self._align_column_readouts(env)
-        env.set(mag=overview_mag)
+        gun_t, ap_px, sc_px = self._align_column_readouts(env, final_mag=overview_mag)
+        if float(env._last_controls.get("mag", 0.0)) != overview_mag:
+            env.set(mag=overview_mag)
 
         # Phase 2: Blank region escape + Auto-BC at 512x384 (no redundant resolution flips)
         blank_escapes = self.blank_region_escape(env)

@@ -38,6 +38,19 @@ from sem_agent.perception.metrology import MetrologyResult, run_metrology
 from sem_agent.task_spec import TaskKind, TaskSpec
 
 
+def _json_safe(obj: Any) -> Any:
+    """Convert numpy scalars/arrays into JSON-serializable Python types."""
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return f"<ndarray shape={obj.shape} dtype={obj.dtype}>"
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return obj
+
+
 @dataclass
 class SolveResult:
     """Outcome of a single episode."""
@@ -305,10 +318,10 @@ class UniversalSEMAgent:
         n_cands: int = 1,
         used_fallback: bool = False,
     ) -> bool:
-        """Call VLM gate only when needed (fallback, competing candidates, or <0.90 confidence)."""
+        """Call VLM gate only when needed (fallback, ambiguous <0.92 multi-cand, or <0.90 confidence)."""
         if self.config.llm_backend == "rule" or not det_found or not self.vlm.can_call():
             return False
-        return used_fallback or n_cands >= 2 or confidence < 0.90
+        return used_fallback or (n_cands >= 2 and confidence < 0.92) or confidence < 0.90
 
     def _save_run_artifacts(
         self,
@@ -329,6 +342,7 @@ class UniversalSEMAgent:
         if env is not None:
             env.flush_trace(out_dir / "trace.jsonl")
         if raw_u16 is not None:
+            cv2.imwrite(str(out_dir / "hq_raw_u16.png"), raw_u16)
             curve = align_rep.focus_curve if align_rep is not None else []
             lines = [
                 f"Task: {summary.get('challenge_id')} ({summary.get('task_kind')})",
@@ -450,6 +464,8 @@ class UniversalSEMAgent:
 
         summary = {
             "challenge_id": spec.challenge_id,
+            "specimen": spec.specimen,
+            "brief": spec.raw_brief,
             "task_kind": spec.task_kind.value,
             "answer": answer,
             "submission": sub_reply,
@@ -468,7 +484,7 @@ class UniversalSEMAgent:
             "llm_calls": self.vlm.calls_used,
             "llm_cost_usd": self.vlm.estimated_cost_usd,
             "timing_breakdown": env.telemetry.timing_summary(llm_latency_s=self.vlm.total_latency_s),
-            "diagnostics": res.diagnostics,
+            "det_diagnostics": _json_safe(res.diagnostics),
         }
         self._save_run_artifacts(
             spec.challenge_id,
@@ -1146,17 +1162,19 @@ class UniversalSEMAgent:
                     break
             det, img_hq, ro_hq = best_det, best_img_hq, best_ro_hq
         elif is_large_particle:
+            out_dir_lp = self.config.save_telemetry_dir / (spec.challenge_id or "sandbox")
             lp_min_diam = 2.5e-6
             lp_tiles = [(-340e-6, -255e-6), (340e-6, -255e-6), (-340e-6, 255e-6), (340e-6, 255e-6)]
             lp_records: list[tuple[np.ndarray, dict[str, Any]]] = []
             raw_lp_cands: list[tuple[float, float, float, DefectDetection, dict[str, Any]]] = []
-            for tx, ty in lp_tiles:
+            for idx_lp, (tx, ty) in enumerate(lp_tiles):
                 if env.budget_exhausted():
                     break
                 im_t, ro_t = env.acquire_hq(res="1024x768", dwell=8e-7, mag=140.0, stageX=tx, stageY=ty)
                 lp_records.append((im_t, ro_t))
                 stage_map.record(ro_t, sharpness=compute_sharpness(im_t))
                 det_t = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), min_diam_m=lp_min_diam)
+                deferred_imgs.append((out_dir_lp / f"lp_tile_{idx_lp}.png", det_t.annotated_rgb if det_t.found else _to_u8(im_t)))
                 if det_t.found:
                     st_t = ro_t.get("stage", {})
                     dx_m, dy_m = pixel_to_stage_delta(det_t.u_px - 512.0, det_t.v_px - 384.0, float(ro_t["pixel"]))
@@ -1223,7 +1241,7 @@ class UniversalSEMAgent:
             )
             best_rank = -1.0
 
-            for _, _, _, det_c, ro_c in lp_cands[:3]:
+            for idx_c, (_, _, _, det_c, ro_c) in enumerate(lp_cands[:3]):
                 if env.budget_exhausted():
                     break
                 center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=800.0)
@@ -1231,19 +1249,20 @@ class UniversalSEMAgent:
                 det_mid = run_defect_detector(
                     spec.task_kind, im_mid, float(ro_mid["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                 )
+                deferred_imgs.append((out_dir_lp / f"lp_mid_{idx_c}.png", _to_u8(im_mid)))
                 if det_mid.found:
                     center_pixel(env, det_mid.u_px, det_mid.v_px, ro=ro_mid, mag=2400.0)
                 else:
                     env.set(mag=2400.0)
                 if not env.budget_exhausted():
                     self.aligner.micro_autofocus(env, span_m=3.0e-4, refine_stig=False)
-                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7)
                 det_hq = run_defect_detector(
                     spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                 )
                 if det_hq.found and not env.budget_exhausted():
                     center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
-                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7)
                     det_centered = run_defect_detector(
                         spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                     )
@@ -1284,7 +1303,7 @@ class UniversalSEMAgent:
             ):
                 env.set(mag=4000.0)
                 self.aligner.micro_autofocus(env, span_m=1.2e-4, refine_stig=False)
-                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.0e-6)
                 det_sz = run_defect_detector(
                     spec.task_kind, img_sz, float(ro_sz["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                 )
@@ -1661,6 +1680,8 @@ class UniversalSEMAgent:
 
         summary = {
             "challenge_id": spec.challenge_id,
+            "specimen": spec.specimen,
+            "brief": spec.raw_brief,
             "task_kind": spec.task_kind.value,
             "answer": answer,
             "submission": sub_reply,
@@ -1673,6 +1694,7 @@ class UniversalSEMAgent:
             "llm_calls": self.vlm.calls_used,
             "llm_cost_usd": self.vlm.estimated_cost_usd,
             "timing_breakdown": env.telemetry.timing_summary(llm_latency_s=self.vlm.total_latency_s),
+            "det_diagnostics": _json_safe(det.diagnostics),
             "readouts_final": {
                 "charging": bool(ro_hq.get("charging", False)),
                 "stageMeta": str((ro_hq.get("panel") or {}).get("stageMeta", "")),

@@ -1187,12 +1187,15 @@ def measure_pillar_cone_angle_rad(
     pk = float(rad_prof[pk_idx])
     min_out = float(np.min(rad_prof[pk_idx:]))
     w2080_px: float | None = None
+    w_eff_px: float | None = None
     if (pk - min_out) > 100.0:
         r_o80 = _interp_crossing(rs, rad_prof, min_out + 0.80 * (pk - min_out), pk_idx, len(rs) - 1)
         r_o20 = _interp_crossing(rs, rad_prof, min_out + 0.20 * (pk - min_out), pk_idx, len(rs) - 1)
         r_base_px = _interp_crossing(rs, rad_prof, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
         w2080_px = float(r_o20 - r_o80)
-        dr_px = (10.0 / 3.0) * max(w2080_px, 0.5)
+        w0_px = 6.5e-9 / max(pixel_size_m, 1e-12)
+        w_eff_px = max(w2080_px - w0_px, 0.25)
+        dr_px = 4.25 * w_eff_px
         r_top_px = max(1.0, r_base_px - dr_px)
     else:
         r_top_px = rt_grad
@@ -1227,6 +1230,8 @@ def measure_pillar_cone_angle_rad(
     }
     if w2080_px is not None:
         diag["w2080_px"] = w2080_px
+    if w_eff_px is not None:
+        diag["w_eff_px"] = w_eff_px
     return DefectDetection(
         found=cnt >= 4 and r_base_px > r_top_px,
         u_px=w / 2.0,
