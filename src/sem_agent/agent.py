@@ -18,7 +18,13 @@ from sem_agent.llm import create_vision_llm
 from sem_agent.llm.base import VisionLLM
 from sem_agent.navigation import StageMap, center_pixel, spiral_tiles
 from sem_agent.perception.anomaly_dino import AnomalyDINO
-from sem_agent.perception.defect_detectors import DefectDetection, _segment_gold_pad_interior, run_defect_detector
+from sem_agent.perception.defect_detectors import (
+    DefectDetection,
+    _segment_gold_pad_interior,
+    detect_metalens_patch,
+    run_defect_detector,
+    segment_metalens_disk,
+)
 from sem_agent.perception.metrology import MetrologyResult, run_metrology
 from sem_agent.task_spec import TaskKind, TaskSpec
 
@@ -530,6 +536,126 @@ class UniversalSEMAgent:
                 center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
                 ro_hq = env.readouts()
                 det = det_hq
+        elif is_metalens_patch:
+            out_dir = self.config.save_telemetry_dir / (spec.challenge_id or "sandbox")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            patch_mode = "unetched" if ("unetched" in cid_low or "unetched" in brief_low) else "etched"
+            env.set(mag=180.0, stageX=0.0, stageY=0.0)
+            img_disk, ro_disk = env.acquire_hq(res="1024x768", dwell=8e-7)
+            disk_mask_ov, dcx, dcy, dr_px = segment_metalens_disk(img_disk)
+            dx_d, dy_d = pixel_to_stage_delta(dcx - 512.0, dcy - 384.0, float(ro_disk["pixel"]))
+            st_disk = ro_disk.get("stage", {})
+            disk_x = float(st_disk.get("x", 0.0)) + dx_d
+            disk_y = float(st_disk.get("y", 0.0)) + dy_d
+            disk_r_m = dr_px * float(ro_disk["pixel"])
+
+            ov_vis = cv2.cvtColor(_to_u8(img_disk), cv2.COLOR_GRAY2RGB)
+            cv2.circle(ov_vis, (int(round(dcx)), int(round(dcy))), int(round(dr_px)), (0, 255, 0), 2)
+            cv2.imwrite(str(out_dir / "overview_sheet.png"), cv2.cvtColor(ov_vis, cv2.COLOR_RGB2BGR))
+
+            eroded_ov = cv2.erode(disk_mask_ov.astype(np.uint8), np.ones((21, 21), np.uint8)) > 0
+            det_ov = detect_metalens_patch(img_disk, float(ro_disk["pixel"]), mode=patch_mode, disk_mask=eroded_ov)
+
+            hfw_500 = float(ro_disk["hfw"]) * (float(ro_disk["mag"]) / 500.0)
+            vfw_500 = hfw_500 * 0.75
+            grid_pts = [
+                (disk_x - 0.34 * hfw_500, disk_y - 0.34 * vfw_500),
+                (disk_x + 0.34 * hfw_500, disk_y - 0.34 * vfw_500),
+                (disk_x - 0.34 * hfw_500, disk_y + 0.34 * vfw_500),
+                (disk_x + 0.34 * hfw_500, disk_y + 0.34 * vfw_500),
+            ]
+            grid_frames: list[tuple[np.ndarray, dict[str, Any]]] = []
+            for gx, gy in grid_pts:
+                if env.budget_exhausted():
+                    break
+                im_m, ro_m = env.acquire_hq(res="1024x768", dwell=8e-7, mag=500.0, stageX=gx, stageY=gy)
+                grid_frames.append((im_m, ro_m))
+
+            if grid_frames:
+                m_cells: list[np.ndarray] = []
+                for m_i, (im_g, _) in enumerate(grid_frames):
+                    cell_g = cv2.resize(_to_u8(im_g), (512, 384), interpolation=cv2.INTER_AREA)
+                    cell_rgb = cv2.cvtColor(cell_g, cv2.COLOR_GRAY2RGB)
+                    cv2.putText(cell_rgb, f"M{m_i}", (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+                    m_cells.append(cell_rgb)
+                while len(m_cells) < 4:
+                    m_cells.append(np.zeros((384, 512, 3), dtype=np.uint8))
+                m_sheet = np.vstack([np.hstack(m_cells[:2]), np.hstack(m_cells[2:4])])
+                cv2.imwrite(str(out_dir / "metalens_grid.png"), cv2.cvtColor(m_sheet, cv2.COLOR_RGB2BGR))
+
+            def _cand_xy_m(ro_c: dict[str, Any], u_px: float, v_px: float) -> tuple[float, float]:
+                st_c = ro_c.get("stage", {})
+                dx_c, dy_c = pixel_to_stage_delta(u_px - 512.0, v_px - 384.0, float(ro_c.get("pixel", 1e-7)))
+                return float(st_c.get("x", 0.0)) + dx_c, float(st_c.get("y", 0.0)) + dy_c
+
+            ug = np.arange(1024, dtype=np.float32)[None, :] - 512.0
+            vg = np.arange(768, dtype=np.float32)[:, None] - 384.0
+            m_cands: list[tuple[DefectDetection, dict[str, Any], float]] = []
+            for im_m, ro_m in grid_frames:
+                st_m = ro_m.get("stage", {})
+                mx_c = float(st_m.get("x", 0.0))
+                my_c = float(st_m.get("y", 0.0))
+                px_m = float(ro_m["pixel"])
+                sx_map = mx_c - ug * px_m
+                sy_map = my_c - vg * px_m
+                tile_disk_mask = ((sx_map - disk_x) ** 2 + (sy_map - disk_y) ** 2) <= (0.92 * disk_r_m) ** 2
+                det_m = detect_metalens_patch(im_m, px_m, mode=patch_mode, disk_mask=tile_disk_mask)
+                if det_m.found:
+                    sc_m = float(det_m.diagnostics.get("rect", 0.8)) * float(det_m.confidence)
+                    m_cands.append((det_m, ro_m, sc_m))
+            if det_ov.found:
+                ov_sx, ov_sy = _cand_xy_m(ro_disk, det_ov.u_px, det_ov.v_px)
+                if all(math.hypot(ov_sx - _cand_xy_m(rc, dc.u_px, dc.v_px)[0], ov_sy - _cand_xy_m(rc, dc.u_px, dc.v_px)[1]) >= 25e-6 for dc, rc, _ in m_cands):
+                    m_cands.append((det_ov, ro_disk, 0.75 * float(det_ov.diagnostics.get("rect", 0.8)) * float(det_ov.confidence)))
+            m_cands.sort(key=lambda item: item[2], reverse=True)
+
+            det = det_ov
+            img_hq, ro_hq = img_disk, ro_disk
+            best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, -1.0
+            for det_c, ro_c, _ in m_cands[:2]:
+                if env.budget_exhausted():
+                    break
+                hq_mag = max(
+                    1200.0,
+                    min(
+                        3000.0,
+                        1500.0
+                        if not det_c.found
+                        else (0.30 * 1024.0 * float(ro_c["pixel"]) * float(ro_c["mag"])) / max(det_c.equiv_diameter_m, 4e-6),
+                    ),
+                )
+                center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=hq_mag)
+                if not env.budget_exhausted():
+                    self.aligner.micro_autofocus(env, refine_stig=False)
+                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                det_hq = detect_metalens_patch(img_hq, float(ro_hq["pixel"]), mode=patch_mode)
+                if det_hq.found and not env.budget_exhausted():
+                    center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                    det_centered = detect_metalens_patch(img_hq, float(ro_hq["pixel"]), mode=patch_mode)
+                    det = det_centered if det_centered.found else det_hq
+                else:
+                    det = det_hq
+
+                approved = False
+                should_break = False
+                if det.found and self.vlm.can_call():
+                    ver = self.vlm.verify_result(
+                        det.annotated_rgb,
+                        spec,
+                        {"u_px": det.u_px, "v_px": det.v_px, "confidence": det.confidence},
+                    )
+                    det.diagnostics["vlm_verification"] = ver.model_dump()
+                    if ver.approved:
+                        approved = True
+                        should_break = True
+                cand_rank = (2.0 if approved else 0.0) + (det.confidence if det.found else 0.0)
+                if cand_rank > best_rank:
+                    best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, cand_rank
+                    best_focus = float(env.get().get("focus", ro_hq.get("stage", {}).get("wd", 0.011)))
+                if should_break:
+                    break
+            det, img_hq, ro_hq = best_det, best_img_hq, best_ro_hq
         else:
             # Whole-die 3x3 scan at overview mag, specimen-wide DINOv2 reference bank, and 1024x768 contact-sheet VLM routing
             tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)

@@ -844,6 +844,175 @@ def detect_fabrication_defect(
     )
 
 
+def segment_metalens_disk(img_u16: np.ndarray) -> tuple[np.ndarray, float, float, float]:
+    """Segment the circular metalens disk -> (mask_bool, cx_px, cy_px, radius_px)."""
+    u8 = _to_u8(img_u16)
+    h, w = u8.shape
+    sm = cv2.GaussianBlur(u8.astype(np.float32), (25, 25), 6.0)
+    _, bw = cv2.threshold(np.clip(sm, 0, 255).astype(np.uint8), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    bw = binary_fill_holes(bw > 0).astype(np.uint8) * 255
+    n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
+    if n_lbl <= 1:
+        return np.ones((h, w), dtype=bool), w / 2.0, h / 2.0, 0.5 * min(h, w)
+    best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    area = float(stats[best_lbl, cv2.CC_STAT_AREA])
+    if area < 0.05 * h * w:
+        return np.ones((h, w), dtype=bool), w / 2.0, h / 2.0, 0.5 * min(h, w)
+    return (
+        labels == best_lbl,
+        float(centroids[best_lbl][0]),
+        float(centroids[best_lbl][1]),
+        math.sqrt(area / math.pi),
+    )
+
+
+def _subpixel_edge_pos(profile: np.ndarray, approx: float, search_pad: int) -> float | None:
+    """Find 1D edge position near `approx` via peak |gradient| with quadratic refinement."""
+    n = len(profile)
+    lo = max(1, int(round(approx)) - search_pad)
+    hi = min(n - 2, int(round(approx)) + search_pad)
+    if hi <= lo:
+        return None
+    g = np.abs(np.gradient(profile.astype(np.float64)))
+    idx = lo + int(np.argmax(g[lo : hi + 1]))
+    pos = float(idx)
+    if 0 < idx < n - 1:
+        denom = float(g[idx - 1] - 2.0 * g[idx] + g[idx + 1])
+        if abs(denom) > 1e-9:
+            delta = 0.5 * float(g[idx - 1] - g[idx + 1]) / denom
+            if abs(delta) <= 0.6:
+                pos += delta
+    return pos
+
+
+def detect_metalens_patch(
+    img_u16: np.ndarray,
+    pixel_m: float,
+    mode: str = "unetched",
+    disk_mask: np.ndarray | None = None,
+) -> DefectDetection:
+    """Detect etched (film+pillars missing) or unetched (flat bright film) square patch inside metalens."""
+    u8 = _to_u8(img_u16)
+    h, w = u8.shape
+    f = u8.astype(np.float32) / 255.0
+    vis = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
+
+    valid = disk_mask.copy() if disk_mask is not None else np.ones((h, w), dtype=bool)
+    if h > 24 and w > 24:
+        valid[:12, :] = False
+        valid[-12:, :] = False
+        valid[:, :12] = False
+        valid[:, -12:] = False
+    if int(np.count_nonzero(valid)) < 1000:
+        return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+
+    k = 15 if w >= 800 else 7
+    m_loc = cv2.blur(f, (k, k))
+    s_loc = np.sqrt(np.maximum(cv2.blur(f * f, (k, k)) - m_loc * m_loc, 0.0))
+
+    med_f = float(np.median(m_loc[valid]))
+    mad_f = float(np.median(np.abs(m_loc[valid] - med_f))) * 1.4826
+    med_s = float(np.median(s_loc[valid]))
+    mad_s = float(np.median(np.abs(s_loc[valid] - med_s))) * 1.4826
+
+    if mode == "unetched":
+        thr_b = med_f + max(0.14, 2.8 * mad_f)
+        cond = valid & (m_loc > thr_b) & (s_loc < 1.05 * med_s)
+        resp = np.where(cond, np.clip((m_loc - med_f) / max(mad_f, 0.03), 0.0, 10.0), 0.0).astype(np.float32)
+    else:
+        thr_d = med_f - max(0.12, 2.6 * mad_f)
+        cond = valid & (m_loc < thr_d) & (s_loc < 1.05 * med_s)
+        resp = np.where(cond, np.clip((med_f - m_loc) / max(mad_f, 0.03), 0.0, 10.0), 0.0).astype(np.float32)
+
+    bw = (resp > 0).astype(np.uint8) * 255
+    bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+
+    min_side_px = max(6.0, 2.5e-6 / max(pixel_m, 1e-12))
+    max_side_px = min(0.80 * min(h, w), 70e-6 / max(pixel_m, 1e-12))
+
+    n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
+    best: dict[str, Any] | None = None
+    best_score = -1.0
+    for lbl in range(1, n_lbl):
+        x, y, bx, by, area = stats[lbl]
+        if not (min_side_px <= bx <= max_side_px and min_side_px <= by <= max_side_px):
+            continue
+        aspect = float(bx) / max(float(by), 1.0)
+        if not (0.65 <= aspect <= 1.55):
+            continue
+        rect = float(area) / max(float(bx * by), 1.0)
+        if rect < 0.72:
+            continue
+        comp = labels == lbl
+        if mode == "unetched":
+            # Reject circular dust balls with dark below-particle shadow crescent
+            sh_y0, sh_y1 = y + by, min(h, y + by + max(4, int(0.2 * by)))
+            if sh_y1 > sh_y0 and float(np.percentile(m_loc[sh_y0:sh_y1, x : x + bx], 15.0)) < med_f - 0.12 and rect < 0.85:
+                continue
+        score = float(np.mean(resp[comp])) * (rect ** 2) * math.sqrt(float(area))
+        if score > best_score:
+            best_score = score
+            best = {
+                "x0": int(x),
+                "y0": int(y),
+                "bx": int(bx),
+                "by": int(by),
+                "cx": float(centroids[lbl][0]),
+                "cy": float(centroids[lbl][1]),
+                "area": float(area),
+                "rect": rect,
+            }
+
+    if best is None:
+        return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+
+    x_left = float(best["x0"])
+    x_right = float(best["x0"] + best["bx"])
+    y_top = float(best["y0"])
+    y_bot = float(best["y0"] + best["by"])
+    cx = best["cx"]
+    cy = best["cy"]
+    side_px = math.sqrt(best["area"])
+
+    if best["bx"] >= 35 and best["by"] >= 35:
+        yc0 = int(round(best["y0"] + 0.2 * best["by"]))
+        yc1 = max(yc0 + 1, int(round(best["y0"] + 0.8 * best["by"])))
+        xc0 = int(round(best["x0"] + 0.2 * best["bx"]))
+        xc1 = max(xc0 + 1, int(round(best["x0"] + 0.8 * best["bx"])))
+        prof_h = cv2.GaussianBlur(np.median(f[yc0:yc1, :], axis=0).reshape(1, -1).astype(np.float32), (5, 1), 1.0).ravel()
+        prof_v = cv2.GaussianBlur(np.median(f[:, xc0:xc1], axis=1).reshape(1, -1).astype(np.float32), (5, 1), 1.0).ravel()
+        pad_x = min(25, max(8, int(0.25 * best["bx"])))
+        pad_y = min(25, max(8, int(0.25 * best["by"])))
+        xl = _subpixel_edge_pos(prof_h, x_left, pad_x)
+        xr = _subpixel_edge_pos(prof_h, x_right, pad_x)
+        yt = _subpixel_edge_pos(prof_v, y_top, pad_y)
+        yb = _subpixel_edge_pos(prof_v, y_bot, pad_y)
+        if xl is not None and xr is not None and yt is not None and yb is not None:
+            rw = xr - xl
+            rh = yb - yt
+            if (0.65 * best["bx"] <= rw <= 1.35 * best["bx"]) and (0.65 * best["by"] <= rh <= 1.35 * best["by"]):
+                x_left, x_right, y_top, y_bot = xl, xr, yt, yb
+                cx = 0.5 * (xl + xr)
+                cy = 0.5 * (yt + yb)
+                side_px = 0.5 * (rw + rh)
+
+    bbox_i = (int(round(x_left)), int(round(y_top)), int(round(x_right)), int(round(y_bot)))
+    cv2.rectangle(vis, (bbox_i[0], bbox_i[1]), (bbox_i[2], bbox_i[3]), (0, 255, 0), 2)
+    return DefectDetection(
+        found=True,
+        u_px=cx,
+        v_px=cy,
+        bbox=bbox_i,
+        confidence=0.92,
+        equiv_diameter_m=side_px * pixel_m,
+        area_m2=(side_px * pixel_m) ** 2,
+        annotated_rgb=vis,
+        diagnostics={"mode": mode, "side_px": side_px, "rect": best["rect"]},
+    )
+
+
 def run_defect_detector(
     task_kind: TaskKind,
     img_u16: np.ndarray,
