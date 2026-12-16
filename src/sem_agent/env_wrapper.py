@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any, Callable, TypeVar
 
@@ -58,7 +59,7 @@ class TelemetryRecord:
         }
 
 
-def patient_call(fn: Callable[[], T], max_tries: int = 10, max_sleep_s: float = 30.0) -> T:
+def patient_call(fn: Callable[[], T], max_tries: int = 6, max_sleep_s: float = 30.0) -> T:
     """Execute a server call with retry on transient 5xx/429 and httpx timeout/transport errors."""
     for attempt in range(max_tries):
         try:
@@ -69,13 +70,23 @@ def patient_call(fn: Callable[[], T], max_tries: int = 10, max_sleep_s: float = 
             )
             if attempt >= max_tries - 1 or not is_retryable:
                 raise
-            delay = min(float(exc.retry_after or 3.0), max_sleep_s)
-            time.sleep(max(delay, 0.25))
-        except (httpx.TimeoutException, httpx.TransportError):
+            delay = max(min(float(exc.retry_after or 3.0), max_sleep_s), 0.25)
+            print(
+                f"[patient_call] retry {attempt + 1}/{max_tries} in {delay:.1f}s ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
             if attempt >= max_tries - 1:
                 raise
-            delay = min(2.0 * (1.5 ** attempt), max_sleep_s)
-            time.sleep(max(delay, 0.25))
+            delay = max(min(2.0 * (1.5 ** attempt), max_sleep_s), 0.25)
+            print(
+                f"[patient_call] retry {attempt + 1}/{max_tries} in {delay:.1f}s ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
     raise RuntimeError("patient_call exhausted retries")
 
 

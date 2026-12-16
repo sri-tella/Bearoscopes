@@ -20,7 +20,7 @@ from sem_agent.sim.local_sem import LocalSEMSession, build_benchmark_suite
 from sem_agent.task_spec import parse_task_deterministic
 
 
-def _enable_http2(client: Client, timeout: float = 90.0) -> None:
+def _enable_http2(client: Client, timeout: float = 35.0) -> None:
     """Upgrade semtwin.Client HTTP transport to HTTP/2 when h2 is installed."""
     if importlib.util.find_spec("h2") is not None:
         old = client.http
@@ -28,7 +28,7 @@ def _enable_http2(client: Client, timeout: float = 90.0) -> None:
             http2=True,
             base_url=client.url,
             headers={"X-API-Key": client.key},
-            timeout=httpx.Timeout(connect=15.0, read=timeout, write=30.0, pool=15.0),
+            timeout=httpx.Timeout(connect=10.0, read=timeout, write=20.0, pool=15.0),
             limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=30.0),
         )
         old.close()
@@ -124,7 +124,7 @@ def _cmd_test_sandbox(args: argparse.Namespace) -> int:
         print(f"SEMTWIN_URL and track {args.track} key must be set in .env", file=sys.stderr)
         return 1
     c = Client(sec.semtwin_url, key, timeout=90.0)
-    _enable_http2(c, timeout=90.0)
+    _enable_http2(c, timeout=35.0)
     sess = None
     try:
         for i in range(6):
@@ -183,7 +183,7 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
         print(f"SEMTWIN_URL and track {args.track} key must be set in .env", file=sys.stderr)
         return 1
     c = Client(sec.semtwin_url, key, timeout=90.0)
-    _enable_http2(c, timeout=90.0)
+    _enable_http2(c, timeout=35.0)
     cfg = AgentConfig(llm_backend=args.llm, use_dinov2=not getattr(args, "no_dino", False))
     agent = UniversalSEMAgent(config=cfg, secrets=sec)
     sess = None
