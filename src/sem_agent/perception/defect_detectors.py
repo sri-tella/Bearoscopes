@@ -1283,13 +1283,19 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
 
     is_m3 = target_layer.upper() == "M3"
     pgx_s = cv2.GaussianBlur(prof_gx.reshape(1, -1), (45, 1), 10.0).ravel()
+    pgy_s = cv2.GaussianBlur(prof_gy.reshape(1, -1), (45, 1), 10.0).ravel()
     base_x = float(np.percentile(pgx_s, 30.0))
     mx_x = float(np.max(pgx_s))
     m4_cands = [
         r
         for r in _true_runs_1d(pgx_s > (base_x + 0.45 * max(mx_x - base_x, 1e-6)))
-        if 35 <= (r[1] - r[0]) <= 160 and float(np.mean(prof_gx[r[0] : r[1]])) > 1.05 * float(np.mean(prof_gy[r[0] : r[1]]))
+        if 45 <= (r[1] - r[0]) <= 150 and float(np.mean(prof_gx[r[0] : r[1]])) > 1.05 * float(np.mean(prof_gy[r[0] : r[1]]))
     ]
+    base_y = float(np.percentile(pgy_s, 50.0))
+    mx_y = float(np.max(pgy_s))
+    gy_dom = (pgy_s > 1.15 * pgx_s) & (pgy_s > (base_y + 0.25 * max(mx_y - base_y, 1e-6)))
+    gy_runs = [r for r in _true_runs_1d(gy_dom) if 45 <= (r[1] - r[0]) <= 150]
+
     if m4_cands:
         m4_x0, m4_x1 = max(m4_cands, key=lambda r: float(np.max(pgx_s[r[0] : r[1]])))
         m4_w = max(60, m4_x1 - m4_x0)
@@ -1301,6 +1307,29 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
             sub_mask[q0:q1] = prof_gy[q0:q1] > np.maximum(0.45 * float(np.max(prof_gy[q0:q1])), 1.15 * prof_gx[q0:q1])
             m3_runs = [r for r in _true_runs_1d(sub_mask) if (r[1] - r[0]) >= 25]
             x0, x1 = max(m3_runs, key=lambda r: r[1] - r[0]) if m3_runs else (max(0, m4_x0 - m4_w), m4_x0 - 4)
+    elif gy_runs:
+        m3_cands = [r for r in gy_runs if 0.5 * (r[0] + r[1]) >= 0.44 * w]
+        if m3_cands:
+            r0, r1 = m3_cands[-1]
+            core_mask = np.zeros(w, dtype=bool)
+            core_mask[r0:r1] = prof_gy[r0:r1] > 0.55 * float(np.max(prof_gy[r0:r1]))
+            core_runs = [r for r in _true_runs_1d(core_mask) if (r[1] - r[0]) >= 40]
+            m3_x0, m3_x1 = max(core_runs, key=lambda r: r[1] - r[0]) if core_runs else (r0, r1)
+            col_w = max(80, min(105, m3_x1 - m3_x0))
+            if is_m3:
+                x0, x1 = m3_x0, m3_x1
+            else:
+                x0 = min(w - 20, m3_x1 + 4)
+                x1 = min(w - 1, x0 + col_w)
+        else:
+            m1_x0, m1_x1 = gy_runs[0]
+            col_w = max(85, min(100, m1_x1 - m1_x0))
+            if is_m3:
+                x0 = min(w - 20, m1_x0 + 2 * col_w)
+                x1 = min(w - 1, x0 + col_w)
+            else:
+                x0 = min(w - 20, m1_x0 + 3 * col_w)
+                x1 = min(w - 1, x0 + col_w)
     else:
         tot = prof_gx + prof_gy
         base = float(np.percentile(tot, 25.0))
@@ -1317,7 +1346,7 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
         else:
             mask[mx0:mx1] = prof_gx[mx0:mx1] > np.maximum(thr_x, 1.3 * prof_gy[mx0:mx1])
             sig_p = prof_gx
-        runs = [r for r in _true_runs_1d(mask) if (r[1] - r[0]) >= 20]
+        runs = [r for r in _true_runs_1d(mask) if (r[1] - r[0]) >= 35]
         if runs:
             x0, x1 = max(runs, key=lambda r: float(np.max(sig_p[r[0] : r[1]])))
         elif is_m3:
@@ -1403,18 +1432,21 @@ def detect_asic_track_defect(
         bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
         n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
+        is_coarse_m4 = pixel_m > 4.5e-8
+        min_a_m4 = 24 if is_coarse_m4 else 36
+        min_by_m4 = 4 if is_coarse_m4 else 5
         for lbl in range(1, n_lbl):
             x, y, bx, by, area = stats[lbl]
-            if area < 40:
+            if area < min_a_m4:
                 continue
             if not (max(5.0, 0.35 * wire_w_px) <= bx <= max(28.0, 2.0 * wire_w_px)):
                 continue
-            if not (6 <= by <= 120):
+            if not (min_by_m4 <= by <= 120):
                 continue
             comp = labels == lbl
             max_drop = float(np.max(drop[comp]))
             mean_drop = float(np.mean(drop[comp]))
-            if max_drop < 0.30 or mean_drop < 0.22:
+            if max_drop < (0.28 if is_coarse_m4 else 0.30) or mean_drop < (0.20 if is_coarse_m4 else 0.22):
                 continue
             # Reject multi-wire surface scratches by checking neighbouring wire columns
             nb_left = max(ix0, x - int(round(3.0 * wire_w_px)))
@@ -1437,8 +1469,11 @@ def detect_asic_track_defect(
     else:
         gy_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 0, 1, ksize=3))
         gx_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 1, 0, ksize=3))
-        r_gy = cv2.GaussianBlur(np.mean(gy_b[:, int(0.25 * w) : int(0.75 * w)], axis=1).reshape(1, -1), (31, 1), 6.0).ravel()
-        r_runs = _true_runs_1d(r_gy > max(0.03, 0.45 * float(np.percentile(r_gy, 95))))
+        r_gy = cv2.GaussianBlur(np.mean(gy_b[:, int(0.20 * w) : int(0.80 * w)], axis=1).reshape(1, -1), (31, 1), 6.0).ravel()
+        r_gx = cv2.GaussianBlur(np.mean(gx_b[:, int(0.20 * w) : int(0.80 * w)], axis=1).reshape(1, -1), (31, 1), 6.0).ravel()
+        r_runs = _true_runs_1d((r_gy > max(0.03, 0.45 * float(np.percentile(r_gy, 95)))) & (r_gy > 0.85 * r_gx))
+        if not r_runs:
+            r_runs = _true_runs_1d(r_gy > max(0.03, 0.45 * float(np.percentile(r_gy, 95))))
         if not r_runs:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
         ry0, ry1 = max(r_runs, key=lambda r: r[1] - r[0])
@@ -1448,9 +1483,12 @@ def detect_asic_track_defect(
 
         c_gy = cv2.GaussianBlur(np.mean(gy_b[iy0:iy1, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
         c_gx = cv2.GaussianBlur(np.mean(gx_b[iy0:iy1, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
-        med_cgy = float(np.median(c_gy[int(0.3 * w) : int(0.7 * w)]))
-        med_cgx = float(np.median(c_gx[int(0.3 * w) : int(0.7 * w)]))
-        ok_cols = (c_gy > 0.65 * med_cgy) & (c_gx < max(0.12, 2.5 * med_cgx))
+        # Restrict strictly to horizontal-wire M3 columns (gy > gx); rejects M4 vertical wires & borders
+        m3_cols = c_gy > 1.05 * c_gx
+        if np.count_nonzero(m3_cols) < 60:
+            return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+        med_cgy = float(np.median(c_gy[m3_cols]))
+        ok_cols = m3_cols & (c_gy > 0.65 * med_cgy)
         c_runs = _true_runs_1d(ok_cols)
         if not c_runs:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
@@ -1460,11 +1498,12 @@ def detect_asic_track_defect(
         if ix1 - ix0 < 40:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
-        row_med = np.median(f_blur[:, ix0:ix1], axis=1)
-        rm_u8 = np.clip(row_med[iy0:iy1] * 255.0, 0, 255).astype(np.uint8)
-        ot, _ = cv2.threshold(rm_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        row_med = np.median(f_blur[:, ix0:ix1], axis=1).astype(np.float32)
+        # Local multi-pitch baseline prevents dark border trenches at top/bottom from biasing Otsu gaps
+        k_pitch = max(31, min(121, int(round(0.09 * h)) | 1))
+        local_mid = cv2.GaussianBlur(row_med.reshape(1, -1), (k_pitch, 1), k_pitch * 0.25).ravel()
         gap_rows = np.zeros(h, dtype=bool)
-        gap_rows[iy0:iy1] = row_med[iy0:iy1] < (float(ot) / 255.0)
+        gap_rows[iy0:iy1] = row_med[iy0:iy1] < (local_mid[iy0:iy1] - 0.01)
         g_runs = [r[1] - r[0] for r in _true_runs_1d(gap_rows[iy0:iy1]) if (r[1] - r[0]) >= 2]
         gap_h_px = float(np.median(g_runs)) if g_runs else 8.0
 
@@ -1503,11 +1542,12 @@ def detect_asic_track_defect(
             mean_ex = float(np.mean(excess[comp]))
             if max_ex < 0.28 or mean_ex < 0.14:
                 continue
-            # Reject 3D surface dust with strong dark underside ETD shadow
+            # Reject 3D surface dust with sustained dark underside ETD shadow (p25/mean over core strip, not noisy p5)
             sh_y0, sh_y1 = min(h - 1, y + by), min(h, y + by + max(6, int(0.35 * by)))
-            if sh_y1 > sh_y0:
-                below_res = f_blur[sh_y0:sh_y1, x : x + bx] - row_med[sh_y0:sh_y1, None]
-                if float(np.percentile(below_res, 5)) < -0.24:
+            cx0, cx1 = x + max(0, bx // 5), x + max(1, (4 * bx) // 5)
+            if sh_y1 > sh_y0 and cx1 > cx0:
+                below_res = f_blur[sh_y0:sh_y1, cx0:cx1] - row_med[sh_y0:sh_y1, None]
+                if float(np.percentile(below_res, 25)) < -0.22 and float(np.mean(below_res)) < -0.14:
                     continue
             score = float(np.sum(w_sub))
             if score > best_score:

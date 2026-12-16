@@ -509,8 +509,11 @@ class UniversalSEMAgent:
             else 0.0
         )
 
+        has_specialized_pipeline = (
+            is_pad_crack or is_metalens_patch or is_cone_angle or is_track_defect or is_gap_particle
+        )
         ov_mag = 220.0
-        if self.config.llm_backend != "rule":
+        if self.config.llm_backend != "rule" or has_specialized_pipeline:
             ov_mag = 600.0 if is_gap_particle else (400.0 if is_track_defect else (200.0 if is_cone_angle else 220.0))
             ov_ctrls: dict[str, Any] = {"mag": ov_mag}
             if is_pad_crack:
@@ -522,7 +525,7 @@ class UniversalSEMAgent:
         img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=5e-7)
         stage_map.record(ro_ov, sharpness=compute_sharpness(img_ov))
 
-        if self.config.llm_backend == "rule":
+        if self.config.llm_backend == "rule" and not has_specialized_pipeline:
             det: DefectDetection = run_defect_detector(
                 spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m
             )
@@ -728,9 +731,6 @@ class UniversalSEMAgent:
             win_x = float(st100.get("x", 0.0)) + dx_w
             win_y = float(st100.get("y", 0.0)) + dy_w
 
-            env.set(mag=500.0, stageX=win_x, stageY=win_y)
-            if not env.budget_exhausted():
-                self.aligner.micro_autofocus(env, refine_stig=False)
             im250, ro250 = env.acquire_hq(res="1024x768", dwell=8e-7, mag=250.0, stageX=win_x, stageY=win_y)
             lx0, ly0, lx1, ly1 = locate_asic_layer_band(im250, target_layer=layer)
             ov_vis = cv2.cvtColor(_to_u8(im250), cv2.COLOR_GRAY2RGB)
@@ -755,9 +755,15 @@ class UniversalSEMAgent:
             n_steps = max(4, min(14, int(math.ceil((y_max - y_min) / 36e-6)) + 1))
             ys = np.linspace(y_min + 14e-6, max(y_min + 15e-6, y_max - 14e-6), n_steps) if y_max - y_min > 36e-6 else np.linspace(y_min, y_max, 4)
 
-            env.set(mag=2000.0, stageX=band_x, stageY=float(ys[len(ys) // 2]))
+            strip_mag = 2500.0 if is_m4 else 2000.0
+            env.set(mag=strip_mag, stageX=band_x, stageY=float(ys[len(ys) // 2]))
             if not env.budget_exhausted():
-                self.aligner.micro_autofocus(env, refine_stig=True)
+                self.aligner.coarse_focus_around_wd(
+                    env,
+                    offsets=(-1.8e-4, -1.2e-4, -6.0e-5, 0.0, 6.0e-5, 1.2e-4),
+                    dwell=1.0e-6,
+                    metric="fft_geo4",
+                )
 
             strip_frames: list[tuple[np.ndarray, dict[str, Any]]] = []
             trk_hits: list[tuple[DefectDetection, dict[str, Any], float, np.ndarray]] = []
@@ -765,7 +771,7 @@ class UniversalSEMAgent:
             for idx_s, y_val in enumerate(ys):
                 if env.budget_exhausted() or env.telemetry.actions_used >= int(0.65 * max(env.budget_actions, 1)):
                     break
-                im_s, ro_s = env.acquire_hq(res="1024x768", dwell=8e-7, mag=2000.0, stageX=band_x, stageY=float(y_val))
+                im_s, ro_s = env.acquire_hq(res="1024x768", dwell=8e-7, mag=strip_mag, stageX=band_x, stageY=float(y_val))
                 strip_frames.append((im_s, ro_s))
                 det_s = detect_asic_track_defect(im_s, float(ro_s["pixel"]), mode=trk_mode)
                 sc_s = float(det_s.diagnostics.get("score", 1.0)) if det_s.found else 0.0
@@ -802,43 +808,83 @@ class UniversalSEMAgent:
                     g_rows.append(np.hstack(r_cells))
                 cv2.imwrite(str(out_dir / "asic_strip_gallery.png"), cv2.cvtColor(np.vstack(g_rows), cv2.COLOR_RGB2BGR))
 
+            used_dino_fb = False
             if not trk_hits and strip_frames and self.config.use_dinov2:
-                dino.fit_reference_tiles([im for im, _ in strip_frames], outlier_trim_frac=0.10)
+                used_dino_fb = True
+                wire_tiles = []
                 for im_s, ro_s in strip_frames:
-                    dr_s = dino.score(im_s)
-                    hm_s = dr_s.heatmap.copy()
-                    hm_s[:48, :] = 0.0
-                    hm_s[-48:, :] = 0.0
-                    hm_s[:, :200] = 0.0
-                    hm_s[:, -200:] = 0.0
-                    py_s, px_s = np.unravel_index(int(np.argmax(hm_s)), hm_s.shape)
-                    pk_s = float(hm_s[py_s, px_s])
-                    d_fb = DefectDetection(True, float(px_s), float(py_s), (max(0, int(px_s) - 24), max(0, int(py_s) - 24), min(1024, int(px_s) + 24), min(768, int(py_s) + 24)), 0.5, annotated_rgb=cv2.cvtColor(_to_u8(im_s), cv2.COLOR_GRAY2RGB))
-                    trk_hits.append((d_fb, ro_s, pk_s, im_s))
+                    u8_s = _to_u8(im_s).astype(np.float32) / 255.0
+                    fb_s = cv2.GaussianBlur(u8_s, (7, 7), 1.6)
+                    if is_m4:
+                        gx_s = np.abs(cv2.Sobel(fb_s, cv2.CV_32F, 1, 0, ksize=3))
+                        cg = cv2.GaussianBlur(np.mean(gx_s[40:728, :], axis=0).reshape(1, -1), (101, 1), 25.0).ravel()
+                        c_runs = _true_runs_1d(cg > max(0.04, 0.45 * float(np.percentile(cg, 95))))
+                        if c_runs:
+                            cx0, cx1 = max(c_runs, key=lambda r: r[1] - r[0])
+                            ix0_d, ix1_d = max(20, cx0 + 18), min(1004, cx1 - 18)
+                        else:
+                            ix0_d, ix1_d = 160, 864
+                        rs = cv2.GaussianBlur(np.std(fb_s[:, ix0_d:ix1_d], axis=1).reshape(1, -1), (31, 1), 6.0).ravel()
+                        r_runs = _true_runs_1d(rs > max(0.04, 0.50 * float(np.percentile(rs, 90))))
+                        if r_runs:
+                            ry0_d, ry1_d = max(r_runs, key=lambda r: r[1] - r[0])
+                            iy0_d, iy1_d = max(24, ry0_d + 40), min(744, ry1_d - 40)
+                        else:
+                            iy0_d, iy1_d = 48, 720
+                    else:
+                        ix0_d, ix1_d, iy0_d, iy1_d = 200, 824, 48, 720
+                    if iy1_d - iy0_d >= 120 and ix1_d - ix0_d >= 80:
+                        wire_tiles.append((im_s, ro_s, ix0_d, ix1_d, iy0_d, iy1_d))
+                if wire_tiles:
+                    dino.fit_reference_tiles([it[0] for it in wire_tiles], outlier_trim_frac=0.10)
+                    for im_s, ro_s, ix0_d, ix1_d, iy0_d, iy1_d in wire_tiles:
+                        dr_s = dino.score(im_s)
+                        hm_s = np.zeros_like(dr_s.heatmap)
+                        hm_s[iy0_d:iy1_d, ix0_d:ix1_d] = dr_s.heatmap[iy0_d:iy1_d, ix0_d:ix1_d]
+                        py_s, px_s = np.unravel_index(int(np.argmax(hm_s)), hm_s.shape)
+                        pk_s = float(hm_s[py_s, px_s])
+                        d_fb = DefectDetection(True, float(px_s), float(py_s), (max(0, int(px_s) - 24), max(0, int(py_s) - 24), min(1024, int(px_s) + 24), min(768, int(py_s) + 24)), 0.5, annotated_rgb=cv2.cvtColor(_to_u8(im_s), cv2.COLOR_GRAY2RGB))
+                        trk_hits.append((d_fb, ro_s, pk_s, im_s))
+                    if trk_hits:
+                        trk_hits.sort(key=lambda item: item[2], reverse=True)
+                        cv2.imwrite(str(out_dir / "top_strip_hit.png"), _to_u8(trk_hits[0][3]))
 
             trk_hits.sort(key=lambda item: item[2], reverse=True)
             det = DefectDetection(False, 512.0, 384.0, (0, 0, 1024, 768), 0.1, annotated_rgb=ov_vis)
             img_hq, ro_hq = im250, ro250
             best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, -1.0
 
-            for det_c, ro_c, _, _ in trk_hits[:2]:
+            max_cands = 3 if used_dino_fb else 2
+            for det_c, ro_c, _, _ in trk_hits[:max_cands]:
                 if env.budget_exhausted():
                     break
                 center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=4500.0)
-                if not env.budget_exhausted():
-                    self.aligner.micro_autofocus(env, refine_stig=False)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                 det_hq = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=trk_mode)
                 if det_hq.found and not env.budget_exhausted():
-                    zoom_mag = 6500.0 if 0.0 < det_hq.equiv_diameter_m < 0.55e-6 else None
-                    if zoom_mag is not None:
-                        center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq, mag=zoom_mag)
-                        self.aligner.micro_autofocus(env, refine_stig=False)
-                    else:
-                        center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                    center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                    self.aligner.align_focus_stig_on_target(
+                        env,
+                        coarse_mag=6000.0,
+                        fine_mag=12000.0,
+                        dwell=1.5e-6,
+                        recovery_thresh=0.0,
+                    )
+                    final_mag = 6500.0 if 0.0 < det_hq.equiv_diameter_m < 0.55e-6 else 4500.0
+                    env.set(mag=final_mag)
                     img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                     det_centered = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=trk_mode)
-                    det = det_centered if det_centered.found else det_hq
+                    if (
+                        det_centered.found
+                        and math.hypot(det_centered.u_px - 512.0, det_centered.v_px - 384.0) > 6.0
+                        and not env.budget_exhausted()
+                    ):
+                        center_pixel(env, det_centered.u_px, det_centered.v_px, ro=ro_hq)
+                        img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                        det_final = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=trk_mode)
+                        det = det_final if det_final.found else det_centered
+                    else:
+                        det = det_centered if det_centered.found else det_hq
                 else:
                     det = det_hq
                     if not det.found:
@@ -856,6 +902,8 @@ class UniversalSEMAgent:
                     if ver.approved:
                         approved = True
                         should_break = True
+                elif det.found:
+                    should_break = True
                 cand_rank = (2.0 if approved else 0.0) + (det.confidence if det.found else 0.0)
                 if cand_rank > best_rank:
                     best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, cand_rank

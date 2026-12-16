@@ -523,6 +523,46 @@ class MicroscopeAligner:
             last_score = bs
         return last_score
 
+    def coarse_focus_around_wd(
+        self,
+        env: SEMEnvWrapper,
+        offsets: tuple[float, ...] = (-2.0e-4, -1.0e-4, 0.0, 1.0e-4, 2.0e-4),
+        dwell: float = 8e-7,
+        metric: str | None = None,
+    ) -> float:
+        """Sweep focus across offsets around working distance to lock onto a stepped surface."""
+        ro = env._last_readouts or env.readouts()
+        wd = float(((ro.get("stage") or {}).get("wd")) or 0.01)
+        use_metric = metric or ("fft_tot" if getattr(self, "_use_nlag1", False) else "comp")
+        pts: list[tuple[float, float]] = []
+        last_set = float(env._last_controls.get("focus", wd))
+        for df in offsets:
+            if env.budget_exhausted():
+                break
+            f_val = wd + float(df)
+            sc, _ = self._measure_sharpness_at(env, metric=use_metric, dwell=dwell, focus=f_val)
+            pts.append((f_val, sc))
+            last_set = f_val
+        if not pts:
+            return last_set
+        pts.sort(key=lambda p: p[0])
+        bi = int(np.argmax([p[1] for p in pts]))
+        bv, bs = pts[bi]
+        if 0 < bi < len(pts) - 1 and not env.budget_exhausted():
+            xp = quadratic_peak(
+                pts[bi - 1][0], pts[bi - 1][1],
+                pts[bi][0], pts[bi][1],
+                pts[bi + 1][0], pts[bi + 1][1],
+            )
+            if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
+                sxp, _ = self._measure_sharpness_at(env, metric=use_metric, dwell=dwell, focus=xp)
+                last_set = xp
+                if sxp > bs:
+                    bv, bs = xp, sxp
+        if abs(bv - last_set) > 1e-9:
+            env.set(focus=bv)
+        return bv
+
     def micro_autofocus(
         self,
         env: SEMEnvWrapper,
@@ -606,6 +646,7 @@ class MicroscopeAligner:
         coarse_mag: float = 8000.0,
         fine_mag: float = 20000.0,
         dwell: float = 1.5e-6,
+        recovery_thresh: float = 8.0,
     ) -> float:
         """2-round fft_geo4 coordinate ascent (stigX->stigY->focus) at 8000x then 20000x polish."""
         self._use_nlag1 = True
@@ -687,7 +728,7 @@ class MicroscopeAligner:
             cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell)
 
         # Recovery pass if 8000x fft_geo4 trapped on diagonal/astigmatic plateau
-        if bs < 8.0 and not env.budget_exhausted():
+        if bs < recovery_thresh and not env.budget_exhausted():
             rec_f = wd - 8.0e-5
             if env.has_control("focus"):
                 env.set(focus=rec_f)
