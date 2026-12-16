@@ -769,37 +769,40 @@ class MicroscopeAligner:
             b = env.control_bounds(key)
             return (float(b[0]), float(b[1])) if b else (-1.0, 1.0)
 
-        # 1. Coarse 4-pt focus sweep around WD at coarse_mag (8000x)
+        # 1. Coarse 5-pt focus sweep around WD at coarse_mag (8000x)
         bf, bs = _sweep_1d_geo4(
             "focus",
-            [wd + df for df in (-1.2e-4, -6.0e-5, 0.0, 6.0e-5)],
+            [wd + df for df in (-1.4e-4, -9.0e-5, -4.0e-5, 1.0e-5, 6.0e-5)],
             sw_dwell=1.0e-6,
             verify_quad=True,
         )
 
-        # 2. Round 0 (8000x): 3-pt stigX (cached 0.0) -> stigY (unverified quad) -> 3-pt focus
+        # 2. Round 0 (8000x): 5-pt stigX (cached 0.0) -> 5-pt stigY -> 4-pt focus
         for idx_s, sk in enumerate(("stigX", "stigY")):
             if env.has_control(sk) and not env.budget_exhausted():
                 lo_b, hi_b = _axis_bounds(sk)
-                eb = (max(lo_b, -0.85), min(hi_b, 0.85))
                 _, bs = _sweep_1d_geo4(
                     sk,
-                    [float(np.clip(v, lo_b, hi_b)) for v in (-0.55, 0.0, 0.55)],
+                    [float(np.clip(v, lo_b, hi_b)) for v in (-0.8, -0.4, 0.0, 0.4, 0.8)],
                     dwell,
-                    verify_quad=False,
+                    verify_quad=True,
                     cached_pt=(0.0, bs) if idx_s == 0 else None,
-                    extrap_bounds=eb,
                 )
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", bf))
-            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 4.5e-5, cur_f, cur_f + 4.5e-5], dwell, verify_quad=True)
+            cur_f, bs = _sweep_1d_geo4(
+                "focus",
+                [cur_f + df for df in (-6.0e-5, -2.0e-5, 2.0e-5, 6.0e-5)],
+                dwell,
+                verify_quad=True,
+            )
 
-        # 3. Round 1 (8000x): 3-pt stigX -> stigY (+-0.18) -> 3-pt focus
+        # 3. Round 1 (8000x): 3-pt stigX -> stigY (+-0.25) -> 3-pt focus
         for sk in ("stigX", "stigY"):
             if env.has_control(sk) and not env.budget_exhausted():
                 lo_b, hi_b = _axis_bounds(sk)
                 cur_s = float(env._last_controls.get(sk, 0.0))
-                vals = sorted({float(np.clip(cur_s + ds, lo_b, hi_b)) for ds in (-0.18, 0.0, 0.18)})
+                vals = sorted({float(np.clip(cur_s + ds, lo_b, hi_b)) for ds in (-0.25, 0.0, 0.25)})
                 _, bs = _sweep_1d_geo4(sk, vals, dwell, verify_quad=True)
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", bf))
@@ -818,7 +821,7 @@ class MicroscopeAligner:
                 cur_f, bs = _sweep_1d_geo4("focus", [rec_f + df for df in (-6.0e-5, -3.0e-5, 0.0, 3.0e-5, 6.0e-5)], dwell)
                 cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell)
 
-        # 4. Fine polish at 20000x: 3-pt focus -> 3-pt +-0.05 stig (+2% hyst) -> 3-pt +-2.5um focus
+        # 4. Fine polish at 20000x: 3-pt focus -> 3-pt +-0.06 stig (+2% hyst) -> 3-pt +-2.5um focus
         env.set(mag=fine_mag)
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", cur_f))
@@ -832,7 +835,7 @@ class MicroscopeAligner:
             if env.has_control(sk) and not env.budget_exhausted():
                 lo_b, hi_b = _axis_bounds(sk)
                 cur_s = float(env._last_controls.get(sk, 0.0))
-                vals = [float(np.clip(cur_s - 0.05, lo_b, hi_b)), cur_s, float(np.clip(cur_s + 0.05, lo_b, hi_b))]
+                vals = [float(np.clip(cur_s - 0.06, lo_b, hi_b)), cur_s, float(np.clip(cur_s + 0.06, lo_b, hi_b))]
                 _, bs = _sweep_1d_geo4(sk, vals, dwell, verify_quad=True, hyst=1.02)
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", cur_f))
