@@ -758,6 +758,8 @@ class UniversalSEMAgent:
             cv2.rectangle(ov_c_vis, (box_c[0], box_c[1]), (box_c[2], box_c[3]), (0, 255, 0), 2)
             deferred_imgs.append((out_dir / "cone_ov140.png", cv2.cvtColor(ov_c_vis, cv2.COLOR_RGB2BGR)))
 
+            block_w_m = max(0.0, float(box_c[2] - box_c[0]) * float(ro_c_ov["pixel"]))
+            shift_x = min(10e-6, 0.20 * block_w_m) if block_w_m >= 30e-6 else 8e-6
             center_pixel(env, tx_c, ty_c, ro=ro_c_ov, mag=2000.0)
             img_c_mid, ro_c_mid = env.acquire_fast(res="512x384", dwell=6e-7)
             deferred_imgs.append((out_dir / "cone_mid2000.png", _to_u8(img_c_mid)))
@@ -770,11 +772,21 @@ class UniversalSEMAgent:
             if 0.08 < frac_cm < 0.85:
                 ys_cm, xs_cm = np.where(arr_mask)
                 center_pixel(env, float(np.mean(xs_cm)), float(np.mean(ys_cm)), ro=ro_c_mid, mag=8000.0)
-            else:
-                env.set(mag=8000.0)
+            cur_sx = float(env._last_controls.get("stageX", ro_c_mid.get("stage", {}).get("x", 0.0)))
+            cur_sy = float(env._last_controls.get("stageY", ro_c_mid.get("stage", {}).get("y", 0.0)))
+            env.set(mag=8000.0, stageX=cur_sx - shift_x)
             if not env.budget_exhausted():
-                self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=1.0e-6)
+                self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=8e-7)
+            # Step onto fresh unirradiated pillars before HQ scan to avoid static beam damage/noise
+            if not env.budget_exhausted():
+                env.set(stageX=cur_sx + shift_x)
+                env.wait(0.1)
             img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+            if float(np.mean(img_hq == 0)) > 0.03 and not env.budget_exhausted():
+                shift_y = min(12e-6, 0.20 * block_w_m) if block_w_m >= 30e-6 else 10e-6
+                env.set(stageY=cur_sy + shift_y, hv=1000)
+                env.wait(0.1)
+                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
             det = measure_pillar_cone_angle_rad(img_hq, float(ro_hq["pixel"]), pillar_height_m=pillar_h_m)
         elif is_track_defect:
             out_dir = self.config.save_telemetry_dir / (spec.challenge_id or "sandbox")

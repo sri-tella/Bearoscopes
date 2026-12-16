@@ -1194,7 +1194,9 @@ def measure_pillar_cone_angle_rad(
     r_in50_px: float | None = None
     if (pk - min_out) > 100.0 and (pk - core) > 50.0:
         r_base_px = _interp_crossing(rs, rps, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
-        core_eff = min(core, min_out + 0.42 * (pk - min_out))
+        core_lo = min_out + 0.24 * (pk - min_out)
+        core_hi = min_out + 0.36 * (pk - min_out)
+        core_eff = float(np.clip(core, core_lo, core_hi))
         in_thr = core_eff + 0.50 * (pk - core_eff)
         if float(rps[0]) < in_thr:
             r_in50_px = _interp_crossing(rs, rps, in_thr, 0, pk_idx)
@@ -1202,8 +1204,8 @@ def measure_pillar_cone_angle_rad(
         else:
             fwhm_c_px = float(min(r_base_px, 2.0 * max(r_base_px - r_pk_px, 0.5)))
             r_in50_px = float(max(0.0, r_base_px - fwhm_c_px))
-        c0_px = 41.7e-9 / max(pixel_size_m, 1e-12)
-        dr_px = 2.05 * max(fwhm_c_px - c0_px, 0.25)
+        c0_px = 41.55e-9 / max(pixel_size_m, 1e-12)
+        dr_px = 2.025 * max(fwhm_c_px - c0_px, 0.25)
         r_top_px = max(1.0, r_base_px - dr_px)
     else:
         r_top_px = rt_grad

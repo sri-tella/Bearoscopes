@@ -21,17 +21,16 @@ from sem_agent.task_spec import parse_task_deterministic
 
 
 def _enable_http2(client: Client, timeout: float = 35.0) -> None:
-    """Upgrade semtwin.Client HTTP transport to HTTP/2 when h2 is installed."""
-    if importlib.util.find_spec("h2") is not None:
-        old = client.http
-        client.http = httpx.Client(
-            http2=True,
-            base_url=client.url,
-            headers={"X-API-Key": client.key},
-            timeout=httpx.Timeout(connect=10.0, read=timeout, write=20.0, pool=15.0),
-            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=30.0),
-        )
-        old.close()
+    """Configure persistent keep-alive httpx transport (HTTP/1.1 avoids HTTP/2 stream stalls)."""
+    old = client.http
+    client.http = httpx.Client(
+        http2=False,
+        base_url=client.url,
+        headers={"X-API-Key": client.key},
+        timeout=httpx.Timeout(connect=10.0, read=timeout, write=20.0, pool=15.0),
+        limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=30.0),
+    )
+    old.close()
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
