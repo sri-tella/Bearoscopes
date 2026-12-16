@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 import time
 from typing import Any
@@ -18,22 +19,36 @@ from sem_agent.task_spec import parse_task_deterministic
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     sec = EnvSecrets.from_env()
-    if not sec.semtwin_url or not sec.semtwin_key:
-        print("SEMTWIN_URL and SEMTWIN_KEY must be set in .env", file=sys.stderr)
+    key = sec.key_for_track(args.track)
+    if not sec.semtwin_url or not key:
+        print(f"SEMTWIN_URL and track {args.track} API key must be set in .env", file=sys.stderr)
         return 1
     info = Client.info(sec.semtwin_url)
-    c = Client(sec.semtwin_url, sec.semtwin_key)
+    c = Client(sec.semtwin_url, key)
     try:
         me = c.me()
         chs = c.challenges()
+        print(f"Server: {info['name']} v{info['version']}")
+        print(f"Team/Operator: {me['team']} / {me['operator']} (competition={me['competition']['slug']})")
+        print(f"Challenges ({len(chs)}):")
+        practice_specs: list[dict[str, Any]] = []
+        for ch in chs:
+            b = ch["budget"]
+            cid = ch["id"]
+            pts = ch.get("points")
+            print(
+                f"  - {cid:26s} | {ch['specimen']:10s} | {ch['answer']:7s} | "
+                f"pts={str(pts):5s} | restart={ch.get('restart')} | status={ch['status']} | attempts={b['attempts']}"
+            )
+            if pts == 0 or ch.get("restart") is True or cid.startswith("try-"):
+                practice_specs.append(c.challenge(cid))
+        if getattr(args, "dump_practice", None) and practice_specs:
+            p = Path(args.dump_practice)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(practice_specs, indent=2))
+            print(f"Saved {len(practice_specs)} practice challenge spec(s) to {p}")
     finally:
         c.close()
-    print(f"Server: {info['name']} v{info['version']}")
-    print(f"Team/Operator: {me['team']} / {me['operator']} (competition={me['competition']['slug']})")
-    print(f"Challenges ({len(chs)}):")
-    for ch in chs:
-        b = ch["budget"]
-        print(f"  - {ch['id']:26s} | {ch['specimen']:10s} | {ch['answer']:7s} | status={ch['status']} | attempts={b['attempts']}")
     return 0
 
 
@@ -87,10 +102,11 @@ def _cmd_benchmark_local(args: argparse.Namespace) -> int:
 
 def _cmd_test_sandbox(args: argparse.Namespace) -> int:
     sec = EnvSecrets.from_env()
-    if not sec.semtwin_url or not sec.semtwin_key:
-        print("SEMTWIN_URL and SEMTWIN_KEY must be set in .env", file=sys.stderr)
+    key = sec.key_for_track(args.track)
+    if not sec.semtwin_url or not key:
+        print(f"SEMTWIN_URL and track {args.track} key must be set in .env", file=sys.stderr)
         return 1
-    c = Client(sec.semtwin_url, sec.semtwin_key)
+    c = Client(sec.semtwin_url, key, timeout=90.0)
     sess = None
     try:
         for i in range(6):
@@ -137,29 +153,56 @@ def _cmd_test_sandbox(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_challenge(args: argparse.Namespace) -> int:
-    if not args.i_understand_one_attempt:
+    if not args.i_understand_one_attempt and not args.practice:
         print(
-            "Refusing to run scored 1-attempt challenge without --i-understand-one-attempt.",
+            "Refusing to run scored 1-attempt challenge without --i-understand-one-attempt (or --practice for 0-pt tasks).",
             file=sys.stderr,
         )
         return 2
     sec = EnvSecrets.from_env()
-    c = Client(sec.semtwin_url, sec.semtwin_key)
+    key = sec.key_for_track(args.track)
+    if not sec.semtwin_url or not key:
+        print(f"SEMTWIN_URL and track {args.track} key must be set in .env", file=sys.stderr)
+        return 1
+    c = Client(sec.semtwin_url, key, timeout=90.0)
+    sess = None
     try:
         ch_desc = c.challenge(args.challenge_id)
+        is_practice = (
+            ch_desc.get("points") == 0
+            or ch_desc.get("restart") is True
+            or args.challenge_id.startswith("try-")
+            or "practice" in str(ch_desc.get("title", "")).lower()
+        )
+        if args.practice and not args.i_understand_one_attempt and not is_practice:
+            print(
+                f"Refusing '{args.challenge_id}': not a 0-pt/restartable Practice challenge (points={ch_desc.get('points')}, restart={ch_desc.get('restart')}).",
+                file=sys.stderr,
+            )
+            return 2
+        if is_practice and ch_desc.get("restart") is True and ch_desc.get("status") not in ("available", None) and (getattr(args, "restart", False) or ch_desc.get("status") in ("open", "solved", "failed", "expired")):
+            c.request("POST", f"/v1/challenges/{args.challenge_id}/restart")
+            ch_desc = c.challenge(args.challenge_id)
         sess = c.start(args.challenge_id)
-        cfg = AgentConfig(llm_backend=args.llm)
+        cfg = AgentConfig(llm_backend=args.llm, use_dinov2=not getattr(args, "no_dino", False))
         agent = UniversalSEMAgent(config=cfg, secrets=sec)
         res = agent.solve(sess, ch_desc, dry_run=args.dry_run)
         print(json.dumps({
             "challenge_id": res.challenge_id,
             "answer": res.answer,
             "submission": res.submission_reply,
+            "confidence": round(res.confidence, 3),
             "actions_used": res.actions_used,
             "wall_elapsed_s": round(res.wall_elapsed_s, 2),
+            "touch_alarms": res.touch_alarms,
         }, indent=2))
         return 0
     finally:
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
         c.close()
 
 
@@ -168,10 +211,16 @@ def _cmd_register_3_2(args: argparse.Namespace) -> int:
     if not sec.semtwin_url or not sec.invite_code_3_2:
         print("SEMTWIN_URL and invite_code_3_2 must be set in .env", file=sys.stderr)
         return 1
-    reg = Client.register(sec.semtwin_url, args.team, args.operator, invite=sec.invite_code_3_2, kind="agent")
-    print(f"Registered operator '{args.operator}' in team '{args.team}' for Challenge 3.2.")
-    print("Store the returned key safely in a password manager / env var (not printed to logs).")
-    _ = reg
+    kwargs = {"team_code": sec.invite_code_3_2} if args.join else {"invite": sec.invite_code_3_2}
+    reg = Client.register(sec.semtwin_url, args.team, args.operator, kind="agent", **kwargs)
+    env_path = Path(".env")
+    existing = env_path.read_text() if env_path.exists() else ""
+    lines = [ln for ln in existing.splitlines() if not ln.startswith("SEMTWIN_KEY_3_2=") and not ln.startswith("SEMTWIN_TEAM_CODE_3_2=")]
+    lines.append(f"SEMTWIN_KEY_3_2={str(reg)}")
+    if getattr(reg, "team_code", None):
+        lines.append(f"SEMTWIN_TEAM_CODE_3_2={reg.team_code}")
+    env_path.write_text("\n".join(lines) + "\n")
+    print(f"Registered operator '{args.operator}' in team '{args.team}' for Challenge 3.2 and saved SEMTWIN_KEY_3_2 to .env.")
     return 0
 
 
@@ -180,6 +229,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_insp = sub.add_parser("inspect", help="Read-only inspection of remote server & challenges")
+    p_insp.add_argument("--track", choices=["3.3", "3.2"], default="3.3")
+    p_insp.add_argument("--dump-practice", default="")
     p_insp.set_defaults(func=_cmd_inspect)
 
     p_bm = sub.add_parser("benchmark-local", help="Run offline physics benchmark (16 metrology + 4 defect hunt)")
@@ -191,22 +242,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.set_defaults(func=_cmd_benchmark_local)
 
     p_sb = sub.add_parser("test-sandbox", help="Run dry-run test against unscored remote sandbox")
+    p_sb.add_argument("--track", choices=["3.3", "3.2"], default="3.3")
     p_sb.add_argument("--specimen", default="mems")
     p_sb.add_argument("--seed", type=int, default=7)
     p_sb.add_argument("--llm", choices=["rule", "mlx", "kodiak", "claude"], default="rule")
     p_sb.add_argument("--no-dino", action="store_true")
     p_sb.set_defaults(func=_cmd_test_sandbox)
 
-    p_rc = sub.add_parser("run-challenge", help="Run a scored challenge (1-attempt guard required)")
+    p_rc = sub.add_parser("run-challenge", help="Run a challenge (0-pt --practice or explicit --i-understand-one-attempt)")
     p_rc.add_argument("challenge_id")
+    p_rc.add_argument("--track", choices=["3.3", "3.2"], default="3.3")
     p_rc.add_argument("--llm", choices=["rule", "mlx", "kodiak", "claude"], default="claude")
+    p_rc.add_argument("--no-dino", action="store_true")
     p_rc.add_argument("--dry-run", action="store_true")
+    p_rc.add_argument("--practice", action="store_true")
+    p_rc.add_argument("--restart", action="store_true", help="Restart a restartable 0-pt Practice challenge before starting")
     p_rc.add_argument("--i-understand-one-attempt", action="store_true")
     p_rc.set_defaults(func=_cmd_run_challenge)
 
     p_reg = sub.add_parser("register-3-2", help="Register Challenge 3.2 operator with invite_code_3_2")
     p_reg.add_argument("--team", required=True)
     p_reg.add_argument("--operator", required=True)
+    p_reg.add_argument("--join", action="store_true", help="Join an existing team using invite_code_3_2 as team_code")
     p_reg.set_defaults(func=_cmd_register_3_2)
 
     return p

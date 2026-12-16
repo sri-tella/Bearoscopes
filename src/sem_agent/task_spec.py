@@ -114,21 +114,47 @@ def parse_task_deterministic(challenge_desc: dict[str, Any]) -> TaskSpec:
     unit: Literal["m", "ratio", "xy_m"] = "xy_m" if answer_type == "locate" else "m"
     target_hint = brief[:160]
 
-    # Defect-hunt detection first if locate or explicit defect keywords
+    # Defect-hunt detection first if not a Challenge 3.3 `um-*` task
     is_defect = (
-        "hunt" in cid
-        or "defect" in combined
-        or "particle" in combined
-        or "crack" in combined
-        or "broken" in combined
-        or "unetched" in combined
-        or "short" in combined
-        or "contamination" in combined
-        or answer_type == "locate"
+        not cid.startswith("um-")
+        and (
+            "hunt" in cid
+            or answer_type == "locate"
+            or "defect" in combined
+            or "particle" in combined
+            or "crack" in combined
+            or "broken" in combined
+            or "unetched" in combined
+            or "short" in combined
+            or "contamination" in combined
+        )
     )
 
+    if is_defect:
+        track = "defect_hunt"
+        if "track-crack" in cid or "complete break" in combined or "broken" in combined or "severed" in combined:
+            task_kind = TaskKind.DEFECT_BROKEN_CONNECTION
+            target_hint = "broken electrical connection / severed trace"
+        elif "particle" in combined or "debris" in combined or "contaminant" in combined or "track-short" in cid:
+            task_kind = TaskKind.DEFECT_PARTICLE
+            target_hint = "particle / debris defect"
+        elif "crack" in combined or "fracture" in combined:
+            task_kind = TaskKind.DEFECT_CRACK
+            target_hint = "crack / fracture defect"
+        elif "unetched" in combined or "patch" in combined or "missing" in combined or "fabrication" in combined:
+            task_kind = TaskKind.DEFECT_FABRICATION
+            target_hint = "fabrication defect / unetched patch / bridging"
+        elif "cone-angle" in cid or ("pillar" in combined and "angle" in combined):
+            task_kind = TaskKind.GENERIC_MEASURE
+            requires_tilt = True
+            preferred_tilt_rad = 0.60
+            target_hint = "pillar sidewall angle from vertical"
+        elif answer_type == "locate":
+            task_kind = TaskKind.GENERIC_LOCATE
+        else:
+            task_kind = TaskKind.GENERIC_MEASURE
     # Specific Challenge 3.3 metrology patterns
-    if "um-mems-width" in cid or ("electrode" in combined and "width" in combined and "mems" in combined):
+    elif "um-mems-width" in cid or ("electrode" in combined and "width" in combined and "mems" in combined):
         task_kind = TaskKind.MEMS_ELECTRODE_WIDTH
         target_hint = "width of one electrode finger on MEMS comb"
     elif "um-mems-pitch" in cid or ("mems" in combined and "pitch" in combined) or "skip the fixed finger" in combined:
@@ -184,24 +210,6 @@ def parse_task_deterministic(challenge_desc: dict[str, Any]) -> TaskSpec:
     elif "um-lens-pillar" in cid or ("pillar" in combined and "diameter" in combined):
         task_kind = TaskKind.LENS_PILLAR_DIAMETER
         target_hint = "top diameter of single pillar in uniform test field beside metalens"
-    elif is_defect:
-        track = "defect_hunt"
-        if "particle" in combined or "debris" in combined or "contaminant" in combined:
-            task_kind = TaskKind.DEFECT_PARTICLE
-            target_hint = "particle / debris defect"
-        elif "crack" in combined or "fracture" in combined:
-            task_kind = TaskKind.DEFECT_CRACK
-            target_hint = "crack / fracture defect"
-        elif "broken" in combined or "open" in combined or "wire" in combined or "connection" in combined:
-            task_kind = TaskKind.DEFECT_BROKEN_CONNECTION
-            target_hint = "broken electrical connection / severed trace"
-        elif "unetched" in combined or "patch" in combined or "short" in combined or "bridge" in combined or "missing" in combined or "fabrication" in combined:
-            task_kind = TaskKind.DEFECT_FABRICATION
-            target_hint = "fabrication defect / unetched patch / bridging"
-        elif answer_type == "locate":
-            task_kind = TaskKind.GENERIC_LOCATE
-        else:
-            task_kind = TaskKind.GENERIC_MEASURE
 
     if "dimensionless" in combined or "ratio" in combined:
         unit = "ratio"

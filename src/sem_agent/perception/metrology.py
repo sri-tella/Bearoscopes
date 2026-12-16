@@ -133,12 +133,12 @@ def _pair_alternating_edges(rising: list[float], falling: list[float]) -> tuple[
     return bright, dark
 
 
-def _extract_comb_profile(img_u16: np.ndarray) -> tuple[np.ndarray, float]:
-    """Rotate MEMS comb so fingers are vertical and extract central 1D X-profile."""
+def _extract_comb_profile(img_u16: np.ndarray, n_strips: int = 25) -> tuple[np.ndarray, float, int]:
+    """Rotate MEMS comb vertical and take median across 25 parallel orthogonal strips."""
     norm = _to_norm(img_u16)
     ang = _dominant_line_angle_deg(norm)
     rot = _rotate_image(norm, ang)
-    h, w = rot.shape
+    h, _ = rot.shape
     # Find row band with strongest horizontal gradient energy (the interdigitated fingers)
     gx = np.abs(cv2.Sobel(rot, cv2.CV_32F, 1, 0, ksize=3))
     row_energy = gx.mean(axis=1)
@@ -148,13 +148,17 @@ def _extract_comb_profile(img_u16: np.ndarray) -> tuple[np.ndarray, float]:
         y1 = int(np.percentile(active_rows, 80))
     else:
         y0, y1 = h // 4, 3 * h // 4
-    profile = rot[y0:max(y0 + 10, y1), :].mean(axis=0)
-    return profile, ang
+    band = rot[y0:max(y0 + 25, y1), :]
+    k = min(n_strips, max(1, band.shape[0]))
+    strips = [s.mean(axis=0) for s in np.array_split(band, k, axis=0) if len(s) > 0]
+    profile = np.median(np.stack(strips, axis=0), axis=0)
+    y_mid = (y0 + max(y0 + 25, y1)) // 2
+    return profile, ang, y_mid
 
 
 def measure_mems_comb(img_u16: np.ndarray, pixel_m: float, mode: str = "width") -> MetrologyResult:
     """Measure MEMS comb finger width, narrow gap, or moving-to-moving pitch."""
-    profile, ang = _extract_comb_profile(img_u16)
+    profile, ang, y_mid = _extract_comb_profile(img_u16)
     rising, falling = _find_subpixel_edges(profile, min_prominence_frac=0.18, min_distance=4)
     bright, dark = _pair_alternating_edges(rising, falling)
 
@@ -168,15 +172,18 @@ def measure_mems_comb(img_u16: np.ndarray, pixel_m: float, mode: str = "width") 
         cv2.line(vis, (int(round(b[0])), h // 3), (int(round(b[0])), 2 * h // 3), (0, 255, 0), 1)
         cv2.line(vis, (int(round(b[1])), h // 3), (int(round(b[1])), 2 * h // 3), (255, 160, 0), 1)
 
+    caliper: tuple[float, float] | None = None
     if mode == "width":
+        valid_b = [b for b in bright if (b[1] - b[0]) > 2.0]
         val_px = float(np.median(widths_px)) if widths_px else 0.0
+        if valid_b:
+            caliper = min(valid_b, key=lambda b: abs((b[1] - b[0]) - val_px))
         conf = min(0.98, 0.5 + 0.08 * len(widths_px))
     elif mode == "gap_narrow":
+        valid_d = [d for d in dark if (d[1] - d[0]) > 2.0]
         if len(gaps_px) >= 2:
-            # Cluster into narrow vs wide by median split
             med = float(np.median(gaps_px))
             low_g = [g for g in gaps_px if g <= med * 1.05]
-            # Check if bimodal
             high_g = [g for g in gaps_px if g > med * 1.05]
             if high_g and (np.median(high_g) - np.median(low_g)) > 0.12 * med:
                 val_px = float(np.median(low_g))
@@ -186,21 +193,30 @@ def measure_mems_comb(img_u16: np.ndarray, pixel_m: float, mode: str = "width") 
             val_px = float(gaps_px[0])
         else:
             val_px = 0.0
+        if valid_d:
+            caliper = min(valid_d, key=lambda d: abs((d[1] - d[0]) - val_px))
         conf = min(0.96, 0.45 + 0.08 * len(gaps_px))
     elif mode == "moving_pitch":
-        # Adjacent moving fingers skip one fixed finger -> center[i+2] - center[i]
         if len(centers_px) >= 3:
             p2 = [centers_px[i + 2] - centers_px[i] for i in range(len(centers_px) - 2)]
             val_px = float(np.median(p2))
+            caliper = (centers_px[0], centers_px[2])
             conf = min(0.98, 0.55 + 0.07 * len(p2))
         elif len(centers_px) == 2 and len(gaps_px) >= 2:
             val_px = 2.0 * (centers_px[1] - centers_px[0])
+            caliper = (centers_px[0], centers_px[1])
             conf = 0.70
         else:
             val_px = 0.0
             conf = 0.2
     else:
         raise ValueError(f"Unknown MEMS mode: {mode}")
+
+    if caliper is not None:
+        c0, c1 = int(round(caliper[0])), int(round(caliper[1]))
+        cv2.line(vis, (c0, y_mid), (c1, y_mid), (255, 0, 0), 3)
+        cv2.line(vis, (c0, y_mid - 16), (c0, y_mid + 16), (255, 0, 0), 2)
+        cv2.line(vis, (c1, y_mid - 16), (c1, y_mid + 16), (255, 0, 0), 2)
 
     val_m = val_px * pixel_m
     cv2.putText(
@@ -416,20 +432,25 @@ def measure_cladding_ratio(img_u16: np.ndarray, pixel_m: float) -> MetrologyResu
         ratio = 1.0
     else:
         spans = np.array([s for _, s in wall_heights], dtype=np.float64)
-        xs = np.array([x for x, _ in wall_heights], dtype=np.float64)
-        # Split spatially into left vs right block if separated, else cluster by median
-        x_mid = float(np.median(xs))
-        left_s = spans[xs < x_mid - 0.05 * w]
-        right_s = spans[xs > x_mid + 0.05 * w]
-        if len(left_s) >= 3 and len(right_s) >= 3:
-            h_l = float(np.median(left_s))
-            h_r = float(np.median(right_s))
-            ratio = max(h_l, h_r) / max(min(h_l, h_r), 1e-6)
+        c1 = float(np.percentile(spans, 10.0))
+        c2 = float(np.percentile(spans, 90.0))
+        lo = spans
+        hi = spans
+        for _ in range(10):
+            mid = 0.5 * (c1 + c2)
+            lo = spans[spans <= mid]
+            hi = spans[spans > mid]
+            if len(lo) == 0 or len(hi) == 0:
+                break
+            c1 = float(np.median(lo))
+            c2 = float(np.median(hi))
+        if len(lo) >= 3 and len(hi) >= 3 and c2 > c1 * 1.05:
+            ratio = float(c2 / max(c1, 1e-6))
         else:
             med = float(np.median(spans))
-            hi = spans[spans >= med]
-            lo = spans[spans < med]
-            ratio = float(np.median(hi) / max(np.median(lo), 1e-6)) if len(lo) else 1.0
+            hi_s = spans[spans >= med]
+            lo_s = spans[spans < med]
+            ratio = float(np.median(hi_s) / max(np.median(lo_s), 1e-6)) if len(lo_s) else 1.0
 
     vis = _make_rgb(img_u16)
     cv2.putText(

@@ -39,8 +39,35 @@ class DefectDetection:
 
 def _to_u8(img_u16: np.ndarray) -> np.ndarray:
     arr = img_u16.astype(np.float32)
-    lo, hi = np.percentile(arr, (0.5, 99.5))
+    lo, hi = np.percentile(arr, (1.0, 99.0))
     return np.clip((arr - lo) * 255.0 / max(hi - lo, 1.0), 0, 255).astype(np.uint8)
+
+
+def refine_mask_sam2(
+    img_u8: np.ndarray,
+    bbox: tuple[int, int, int, int],
+) -> np.ndarray | None:
+    """Optional SegSEM-gated box-prompted SAM2 mask refinement with graceful fallback."""
+    try:
+        from sam2.build_sam import build_sam2  # type: ignore[import-not-found]
+        from sam2.sam2_image_predictor import SAM2ImagePredictor  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        predictor = SAM2ImagePredictor(build_sam2("sam2_hiera_t.yaml", "sam2_hiera_tiny.pt"))
+        rgb = cv2.cvtColor(img_u8, cv2.COLOR_GRAY2RGB) if img_u8.ndim == 2 else img_u8
+        predictor.set_image(rgb)
+        masks, scores, _ = predictor.predict(box=np.array(bbox, dtype=np.float32), multimask_output=False)
+        bw = (masks[0] > 0.5).astype(np.uint8)
+        h, w = bw.shape
+        area = int(np.count_nonzero(bw))
+        n_cc, _ = cv2.connectedComponents(bw)
+        if area < 20 or area > int(0.35 * h * w) or (n_cc - 1) > 3:
+            return None
+        _ = scores
+        return bw
+    except Exception:
+        return None
 
 
 def _suppress_periodic_background(img_u16: np.ndarray) -> np.ndarray:
@@ -269,8 +296,23 @@ def detect_cracks(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
     )
 
 
+def _tip_outward_tangent(G: nx.Graph, tip: tuple[int, int], steps: int = 6) -> tuple[float, float]:
+    """Estimate unit tangent pointing outward from tip toward any opposing severed trace."""
+    cur = tip
+    prev = None
+    for _ in range(steps):
+        nbs = [nb for nb in G.neighbors(cur) if nb != prev]
+        if not nbs:
+            break
+        prev, cur = cur, nbs[0]
+    vx = float(tip[0] - cur[0])
+    vy = float(tip[1] - cur[1])
+    norm = math.hypot(vx, vy)
+    return (vx / norm, vy / norm) if norm > 1e-6 else (0.0, 0.0)
+
+
 def detect_broken_connection(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
-    """Detect severed conductive trace via skeleton graph interior degree-1 endpoint pairing."""
+    """Detect severed conductive trace via Otsu + morph-close + collinear skeleton tips."""
     u8 = _to_u8(img_u16)
     arr_f = cv2.GaussianBlur(img_u16.astype(np.float32), (5, 5), 1.0)
     arr_min = float(np.min(arr_f))
@@ -287,6 +329,7 @@ def detect_broken_connection(img_u16: np.ndarray, pixel_m: float) -> DefectDetec
     else:
         bw = bw_otsu.astype(np.uint8) * 255
     bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
 
     skel = skeletonize(bw > 0)
     ys, xs = np.where(skel)
@@ -308,7 +351,7 @@ def detect_broken_connection(img_u16: np.ndarray, pixel_m: float) -> DefectDetec
                 if nb in pts:
                     G.add_edge((x, y), nb)
 
-    margin = 16
+    margin = 15
     interior_tips = [
         n
         for n, deg in G.degree()
@@ -326,25 +369,33 @@ def detect_broken_connection(img_u16: np.ndarray, pixel_m: float) -> DefectDetec
         for node in comp:
             comp_id[node] = cid
     interior_tips = [n for n in interior_tips if n in comp_id][:150]
+    tangents = {n: _tip_outward_tangent(G, n) for n in interior_tips}
 
-    # Find nearest pair of interior degree-1 endpoints from DIFFERENT connected components
-    # Prefer tips whose trace tangents point toward each other or are closely aligned
+    # Find nearest collinear opposing pair of interior degree-1 endpoints
     best_pair = None
+    best_dist = 0.0
     best_score = float("inf")
     for i in range(len(interior_tips)):
         p1 = interior_tips[i]
         c1 = comp_id[p1]
+        t1 = tangents[p1]
         for j in range(i + 1, len(interior_tips)):
             p2 = interior_tips[j]
-            d = math.hypot(p1[0] - p2[0], p1[1] - p2[1])
+            dx = float(p2[0] - p1[0])
+            dy = float(p2[1] - p1[1])
+            d = math.hypot(dx, dy)
             if d < 4.0 or d > 0.35 * max(w, h):
                 continue
             if comp_id[p2] == c1 and nx.shortest_path_length(G, p1, p2) < 3.0 * d:
                 continue
-            if d < best_score:
-                best_score = d
+            t2 = tangents[p2]
+            ux, uy = dx / d, dy / d
+            align = 0.5 * (max(0.0, t1[0] * ux + t1[1] * uy) + max(0.0, -t2[0] * ux - t2[1] * uy))
+            score = d * (1.4 - 0.4 * align)
+            if score < best_score:
+                best_score = score
+                best_dist = d
                 best_pair = (p1, p2)
-    best_dist = best_score
 
     if best_pair is None:
         return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.2, annotated_rgb=vis)

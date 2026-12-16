@@ -11,7 +11,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from sem_agent.alignment import MicroscopeAligner, smoothed_tenengrad
+from sem_agent.alignment import AlignmentReport, MicroscopeAligner, compute_sharpness
 from sem_agent.config import AgentConfig, EnvSecrets
 from sem_agent.env_wrapper import SEMEnvWrapper
 from sem_agent.llm import create_vision_llm
@@ -51,7 +51,7 @@ def _target_metrology_mag(kind: TaskKind) -> float:
         TaskKind.PIC_GRATING_PITCH: 5500.0,
         TaskKind.PIC_GRATING_DUTY: 5500.0,
         TaskKind.PIC_SPIRAL_PITCH: 3200.0,
-        TaskKind.PIC_CLADDING_RATIO: 1800.0,
+        TaskKind.PIC_CLADDING_RATIO: 2200.0,
         TaskKind.ASIC_BOND_PAD: 1200.0,
         TaskKind.ASIC_M1_WIDTH: 750.0,
         TaskKind.ASIC_M2_WIDTH: 750.0,
@@ -65,8 +65,55 @@ def _target_metrology_mag(kind: TaskKind) -> float:
 
 def _to_u8(img_u16: np.ndarray) -> np.ndarray:
     arr = img_u16.astype(np.float32)
-    lo, hi = np.percentile(arr, (0.5, 99.5))
+    lo, hi = np.percentile(arr, (1.0, 99.0))
     return np.clip((arr - lo) * 255.0 / max(hi - lo, 1.0), 0, 255).astype(np.uint8)
+
+
+def _render_forensic_4panel(
+    raw_u16: np.ndarray,
+    annotated_rgb: np.ndarray,
+    heatmap: np.ndarray | None,
+    focus_curve: list[tuple[float, float]],
+    summary_lines: list[str],
+) -> np.ndarray:
+    """Render 2x2 post-submit forensic dashboard (raw, saliency, overlay, focus/telemetry)."""
+    pw, ph = 512, 384
+    raw_u8 = _to_u8(raw_u16)
+    p1 = cv2.resize(cv2.cvtColor(raw_u8, cv2.COLOR_GRAY2RGB), (pw, ph), interpolation=cv2.INTER_AREA)
+    cv2.putText(p1, "1. RAW p1-p99", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+
+    if heatmap is not None and float(np.max(heatmap)) > 1e-8:
+        hm_n = np.clip(heatmap / float(np.max(heatmap)) * 255.0, 0, 255).astype(np.uint8)
+    else:
+        gx = cv2.Sobel(raw_u8.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(raw_u8.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
+        mag = np.hypot(gx, gy)
+        hm_n = np.clip(mag / max(float(np.max(mag)), 1.0) * 255.0, 0, 255).astype(np.uint8)
+    cm = cv2.cvtColor(cv2.applyColorMap(cv2.resize(hm_n, (pw, ph)), cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
+    p2 = cv2.addWeighted(p1, 0.45, cm, 0.55, 0.0)
+    lbl_s = "2. DINOv2 ANOMALY" if heatmap is not None else "2. GRADIENT SALIENCY"
+    cv2.putText(p2, lbl_s, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+    p3 = cv2.resize(annotated_rgb, (pw, ph), interpolation=cv2.INTER_AREA)
+    cv2.putText(p3, "3. MEASUREMENT / OVERLAY", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+    p4 = np.full((ph, pw, 3), 24, dtype=np.uint8)
+    cv2.putText(p4, "4. FOCUS CURVE & TELEMETRY", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2)
+    if len(focus_curve) >= 2:
+        pts_s = sorted(focus_curve, key=lambda x: x[0])
+        xs = np.array([x[0] for x in pts_s], dtype=np.float64)
+        ys = np.array([x[1] for x in pts_s], dtype=np.float64)
+        xn = (xs - xs.min()) / max(float(xs.max() - xs.min()), 1e-12)
+        yn = (ys - ys.min()) / max(float(ys.max() - ys.min()), 1e-12)
+        poly = [(int(32 + xi * (pw - 64)), int(190 - yi * 130)) for xi, yi in zip(xn, yn)]
+        for i in range(len(poly) - 1):
+            cv2.line(p4, poly[i], poly[i + 1], (0, 255, 160), 2)
+        for pt in poly:
+            cv2.circle(p4, pt, 4, (255, 120, 0), -1)
+    for idx_l, txt in enumerate(summary_lines[:6]):
+        cv2.putText(p4, txt[:56], (14, 225 + idx_l * 24), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
+
+    return np.vstack([np.hstack([p1, p2]), np.hstack([p3, p4])])
 
 
 def _locate_landmark_overview(img_u16: np.ndarray, spec: TaskSpec) -> tuple[float, float, float]:
@@ -233,11 +280,30 @@ class UniversalSEMAgent:
         cid: str,
         annotated_rgb: np.ndarray,
         summary: dict[str, Any],
+        env: SEMEnvWrapper | None = None,
+        raw_u16: np.ndarray | None = None,
+        heatmap: np.ndarray | None = None,
+        align_rep: AlignmentReport | None = None,
     ) -> Path:
         out_dir = self.config.save_telemetry_dir / (cid or "sandbox")
         out_dir.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(out_dir / "result_overlay.png"), cv2.cvtColor(annotated_rgb, cv2.COLOR_RGB2BGR))
+        bgr = cv2.cvtColor(annotated_rgb, cv2.COLOR_RGB2BGR)
+        cv2.imwrite(str(out_dir / "overlay.png"), bgr)
+        cv2.imwrite(str(out_dir / "result_overlay.png"), bgr)
         (out_dir / "telemetry.json").write_text(json.dumps(summary, indent=2))
+        if env is not None:
+            env.flush_trace(out_dir / "trace.jsonl")
+        if raw_u16 is not None:
+            curve = align_rep.focus_curve if align_rep is not None else []
+            lines = [
+                f"Task: {summary.get('challenge_id')} ({summary.get('task_kind')})",
+                f"Answer: {summary.get('answer')}",
+                f"Conf: {summary.get('confidence', 0):.3f} | Acts: {summary.get('actions_used')} | Frames: {summary.get('frames_acquired')}",
+                f"Wall: {summary.get('wall_elapsed_s', 0):.2f}s | Alarms: {summary.get('touch_alarms')}",
+                f"LLM calls: {summary.get('llm_calls')} | Sub: {summary.get('submission')}",
+            ]
+            panel = _render_forensic_4panel(raw_u16, annotated_rgb, heatmap, curve, lines)
+            cv2.imwrite(str(out_dir / "forensic_4panel.png"), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR))
         return out_dir
 
     def solve(
@@ -276,7 +342,7 @@ class UniversalSEMAgent:
     ) -> SolveResult:
         # Acquire wide overview frame
         img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=5e-7)
-        stage_map.record(ro_ov, sharpness=smoothed_tenengrad(img_ov))
+        stage_map.record(ro_ov, sharpness=compute_sharpness(img_ov))
 
         u_roi, v_roi, roi_conf = _locate_landmark_overview(img_ov, spec)
         if self.config.llm_backend != "rule" and roi_conf < 0.85 and self.vlm.can_call():
@@ -284,12 +350,11 @@ class UniversalSEMAgent:
             if vlm_roi.found and vlm_roi.confidence >= roi_conf:
                 u_roi, v_roi, roi_conf = vlm_roi.u_px, vlm_roi.v_px, vlm_roi.confidence
 
-        # Slew to ROI center and zoom to metrology magnification
-        center_pixel(env, u_roi, v_roi, ro=ro_ov)
+        # Batch slew to ROI center + metrology magnification in ONE set() call
         target_mag = _target_metrology_mag(spec.task_kind)
-        env.set(mag=target_mag)
+        center_pixel(env, u_roi, v_roi, ro=ro_ov, mag=target_mag)
 
-        # Micro-autofocus + Auto-BC refinement at high mag
+        # Micro-autofocus + Auto-BC refinement at high mag (micro_autofocus gates stig by remaining budget)
         if not env.budget_exhausted():
             self.aligner.micro_autofocus(env, refine_stig=True)
             self.aligner.auto_brightness_contrast(env, max_iters=1)
@@ -307,21 +372,12 @@ class UniversalSEMAgent:
             TaskKind.ASIC_M3_WIDTH,
             TaskKind.ASIC_M4_WIDTH,
         ) and res.diagnostics.get("val_px", 0.0) < 22.0 and not env.budget_exhausted():
-            band_idx = {
-                TaskKind.ASIC_M1_WIDTH: 1,
-                TaskKind.ASIC_M2_WIDTH: 2,
-                TaskKind.ASIC_M3_WIDTH: 3,
-                TaskKind.ASIC_M4_WIDTH: 4,
-            }[spec.task_kind]
-            # Locate center of the selected band from current measurement and zoom onto it
             band_u = res.diagnostics.get("band_u_px")
             if band_u is not None:
-                center_pixel(env, float(band_u), 384.0, ro=ro_hq)
-                env.set(mag=3000.0)
+                center_pixel(env, float(band_u), 384.0, ro=ro_hq, mag=3000.0)
                 self.aligner.micro_autofocus(env, refine_stig=False)
                 img_zoom, ro_zoom = env.acquire_hq(res="1024x768", dwell=1.5e-6)
-                # Measure single-band track width directly at high mag
-                from sem_agent.perception.metrology import measure_grating, _to_norm, _find_subpixel_edges, _pair_alternating_edges
+                from sem_agent.perception.metrology import _to_norm, _find_subpixel_edges, _pair_alternating_edges
                 norm_z = _to_norm(img_zoom)
                 prof_z = norm_z[256:512, :].mean(axis=0)
                 rz, fz = _find_subpixel_edges(prof_z, min_prominence_frac=0.18, min_distance=6)
@@ -331,8 +387,9 @@ class UniversalSEMAgent:
                     res.value = float(np.median(wz)) * float(ro_zoom["pixel"])
                     res.diagnostics["zoom_widths_px"] = wz
                     res.diagnostics["zoom_val_m"] = res.value
+                img_hq, ro_hq = img_zoom, ro_zoom
 
-        # Optional VLM verification when non-rule backend is active
+        # Pre-submit 1-call Visual Self-Verification Gate with optional corrective recenter
         if self.config.llm_backend != "rule" and self.vlm.can_call():
             ver = self.vlm.verify_result(
                 res.annotated_rgb,
@@ -340,6 +397,14 @@ class UniversalSEMAgent:
                 {"value": res.value, "unit": res.unit, "confidence": res.confidence},
             )
             res.diagnostics["vlm_verification"] = ver.model_dump()
+            if not ver.approved and ver.shift_px and len(ver.shift_px) >= 2 and not env.budget_exhausted():
+                dx, dy = float(ver.shift_px[0]), float(ver.shift_px[1])
+                if math.hypot(dx, dy) >= 4.0:
+                    center_pixel(env, 512.0 + dx, 384.0 + dy, ro=ro_hq)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+                    tilt_rad = float(ro_hq.get("stage", {}).get("tilt", 0.0))
+                    res = run_metrology(spec.task_kind, img_hq, float(ro_hq["pixel"]), tilt_rad=tilt_rad)
+                    res.diagnostics["vlm_recentered_shift_px"] = [dx, dy]
 
         answer = {"value": float(res.value)}
         sub_reply: dict[str, Any] = {"dry_run": True}
@@ -367,7 +432,14 @@ class UniversalSEMAgent:
             "llm_cost_usd": self.vlm.estimated_cost_usd,
             "diagnostics": res.diagnostics,
         }
-        self._save_run_artifacts(spec.challenge_id, res.annotated_rgb, summary)
+        self._save_run_artifacts(
+            spec.challenge_id,
+            res.annotated_rgb,
+            summary,
+            env=env,
+            raw_u16=img_hq,
+            align_rep=align_rep,
+        )
 
         return SolveResult(
             challenge_id=spec.challenge_id,
@@ -394,8 +466,9 @@ class UniversalSEMAgent:
         dry_run: bool = False,
     ) -> SolveResult:
         dino = self._get_dino()
+        dino._ref_patches = None
         img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=5e-7)
-        stage_map.record(ro_ov, sharpness=smoothed_tenengrad(img_ov))
+        stage_map.record(ro_ov, sharpness=compute_sharpness(img_ov))
 
         det: DefectDetection = run_defect_detector(
             spec.task_kind, img_ov, float(ro_ov["pixel"]), anomaly_dino=dino
@@ -404,15 +477,16 @@ class UniversalSEMAgent:
         # If first overview frame yields low confidence, sweep compact spiral tiles
         if (not det.found or det.confidence < 0.5) and not env.budget_exhausted():
             tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)
-            ref_tiles: list[np.ndarray] = [img_ov]
+            extra_refs: list[np.ndarray] = [img_ov]
             best_det = det
             best_ro = ro_ov
             for tx, ty in tiles[1:5]:
                 if env.budget_exhausted():
                     break
-                env.set(stageX=tx, stageY=ty)
-                im_t, ro_t = env.acquire_fast(res="512x384", dwell=4e-7)
-                ref_tiles.append(im_t)
+                im_t, ro_t = env.acquire_fast(res="512x384", dwell=4e-7, stageX=tx, stageY=ty)
+                extra_refs.append(im_t)
+                if len(extra_refs) >= 4:
+                    dino.fit_reference_tiles(extra_refs, outlier_trim_frac=0.10)
                 cand = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino)
                 if cand.found and cand.confidence > best_det.confidence:
                     best_det, best_ro = cand, ro_t
@@ -426,16 +500,14 @@ class UniversalSEMAgent:
                 det.v_px = vlm_roi.v_px
                 det.confidence = vlm_roi.confidence
 
-        # Center defect & zoom in for high-SNR verification
-        center_pixel(env, det.u_px, det.v_px, ro=ro_ov)
-        env.set(mag=2400.0)
+        # Batch slew + mag=2400 into ONE set() call
+        center_pixel(env, det.u_px, det.v_px, ro=ro_ov, mag=2400.0)
         if not env.budget_exhausted():
             self.aligner.micro_autofocus(env, refine_stig=False)
 
         img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
         det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
         if det_hq.found:
-            # Fine re-center at high mag so submission stage coordinate is sub-micron accurate
             center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
             ro_hq = env.readouts()
             det = det_hq
@@ -447,6 +519,15 @@ class UniversalSEMAgent:
                 {"u_px": det.u_px, "v_px": det.v_px, "confidence": det.confidence},
             )
             det.diagnostics["vlm_verification"] = ver.model_dump()
+            if not ver.approved and ver.shift_px and len(ver.shift_px) >= 2 and not env.budget_exhausted():
+                dx, dy = float(ver.shift_px[0]), float(ver.shift_px[1])
+                if math.hypot(dx, dy) >= 4.0:
+                    center_pixel(env, 512.0 + dx, 384.0 + dy, ro=ro_hq)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                    det_retry = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino)
+                    if det_retry.found:
+                        det = det_retry
+                    det.diagnostics["vlm_recentered_shift_px"] = [dx, dy]
 
         if spec.answer_type == "locate":
             st = ro_hq.get("stage", {})
@@ -473,7 +554,16 @@ class UniversalSEMAgent:
             "llm_calls": self.vlm.calls_used,
             "llm_cost_usd": self.vlm.estimated_cost_usd,
         }
-        self._save_run_artifacts(spec.challenge_id, det.annotated_rgb, summary)
+        heatmap = dino.score(img_hq).heatmap if self.config.use_dinov2 else None
+        self._save_run_artifacts(
+            spec.challenge_id,
+            det.annotated_rgb,
+            summary,
+            env=env,
+            raw_u16=img_hq,
+            heatmap=heatmap,
+            align_rep=align_rep,
+        )
 
         return SolveResult(
             challenge_id=spec.challenge_id,

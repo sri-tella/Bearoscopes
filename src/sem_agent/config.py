@@ -26,6 +26,7 @@ class EnvSecrets:
 
     semtwin_url: str = ""
     semtwin_key: str = field(default="", repr=False)
+    semtwin_key_3_2: str = field(default="", repr=False)
     anthropic_api_key: str = field(default="", repr=False)
     invite_code_3_2: str = field(default="", repr=False)
     invite_code_3_3: str = field(default="", repr=False)
@@ -36,10 +37,14 @@ class EnvSecrets:
         return cls(
             semtwin_url=os.environ.get("SEMTWIN_URL", "").strip(),
             semtwin_key=os.environ.get("SEMTWIN_KEY", "").strip(),
+            semtwin_key_3_2=os.environ.get("SEMTWIN_KEY_3_2", "").strip(),
             anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", "").strip(),
             invite_code_3_2=os.environ.get("invite_code_3_2", "").strip(),
             invite_code_3_3=os.environ.get("invite_code_3_3", "").strip(),
         )
+
+    def key_for_track(self, track: str = "3.3") -> str:
+        return self.semtwin_key_3_2 if track == "3.2" else self.semtwin_key
 
 
 @dataclass

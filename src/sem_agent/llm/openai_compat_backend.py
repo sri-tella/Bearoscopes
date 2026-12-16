@@ -12,6 +12,7 @@ from sem_agent.llm.base import (
     ROIBox,
     Verification,
     VisionLLM,
+    build_verify_prompt,
     draw_grid_overlay,
     encode_png_b64,
     extract_json_block,
@@ -108,14 +109,7 @@ class OpenAICompatVisionLLM(VisionLLM):
     ) -> Verification:
         if not self.can_call():
             return self._fallback.verify_result(annotated_rgb, spec, proposal)
-        prompt = (
-            "You are verifying an automated SEM metrology/defect measurement overlay.\n"
-            f"Task: {spec.task_kind.value} ({spec.target_hint}).\n"
-            f"Proposed output: {proposal}.\n"
-            "Check if the highlighted edges/markers align with the requested feature.\n"
-            'Respond ONLY with JSON: {"approved": bool, "confidence": float, '
-            '"issue": "short string or empty", "suggested_u_px": null, "suggested_v_px": null}.'
-        )
+        prompt = build_verify_prompt(spec, proposal)
         try:
             text = self._chat(annotated_rgb, prompt, max_tokens=180)
             data = extract_json_block(text)

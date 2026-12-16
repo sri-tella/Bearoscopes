@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import math
+from pathlib import Path
 import time
 from typing import Any, Callable, TypeVar
 
@@ -201,8 +203,17 @@ class SEMEnvWrapper:
         self.telemetry.actions_used += 1
         if isinstance(res, dict) and isinstance(res.get("applied"), dict):
             self._last_controls.update(res["applied"])
+            applied = dict(res["applied"])
         else:
             self._last_controls.update(sanitized)
+            applied = dict(sanitized)
+        self.telemetry.events.append({
+            "op": "set",
+            "action": self.telemetry.actions_used,
+            "wall_s": round(self.telemetry.wall_elapsed_s, 3),
+            "requested": {k: v for k, v in values.items()},
+            "applied": applied,
+        })
         return res
 
     def act(self, name: str) -> dict[str, Any]:
@@ -211,6 +222,12 @@ class SEMEnvWrapper:
             raise TwinError(422, f"action '{name}' not in session schema", code="unknown_action")
         res = patient_call(lambda: self.session.act(name))
         self.telemetry.actions_used += 1
+        self.telemetry.events.append({
+            "op": "act",
+            "name": name,
+            "action": self.telemetry.actions_used,
+            "wall_s": round(self.telemetry.wall_elapsed_s, 3),
+        })
         return res
 
     def wait(self, seconds: float) -> dict[str, Any]:
@@ -238,6 +255,15 @@ class SEMEnvWrapper:
         self.telemetry.sim_elapsed_s = max(
             0.0, float(ro.get("t", 0.0)) - self._start_sim_t
         )
+        self.telemetry.events.append({
+            "op": "acquire",
+            "frame": self.telemetry.frames_acquired,
+            "wall_s": round(self.telemetry.wall_elapsed_s, 3),
+            "sim_t": round(float(ro.get("t", 0.0)), 3),
+            "mag": float(ro.get("mag", 0.0)),
+            "pixel": float(ro.get("pixel", 0.0)),
+            "stage": ro.get("stage", {}),
+        })
         return np.asarray(img, dtype=np.uint16), ro
 
     def acquire_fast(
@@ -274,8 +300,14 @@ class SEMEnvWrapper:
             self.set(**to_set)
         return self.acquire()
 
-    def move_stage_by_pixel(self, u: float, v: float, ro: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Center pixel (u, v) in the 1024x768 frame by shifting stageX/stageY."""
+    def move_stage_by_pixel(
+        self,
+        u: float,
+        v: float,
+        ro: dict[str, Any] | None = None,
+        **extra_controls: Any,
+    ) -> dict[str, Any]:
+        """Center pixel (u, v) in the 1024x768 frame, batching any extra controls in one set()."""
         ro = ro or self._last_readouts
         pixel_m = float(ro["pixel"])
         srot = float(self._last_controls.get("srot", 0.0))
@@ -283,7 +315,7 @@ class SEMEnvWrapper:
         dx, dy = pixel_to_stage_delta(u - 512.0, v - 384.0, pixel_m, srot=srot, tilt=tilt)
         cur_x = float(ro.get("stage", {}).get("x", self._last_controls.get("stageX", 0.0)))
         cur_y = float(ro.get("stage", {}).get("y", self._last_controls.get("stageY", 0.0)))
-        return self.set(stageX=cur_x + dx, stageY=cur_y + dy)
+        return self.set(stageX=cur_x + dx, stageY=cur_y + dy, **extra_controls)
 
     def submit(self, **answer: Any) -> dict[str, Any]:
         """Submit answer for a scored run."""
@@ -291,4 +323,17 @@ class SEMEnvWrapper:
         self.telemetry.actions_used += 1
         if isinstance(res, dict) and "score" in res:
             self.telemetry.last_score = float(res["score"])
+        self.telemetry.events.append({
+            "op": "submit",
+            "action": self.telemetry.actions_used,
+            "wall_s": round(self.telemetry.wall_elapsed_s, 3),
+            "answer": answer,
+            "reply": res,
+        })
         return res
+
+    def flush_trace(self, path: Path) -> None:
+        """Write in-memory telemetry events as trace.jsonl (zero scored wall-clock impact)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(ev, default=str) for ev in self.telemetry.events]
+        path.write_text("\n".join(lines) + ("\n" if lines else ""))

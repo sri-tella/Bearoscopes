@@ -62,15 +62,20 @@ class StageMap:
         return False
 
 
-def center_pixel(env: SEMEnvWrapper, u: float, v: float, ro: dict[str, Any] | None = None) -> tuple[float, float]:
-    """Slew stage so pixel (u, v) moves to frame center (512, 384). Returns new (stageX, stageY)."""
+def center_pixel(
+    env: SEMEnvWrapper,
+    u: float,
+    v: float,
+    ro: dict[str, Any] | None = None,
+    **extra_controls: Any,
+) -> tuple[float, float]:
+    """Slew stage so pixel (u, v) moves to frame center (512, 384), batching extra controls."""
     ro = ro or env.readouts()
-    res = env.move_stage_by_pixel(u, v, ro=ro)
+    res = env.move_stage_by_pixel(u, v, ro=ro, **extra_controls)
     applied = res.get("applied", {}) if isinstance(res, dict) else {}
-    ctrl = env.get()
     return (
-        float(applied.get("stageX", ctrl.get("stageX", 0.0))),
-        float(applied.get("stageY", ctrl.get("stageY", 0.0))),
+        float(applied.get("stageX", env._last_controls.get("stageX", 0.0))),
+        float(applied.get("stageY", env._last_controls.get("stageY", 0.0))),
     )
 
 

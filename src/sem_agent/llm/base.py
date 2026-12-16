@@ -37,8 +37,20 @@ class Verification(BaseModel):
     approved: bool = True
     confidence: float = 0.8
     issue: str = ""
+    shift_px: list[float] | None = None
     suggested_u_px: float | None = None
     suggested_v_px: float | None = None
+
+
+def build_verify_prompt(spec: TaskSpec, proposal: dict[str, Any]) -> str:
+    """Shared self-verification prompt asking whether the overlay matches the target."""
+    return (
+        "You are verifying an automated SEM metrology/defect measurement overlay.\n"
+        f"Task: {spec.task_kind.value} ({spec.target_hint}). Proposed: {proposal}.\n"
+        "Does the red caliper/crosshair accurately span the requested target without locking onto an unrelated background structure?\n"
+        'Respond ONLY with JSON: {"approved": bool, "confidence": float, '
+        '"issue": "short string or empty", "shift_px": [dx_px, dy_px]}.'
+    )
 
 
 def draw_grid_overlay(img_u8: np.ndarray, step: int = 128) -> np.ndarray:

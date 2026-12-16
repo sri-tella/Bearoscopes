@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 import re
 from typing import Any, Callable
 
@@ -27,6 +28,7 @@ class AlignmentReport:
     final_stig_x: float
     final_stig_y: float
     blank_escapes: int = 0
+    focus_curve: list[tuple[float, float]] = field(default_factory=list)
 
 
 def smoothed_tenengrad(img_u16: np.ndarray, sigma: float = 1.2) -> float:
@@ -46,6 +48,70 @@ def smoothed_tenengrad(img_u16: np.ndarray, sigma: float = 1.2) -> float:
     if np.count_nonzero(valid) < 64:
         return 0.0
     return float(np.mean(interior[valid]))
+
+
+def _valid_interior(img_u16: np.ndarray, margin: int = 16) -> tuple[np.ndarray, np.ndarray, float]:
+    arr = np.asarray(img_u16, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] <= 2 * margin + 4 or arr.shape[1] <= 2 * margin + 4:
+        return np.zeros((0, 0), dtype=np.float32), np.zeros((0, 0), dtype=bool), 0.0
+    raw = arr[margin:-margin, margin:-margin]
+    valid = (raw > 15.0) & (raw < 65500.0)
+    if np.count_nonzero(valid) < 64:
+        return np.zeros((0, 0), dtype=np.float32), np.zeros((0, 0), dtype=bool), 0.0
+    return raw, valid, float(np.mean(raw[valid]))
+
+
+def masked_normalized_variance(img_u16: np.ndarray) -> float:
+    """Normalized interior variance (var / mean) ignoring border & saturated pixels."""
+    raw, valid, mean_v = _valid_interior(img_u16)
+    if raw.size == 0:
+        return 0.0
+    return float(np.var(raw[valid])) / max(mean_v, 1.0)
+
+
+def masked_autocorr_sharpness(img_u16: np.ndarray) -> float:
+    """Noise-immune SEM edge sharpness: (Cov_lag1 - Cov_lag2) / mean on unsaturated pixels."""
+    raw, valid, mean_v = _valid_interior(img_u16)
+    if raw.size == 0:
+        return 0.0
+    z = raw - mean_v
+    vh1 = valid[:, :-1] & valid[:, 1:]
+    vv1 = valid[:-1, :] & valid[1:, :]
+    vh2 = valid[:, :-2] & valid[:, 2:]
+    vv2 = valid[:-2, :] & valid[2:, :]
+    if not (np.any(vh1) and np.any(vv1) and np.any(vh2) and np.any(vv2)):
+        return 0.0
+    cov1 = 0.5 * (float(np.mean(z[:, :-1][vh1] * z[:, 1:][vh1])) + float(np.mean(z[:-1, :][vv1] * z[1:, :][vv1])))
+    cov2 = 0.5 * (float(np.mean(z[:, :-2][vh2] * z[:, 2:][vh2])) + float(np.mean(z[:-2, :][vv2] * z[2:, :][vv2])))
+    return max(0.0, cov1 - cov2) / max(mean_v, 1.0)
+
+
+def masked_autocov_lag1(img_u16: np.ndarray) -> float:
+    """Lag-1 correlated signal contrast (Cov_lag1 / mean), suppressing white shot noise."""
+    raw, valid, mean_v = _valid_interior(img_u16)
+    if raw.size == 0:
+        return 0.0
+    z = raw - mean_v
+    vh1 = valid[:, :-1] & valid[:, 1:]
+    vv1 = valid[:-1, :] & valid[1:, :]
+    if not (np.any(vh1) and np.any(vv1)):
+        return 0.0
+    cov1 = 0.5 * (float(np.mean(z[:, :-1][vh1] * z[:, 1:][vh1])) + float(np.mean(z[:-1, :][vv1] * z[1:, :][vv1])))
+    return max(0.0, cov1) / max(mean_v, 1.0)
+
+
+def hybrid_sem_sharpness(img_u16: np.ndarray) -> float:
+    """Geometric mean of saturation-masked Tenengrad and lag-1/2 autocorr sharpness."""
+    t = smoothed_tenengrad(img_u16, sigma=1.2)
+    a = masked_autocorr_sharpness(img_u16)
+    if t <= 0.0 or a <= 0.0:
+        return max(t, a, 0.0)
+    return math.sqrt(t * a)
+
+
+def compute_sharpness(img_u16: np.ndarray) -> float:
+    """Default SEM sharpness metric combining Tenengrad curvature and autocorr noise immunity."""
+    return hybrid_sem_sharpness(img_u16)
 
 
 def quadratic_peak(x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> float | None:
@@ -189,11 +255,10 @@ class MicroscopeAligner:
 
     def auto_brightness_contrast(self, env: SEMEnvWrapper, max_iters: int = 2) -> np.ndarray:
         """Phase 2: Histogram-locked proportional brightness & contrast calibration."""
-        img, _ = env.acquire_fast(res="256x192", dwell=3e-7)
+        img, _ = env.acquire_fast(res="512x384", dwell=4e-7)
         for _ in range(max_iters):
-            ctrl = env.get()
-            br = float(ctrl.get("brightness", 0.0))
-            ct = float(ctrl.get("contrast", 50.0))
+            br = float(env._last_controls.get("brightness", 0.0))
+            ct = float(env._last_controls.get("contrast", 50.0))
             p1, p50, p99 = np.percentile(img, (1.0, 50.0, 99.0))
             span = max(float(p99 - p1), 1.0)
             sat_low = float(np.mean(img <= 50))
@@ -209,18 +274,16 @@ class MicroscopeAligner:
             scale = np.clip(target_span / span, 0.45, 2.2)
             new_ct = float(np.clip(ct * scale, 10.0, 95.0))
             new_br = float(np.clip(br + d_br, -50.0, 50.0))
-            env.set(brightness=new_br, contrast=new_ct)
-            img, _ = env.acquire_fast(res="256x192", dwell=3e-7)
+            img, _ = env.acquire_fast(res="512x384", dwell=4e-7, brightness=new_br, contrast=new_ct)
         return img
 
     def blank_region_escape(self, env: SEMEnvWrapper) -> int:
         """Zoom out and step in a compact spiral if the FOV is empty noise."""
         escapes = 0
-        img, ro = env.acquire_fast(res="256x192", dwell=3e-7)
+        img, ro = env.acquire_fast(res="512x384", dwell=4e-7)
         if _image_edge_activity(img) >= 0.02:
             return 0
-        env.set(mag=200)
-        img, ro = env.acquire_fast(res="256x192", dwell=3e-7)
+        img, ro = env.acquire_fast(res="512x384", dwell=4e-7, mag=200)
         if _image_edge_activity(img) >= 0.02:
             return 1
 
@@ -231,16 +294,14 @@ class MicroscopeAligner:
             if env.budget_exhausted():
                 break
             escapes += 1
-            env.set(stageX=ix * step, stageY=iy * step)
-            img, _ = env.acquire_fast(res="256x192", dwell=3e-7)
+            img, _ = env.acquire_fast(res="512x384", dwell=4e-7, stageX=ix * step, stageY=iy * step)
             if _image_edge_activity(img) >= 0.02:
                 break
         return escapes
 
     def _measure_sharpness_at(self, env: SEMEnvWrapper, **controls: Any) -> tuple[float, np.ndarray]:
-        env.set(**controls)
-        img, _ = env.acquire_fast(res="512x384", dwell=6e-7)
-        return smoothed_tenengrad(img, sigma=1.4), img
+        img, _ = env.acquire_fast(res="512x384", dwell=6e-7, **controls)
+        return compute_sharpness(img), img
 
     def micro_autofocus(
         self,
@@ -249,16 +310,15 @@ class MicroscopeAligner:
         refine_stig: bool = True,
     ) -> float:
         """Fast 3-5 step local focus (+ optional micro-stig) refinement at current mag."""
-        ctrl = env.get()
-        ro = env.readouts()
-        mag = float(ro.get("mag", ctrl.get("mag", 1000)))
-        cur_f = float(ctrl.get("focus", ro.get("stage", {}).get("wd", 0.01)))
+        ro = env._last_readouts or env.readouts()
+        mag = float(ro.get("mag", env._last_controls.get("mag", 1000)))
+        cur_f = float(env._last_controls.get("focus", ro.get("stage", {}).get("wd", 0.01)))
         if span_m is None:
             # Depth of field scales inversely with magnification
             span_m = float(np.clip(0.25 / max(mag, 100.0), 4e-5, 4e-4))
 
         _, img0 = self._measure_sharpness_at(env, focus=cur_f)
-        s0 = smoothed_tenengrad(img0, sigma=1.2)
+        s0 = compute_sharpness(img0)
         s_lo, _ = self._measure_sharpness_at(env, focus=cur_f - span_m)
         s_hi, _ = self._measure_sharpness_at(env, focus=cur_f + span_m)
         pts = [(cur_f - span_m, s_lo), (cur_f, s0), (cur_f + span_m, s_hi)]
@@ -270,11 +330,11 @@ class MicroscopeAligner:
                 best_f, best_s = xp, s_p
         env.set(focus=best_f)
 
-        if refine_stig and not env.budget_exhausted():
+        if refine_stig and not env.budget_exhausted() and env.telemetry.actions_used < int(env.budget_actions * 0.65):
             for sk in ("stigX", "stigY"):
                 if not env.has_control(sk):
                     continue
-                cur_sv = float(env.get().get(sk, 0.0))
+                cur_sv = float(env._last_controls.get(sk, 0.0))
                 d = 0.012
                 sl, _ = self._measure_sharpness_at(env, **{sk: cur_sv - d})
                 sh, _ = self._measure_sharpness_at(env, **{sk: cur_sv + d})
@@ -298,8 +358,7 @@ class MicroscopeAligner:
     ) -> AlignmentReport:
         """Execute full 4-phase alignment from severely misaligned initial state."""
         start_actions = env.telemetry.actions_used
-        img_pre, ro0 = env.acquire()
-        init_sharpness = smoothed_tenengrad(img_pre, sigma=1.4)
+        ro0 = env.readouts()
         wd = float(ro0.get("stage", {}).get("wd", 0.01))
 
         # Phase 0: Kinematic & imaging baseline reset in 1 batched set()
@@ -317,7 +376,7 @@ class MicroscopeAligner:
             "hv": 25000 if spec.requires_bse_high_hv else 10000,
             "detector": "bse" if spec.requires_bse_high_hv else "etd",
             "res": "512x384",
-            "dwell": 6e-7,
+            "dwell": 4e-7,
         }
         if not preserve_stage:
             baseline["stageX"] = 0.0
@@ -327,23 +386,24 @@ class MicroscopeAligner:
         # Phase 1: Column alignment from live readout meters
         gun_t, ap_px, sc_px = self._align_column_readouts(env)
 
-        # Phase 2: Auto-BC + blank region escape
+        # Phase 2: Blank region escape + Auto-BC at 512x384 (no redundant resolution flips)
         blank_escapes = self.blank_region_escape(env)
         if blank_escapes > 0:
             env.set(mag=overview_mag)
-        self.auto_brightness_contrast(env, max_iters=2)
+        img_bc = self.auto_brightness_contrast(env, max_iters=2)
+        init_sharpness = compute_sharpness(img_bc)
 
-        # Phase 3a: Coarse 5-point global focus sweep + Rudnaya quadratic peak
+        # Phase 3a: Coarse 5-point global focus sweep (batch mag=focus_mag into first point)
         focus_mag = max(overview_mag, 800.0)
-        env.set(mag=focus_mag)
         center_f = wd
         offsets = np.linspace(-8e-4, 8e-4, 5)
         scores: list[tuple[float, float]] = []
-        for df in offsets:
+        for idx_o, df in enumerate(offsets):
             if env.budget_exhausted():
                 break
             f_val = center_f + float(df)
-            sc, _ = self._measure_sharpness_at(env, focus=f_val)
+            kw = {"focus": f_val, **({"mag": focus_mag} if idx_o == 0 else {})}
+            sc, _ = self._measure_sharpness_at(env, **kw)
             scores.append((f_val, sc))
 
         if scores:
@@ -360,6 +420,7 @@ class MicroscopeAligner:
                 )
                 if xp is not None and scores[0][0] <= xp <= scores[-1][0]:
                     s_xp, _ = self._measure_sharpness_at(env, focus=xp)
+                    scores.append((xp, s_xp))
                     if s_xp > best_s:
                         best_f, best_s = xp, s_xp
             env.set(focus=best_f)
@@ -380,7 +441,7 @@ class MicroscopeAligner:
         for idx, (pkey, pspan) in enumerate(param_schedule):
             if env.budget_exhausted() or not env.has_control(pkey):
                 break
-            cur_v = float(env.get().get(pkey, 0.0))
+            cur_v = float(env._last_controls.get(pkey, 0.0))
             s_lo, _ = self._measure_sharpness_at(env, **{pkey: cur_v - pspan})
             s_hi, _ = self._measure_sharpness_at(env, **{pkey: cur_v + pspan})
             last_v = cur_v + pspan
@@ -396,15 +457,14 @@ class MicroscopeAligner:
                 env.set(**{pkey: bv})
             gain = (bs - prev_s) / max(prev_s, 1e-6)
             prev_s = bs
-            # Early stop on second pass if relative sharpness gain < 2%
             if idx >= 3 and gain < 0.02 and pkey == "stigY":
                 break
 
-        # Restore overview mag for exploration/navigation
-        if float(env.get().get("mag", overview_mag)) != overview_mag:
+        # Restore overview mag if changed
+        if float(env._last_controls.get("mag", overview_mag)) != overview_mag:
             env.set(mag=overview_mag)
 
-        ctrl_final = env.get()
+        ctrl_final = env._last_controls
         return AlignmentReport(
             actions_spent=env.telemetry.actions_used - start_actions,
             initial_sharpness=init_sharpness,
@@ -416,4 +476,5 @@ class MicroscopeAligner:
             final_stig_x=float(ctrl_final.get("stigX", 0.0)),
             final_stig_y=float(ctrl_final.get("stigY", 0.0)),
             blank_escapes=blank_escapes,
+            focus_curve=sorted(scores, key=lambda p: p[0]),
         )
