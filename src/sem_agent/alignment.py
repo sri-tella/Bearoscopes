@@ -776,7 +776,6 @@ class MicroscopeAligner:
             and (
                 is_track_defect
                 or (is_metalens_patch and not is_patch_etched)
-                or is_large_particle
                 or ((spec.track == "defect_hunt") and (spec.specimen == "soimems"))
             )
         )
@@ -790,7 +789,7 @@ class MicroscopeAligner:
             "stigY": 0.0,
             "focus": wd,
             "mag": 10000.0,
-            "spot": 2 if (is_cone or is_metalens_patch or is_track_defect or is_large_particle) else (4 if spec.requires_bse_high_hv else 3),
+            "spot": 2 if (is_cone or is_metalens_patch or is_track_defect) else (4 if spec.requires_bse_high_hv else 3),
             "hv": 1500 if is_cone else (25000 if spec.requires_bse_high_hv else (15000 if is_patch_etched else (4000 if is_low_hv_etd else 10000))),
             "detector": "bse" if (spec.requires_bse_high_hv or is_patch_etched) else "etd",
             "res": "512x384",
@@ -813,7 +812,7 @@ class MicroscopeAligner:
         init_sharpness = compute_sharpness(img_bc)
         self._use_nlag1 = False
 
-        if is_cone or is_track_defect or is_metalens_patch:
+        if is_cone or is_track_defect or is_metalens_patch or is_large_particle:
             self._use_nlag1 = is_cone
             ctrl_cone = env._last_controls
             return AlignmentReport(
@@ -888,7 +887,7 @@ class MicroscopeAligner:
             skip_phase_3b = True
 
         # Phase 3b: Pre-stig Circle-of-Least-Confusion medium focus -> comp stig -> 2-step comp fine focus
-        if is_patch_etched or is_large_particle:
+        if is_patch_etched:
             skip_phase_3b = True
         prev_s = best_s
         if not skip_phase_3b and not env.budget_exhausted():

@@ -287,10 +287,14 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float, min_diam_m: float = 0.
     bw_raw_host = cv2.morphologyEx(bw_raw_host, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
     _, lbl_raw, st_raw, _ = cv2.connectedComponentsWithStats(bw_raw_host)
 
+    low_mag_large = min_diam_m >= 2.0e-6 and pixel_m >= 4.0e-7
     thr = max(float(np.mean(resp) + 3.5 * np.std(resp)), 24.0)
     bw = (resp >= thr).astype(np.uint8) * 255
-    bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    if low_mag_large:
+        bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    else:
+        bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
     n_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
     best: dict[str, Any] | None = None
@@ -298,10 +302,11 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float, min_diam_m: float = 0.
     ring_kernel = np.ones((19, 19), np.uint8)
     mx = max(4, abs(used_shift[0]) + 8) if used_shift != (0, 0) else 4
     my = max(4, abs(used_shift[1]) + 8) if used_shift != (0, 0) else 4
+    min_area_px = 10 if low_mag_large else 30
 
     for lbl in range(1, n_lbl):
         x, y, bw_x, bw_y, area = stats[lbl]
-        if area < 30 or area > 0.20 * h * w:
+        if area < min_area_px or area > 0.20 * h * w:
             continue
         if x <= mx or y <= my or x + bw_x >= w - mx or y + bw_y >= h - my:
             continue
@@ -318,7 +323,7 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float, min_diam_m: float = 0.
         comp_mask = labels == lbl
         comp_u8 = comp_mask.astype(np.uint8)
         sol, circ = _contour_solidity_circularity(comp_u8, float(area))
-        if sol < 0.65 or circ < 0.35:
+        if sol < (0.55 if low_mag_large else 0.65) or circ < (0.30 if low_mag_large else 0.35):
             continue
         eq_d_cand = 2.0 * math.sqrt(float(area) / math.pi) * pixel_m
         if min_diam_m > 0.0 and eq_d_cand < min_diam_m:
@@ -919,7 +924,9 @@ def detect_metalens_patch(
     mad_cap = min(mad_f, 0.08)
     if mode == "unetched":
         thr_b = med_f + max(0.14, 2.4 * mad_cap)
-        cond = valid & (m_loc > thr_b) & (s_loc < 1.05 * med_s)
+        norm_s = s_loc / np.sqrt(np.maximum(m_loc, 0.05))
+        med_ns = float(np.median(norm_s[valid]))
+        cond = valid & (m_loc > thr_b) & (norm_s < 1.05 * med_ns)
         resp = np.where(cond, np.clip((m_loc - med_f) / max(mad_cap, 0.03), 0.0, 10.0), 0.0).astype(np.float32)
     else:
         bg_f = float(np.percentile(m_loc[valid], 65.0)) if mad_f > 0.08 else med_f
@@ -1177,20 +1184,20 @@ def measure_pillar_cone_angle_rad(
     in_idx = lo_in + int(np.argmax(dr[lo_in : pk_idx + 1]))
     rt_grad = float(rs[0]) + 0.5 * _subpixel_peak_1d(dr, in_idx)
     r_base_px = float(rs[0]) + 0.5 * _subpixel_peak_1d(-dr, out_idx)
-    core = float(np.mean(rad_prof[: max(4, int(0.12 * len(rs)))]))
     pk = float(rad_prof[pk_idx])
-    bg = float(np.percentile(rad_prof[max(pk_idx + 1, int(0.82 * len(rs))) :], 20.0))
-    if (pk - bg) > 100.0 and core > bg + 0.08 * (pk - bg):
-        i_rt = int(round(rt_grad * 2.0))
-        i_s = max(12, int(0.45 * i_rt))
-        i_e = max(i_s + 1, i_rt - 4)
-        i_pl = i_s + int(np.argmin(dr[i_s:i_e]))
-        pl_v = float(rad_prof[i_pl])
-        r_top_px = _interp_crossing(rs, rad_prof, pl_v + 0.06 * max(pk - pl_v, 1.0), i_pl, pk_idx)
-        r_base_px = _interp_crossing(rs, rad_prof, bg + 0.50 * max(pk - bg, 1.0), pk_idx, len(rs) - 1)
+    min_out = float(np.min(rad_prof[pk_idx:]))
+    w2080_px: float | None = None
+    if (pk - min_out) > 100.0:
+        r_o80 = _interp_crossing(rs, rad_prof, min_out + 0.80 * (pk - min_out), pk_idx, len(rs) - 1)
+        r_o20 = _interp_crossing(rs, rad_prof, min_out + 0.20 * (pk - min_out), pk_idx, len(rs) - 1)
+        r_base_px = _interp_crossing(rs, rad_prof, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
+        w2080_px = float(r_o20 - r_o80)
+        dr_px = (10.0 / 3.0) * max(w2080_px, 0.5)
+        r_top_px = max(1.0, r_base_px - dr_px)
     else:
         r_top_px = rt_grad
-    dr_m = max(0.0, (r_base_px - r_top_px) * pixel_size_m)
+        dr_px = max(0.0, r_base_px - r_top_px)
+    dr_m = max(0.0, dr_px * pixel_size_m)
     alpha_rad = math.atan(dr_m / max(pillar_height_m, 1e-9))
 
     vis = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
@@ -1210,6 +1217,16 @@ def measure_pillar_cone_angle_rad(
         (0, 255, 0),
         2,
     )
+    diag: dict[str, Any] = {
+        "cone_angle_rad": alpha_rad,
+        "r_top_px": r_top_px,
+        "r_base_px": r_base_px,
+        "pitch_px": (px, py),
+        "folds": cnt,
+        "pillar_height_m": pillar_height_m,
+    }
+    if w2080_px is not None:
+        diag["w2080_px"] = w2080_px
     return DefectDetection(
         found=cnt >= 4 and r_base_px > r_top_px,
         u_px=w / 2.0,
@@ -1217,14 +1234,7 @@ def measure_pillar_cone_angle_rad(
         bbox=(10, 10, 220, 220),
         confidence=0.93 if cnt >= 9 else 0.78,
         annotated_rgb=vis,
-        diagnostics={
-            "cone_angle_rad": alpha_rad,
-            "r_top_px": r_top_px,
-            "r_base_px": r_base_px,
-            "pitch_px": (px, py),
-            "folds": cnt,
-            "pillar_height_m": pillar_height_m,
-        },
+        diagnostics=diag,
     )
 
 
