@@ -27,7 +27,7 @@ class ClaudeVisionLLM(VisionLLM):
     def __init__(
         self,
         api_key: str,
-        model_name: str = "claude-sonnet-4-5-20250929",
+        model_name: str = "claude-fable-5-2",
         max_calls: int = 3,
         workspace_id: str = "",
     ) -> None:
@@ -41,7 +41,7 @@ class ClaudeVisionLLM(VisionLLM):
         self._client = anthropic.Anthropic(**client_kwargs)
         self._fallback = RuleVisionLLM(max_calls=max_calls)
 
-    def _ask(self, img_u8: np.ndarray, prompt: str, max_tokens: int = 256) -> str:
+    def _ask(self, img_u8: np.ndarray, prompt: str, max_tokens: int = 1024) -> str:
         b64, _ = encode_png_b64(img_u8, max_size=512)
         t0 = time.monotonic()
         msg = self._client.messages.create(
@@ -96,7 +96,7 @@ class ClaudeVisionLLM(VisionLLM):
             '"confidence": float, "reason": "short string"}.'
         )
         try:
-            text = self._ask(grid, prompt, max_tokens=220)
+            text = self._ask(grid, prompt, max_tokens=1024)
             data = extract_json_block(text)
             box = ROIBox(**data)
             box.u_px = float(np.clip(box.u_px, 0.0, float(w)))
@@ -117,7 +117,7 @@ class ClaudeVisionLLM(VisionLLM):
             return self._fallback.verify_result(annotated_rgb, spec, proposal)
         prompt = build_verify_prompt(spec, proposal)
         try:
-            text = self._ask(annotated_rgb, prompt, max_tokens=180)
+            text = self._ask(annotated_rgb, prompt, max_tokens=1024)
             data = extract_json_block(text)
             return Verification(**data)
         except Exception as exc:

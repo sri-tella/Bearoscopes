@@ -40,7 +40,10 @@ class EnvSecrets:
             semtwin_url=os.environ.get("SEMTWIN_URL", "").strip(),
             semtwin_key=os.environ.get("SEMTWIN_KEY", "").strip(),
             semtwin_key_3_2=os.environ.get("SEMTWIN_KEY_3_2", "").strip(),
-            anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", "").strip(),
+            anthropic_api_key=(
+                os.environ.get("ANT_KEY", "").strip()
+                or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+            ),
             anthropic_workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID", "").strip(),
             minimax_api_key=os.environ.get("MINIMAX_API_KEY", "").strip(),
             invite_code_3_2=os.environ.get("invite_code_3_2", "").strip(),
@@ -66,7 +69,7 @@ class AgentConfig:
     minimax_vlm_url: str = field(
         default_factory=lambda: os.environ.get("MINIMAX_VLM_URL", "https://api.minimax.io/v1/coding_plan/vlm")
     )
-    claude_model: str = "claude-sonnet-4-5-20250929"
+    claude_model: str = "claude-fable-5-2"
     max_llm_calls: int = 5
     budget_safety_fraction: float = 0.85
     max_actions_default: int = 180
