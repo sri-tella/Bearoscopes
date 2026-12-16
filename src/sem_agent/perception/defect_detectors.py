@@ -1190,22 +1190,13 @@ def measure_pillar_cone_angle_rad(
     min_out = float(np.min(rps[pk_idx:]))
     r_pk_px = float(rs[0]) + 0.5 * _subpixel_peak_1d(rps, pk_idx)
     core_frac = float((core - min_out) / max(pk - min_out, 1e-6))
-    fwhm_c_px: float | None = None
-    r_in50_px: float | None = None
+    sat_hi_frac = float(np.mean(img_u16 >= 65500))
+    rb_pk_px: float | None = None
     if (pk - min_out) > 100.0 and (pk - core) > 50.0:
         r_base_px = _interp_crossing(rs, rps, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
-        core_lo = min_out + 0.24 * (pk - min_out)
-        core_hi = min_out + 0.36 * (pk - min_out)
-        core_eff = float(np.clip(core, core_lo, core_hi))
-        in_thr = core_eff + 0.50 * (pk - core_eff)
-        if float(rps[0]) < in_thr:
-            r_in50_px = _interp_crossing(rs, rps, in_thr, 0, pk_idx)
-            fwhm_c_px = float(r_base_px - r_in50_px)
-        else:
-            fwhm_c_px = float(min(r_base_px, 2.0 * max(r_base_px - r_pk_px, 0.5)))
-            r_in50_px = float(max(0.0, r_base_px - fwhm_c_px))
-        c0_px = 41.55e-9 / max(pixel_size_m, 1e-12)
-        dr_px = 2.025 * max(fwhm_c_px - c0_px, 0.25)
+        rb_pk_px = max(0.0, float(r_base_px - r_pk_px))
+        c0_px = 16.12e-9 / max(pixel_size_m, 1e-12)
+        dr_px = 2.40 * math.sqrt(max(rb_pk_px * rb_pk_px - c0_px * c0_px, 0.04))
         r_top_px = max(1.0, r_base_px - dr_px)
     else:
         r_top_px = rt_grad
@@ -1236,14 +1227,13 @@ def measure_pillar_cone_angle_rad(
         "r_base_px": r_base_px,
         "r_pk_px": r_pk_px,
         "core_frac": core_frac,
+        "sat_hi_frac": sat_hi_frac,
         "pitch_px": (px, py),
         "folds": cnt,
         "pillar_height_m": pillar_height_m,
     }
-    if fwhm_c_px is not None:
-        diag["fwhm_c_px"] = fwhm_c_px
-    if r_in50_px is not None:
-        diag["r_in50_px"] = r_in50_px
+    if rb_pk_px is not None:
+        diag["rb_pk_px"] = rb_pk_px
     return DefectDetection(
         found=cnt >= 4 and r_base_px > r_top_px,
         u_px=w / 2.0,

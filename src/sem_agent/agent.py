@@ -777,14 +777,14 @@ class UniversalSEMAgent:
             env.set(mag=8000.0, stageX=cur_sx - shift_x)
             if not env.budget_exhausted():
                 self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=8e-7)
-            # Step onto fresh unirradiated pillars before HQ scan to avoid static beam damage/noise
+            # Step onto fresh unirradiated pillars with unclipped contrast/brightness before HQ scan
             if not env.budget_exhausted():
-                env.set(stageX=cur_sx + shift_x)
+                env.set(stageX=cur_sx + shift_x, contrast=14.0, brightness=-5.0)
                 env.wait(0.1)
             img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
             if float(np.mean(img_hq == 0)) > 0.03 and not env.budget_exhausted():
                 shift_y = min(12e-6, 0.20 * block_w_m) if block_w_m >= 30e-6 else 10e-6
-                env.set(stageY=cur_sy + shift_y, hv=1000)
+                env.set(stageY=cur_sy + shift_y, hv=1000, contrast=14.0, brightness=-5.0)
                 env.wait(0.1)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
             det = measure_pillar_cone_angle_rad(img_hq, float(ro_hq["pixel"]), pillar_height_m=pillar_h_m)
