@@ -10,6 +10,7 @@ import time
 from typing import Any, Callable, TypeVar
 
 import cv2
+import httpx
 import numpy as np
 from semtwin import TwinError
 
@@ -57,16 +58,23 @@ class TelemetryRecord:
         }
 
 
-def patient_call(fn: Callable[[], T], max_tries: int = 8, max_sleep_s: float = 30.0) -> T:
-    """Execute a server call with retry on transient 503 busy/capacity and 429 rate limits."""
+def patient_call(fn: Callable[[], T], max_tries: int = 10, max_sleep_s: float = 30.0) -> T:
+    """Execute a server call with retry on transient 5xx/429 and httpx timeout/transport errors."""
     for attempt in range(max_tries):
         try:
             return fn()
         except TwinError as exc:
-            is_retryable = exc.status == 503 or (exc.status == 429 and exc.retry_after is not None)
+            is_retryable = exc.status in (500, 502, 503, 504) or (
+                exc.status == 429 and exc.retry_after is not None
+            )
             if attempt >= max_tries - 1 or not is_retryable:
                 raise
-            delay = min(float(exc.retry_after or 2.0), max_sleep_s)
+            delay = min(float(exc.retry_after or 3.0), max_sleep_s)
+            time.sleep(max(delay, 0.25))
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt >= max_tries - 1:
+                raise
+            delay = min(2.0 * (1.5 ** attempt), max_sleep_s)
             time.sleep(max(delay, 0.25))
     raise RuntimeError("patient_call exhausted retries")
 

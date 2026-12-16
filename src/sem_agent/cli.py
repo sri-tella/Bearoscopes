@@ -15,6 +15,7 @@ from semtwin import Client, TwinError
 
 from sem_agent.agent import UniversalSEMAgent
 from sem_agent.config import AgentConfig, EnvSecrets
+from sem_agent.env_wrapper import patient_call
 from sem_agent.sim.local_sem import LocalSEMSession, build_benchmark_suite
 from sem_agent.task_spec import parse_task_deterministic
 
@@ -27,7 +28,8 @@ def _enable_http2(client: Client, timeout: float = 90.0) -> None:
             http2=True,
             base_url=client.url,
             headers={"X-API-Key": client.key},
-            timeout=timeout,
+            timeout=httpx.Timeout(connect=15.0, read=timeout, write=30.0, pool=15.0),
+            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=30.0),
         )
         old.close()
 
@@ -188,7 +190,7 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
     is_practice = False
     run_status: str | None = None
     try:
-        ch_desc = c.challenge(args.challenge_id)
+        ch_desc = patient_call(lambda: c.challenge(args.challenge_id))
         is_practice = (
             ch_desc.get("points") == 0
             or ch_desc.get("restart") is True
@@ -202,9 +204,9 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
             )
             return 2
         if is_practice and ch_desc.get("restart") is True and ch_desc.get("status") not in ("available", None) and (getattr(args, "restart", False) or ch_desc.get("status") in ("open", "solved", "failed", "expired")):
-            c.request("POST", f"/v1/challenges/{args.challenge_id}/restart")
-            ch_desc = c.challenge(args.challenge_id)
-        sess = c.start(args.challenge_id)
+            patient_call(lambda: c.request("POST", f"/v1/challenges/{args.challenge_id}/restart"))
+            ch_desc = patient_call(lambda: c.challenge(args.challenge_id))
+        sess = patient_call(lambda: c.start(args.challenge_id))
         res = agent.solve(sess, ch_desc, dry_run=args.dry_run)
         run_status = str((res.submission_reply or {}).get("status", ""))
         print(json.dumps({
