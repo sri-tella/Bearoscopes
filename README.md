@@ -21,10 +21,10 @@ Hybrid hierarchical AI + computer vision agent built with `uv` for **both** Virt
    - `StageMap`, pixel-to-stage kinematics, `cv2.phaseCorrelate` Jacobian verification, tiling & spatial NMS.
    - `AnomalyDINO` (`vit_small_patch14_dinov2.lvd142m` + classical patch fallback) + ghost-free `periodic_self_subtraction` (`min(|I - I_{+d}|, |I - I_{-d}|)`).
    - 16 subpixel metrology routines (`metrology.py`) + 4 routed defect detectors (`defect_detectors.py`).
-5. **3-Tier VLM Stack (`src/sem_agent/llm/`)**
+5. **Multi-Tier VLM Stack (`src/sem_agent/llm/`)**
    - `rule`: Deterministic zero-latency fallback (0 LLM calls).
    - `mlx`: Local Apple Silicon `mlx-community/Qwen2.5-VL-7B-Instruct-4bit` (`mlx-vlm`).
-   - `kodiak`: Kodiak HPC 2× L40S `vllm` OpenAI-compatible server (`OpenAICompatVisionLLM`).
+   - `minimax`: MiniMax Coding Plan VLM endpoint (`MINIMAX_API_KEY`).
    - `claude`: Anthropic Claude API (`ANTHROPIC_API_KEY`) reserved for final scored runs.
 
 ---
@@ -49,24 +49,6 @@ uv run --no-sync sem-agent benchmark-local --llm mlx --no-dino --limit 2
 uv run --no-sync python scripts/validate_pymoe_geometry.py
 uv run --no-sync python scripts/build_sandbox_bench.py --fallback-local
 ```
-
----
-
-## Kodiak HPC (2× L40S on `idlegpu`, 72h)
-
-1. Sync code (never copying `.env`):
-   ```bash
-   rsync -avz --delete --exclude='.env' --exclude='.venv' --exclude='runs' --exclude='.pytest_cache' --exclude='__pycache__' ./ orojoa@kodiak.baylor.edu:~/min-hack/
-   ```
-2. Setup & submit 3-day `idlegpu` job (1 node, 2 GPUs max):
-   ```bash
-   ssh orojoa@kodiak.baylor.edu "cd ~/min-hack && qsub scripts/kodiak/serve_vlm.pbs"
-   ```
-3. Tunnel from Mac and run against Kodiak vLLM:
-   ```bash
-   bash scripts/kodiak/tunnel.sh
-   KODIAK_VLM_URL=http://127.0.0.1:8000/v1 uv run --no-sync sem-agent benchmark-local --llm kodiak --no-dino --limit 2
-   ```
 
 ---
 

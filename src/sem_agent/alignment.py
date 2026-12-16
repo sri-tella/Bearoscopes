@@ -100,6 +100,40 @@ def masked_autocov_lag1(img_u16: np.ndarray) -> float:
     return max(0.0, cov1) / max(mean_v, 1.0)
 
 
+def masked_norm_lag1(img_u16: np.ndarray) -> float:
+    """Symmetric X/Y normalized lag-1 autocovariance on p1-p99 stretched interior."""
+    arr = np.asarray(img_u16, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] <= 36 or arr.shape[1] <= 36:
+        return 0.0
+    raw = arr[16:-16, 16:-16]
+    lo, hi = np.percentile(raw, (1.0, 99.0))
+    if hi - lo < 100.0:
+        return 0.0
+    a = np.clip((raw - lo) / (hi - lo), 0.0, 1.0)
+    z = a - float(np.mean(a))
+    var = max(float(np.mean(z * z)), 1e-8)
+    cx = float(np.mean(z[:, :-1] * z[:, 1:])) / var
+    cy = float(np.mean(z[:-1, :] * z[1:, :])) / var
+    return max(0.0, 0.5 * (cx + cy))
+
+
+def masked_iso_autocov_lag1(img_u16: np.ndarray) -> float:
+    """Isotropic minimum X/Y normalized lag-1 autocovariance for unbiased astigmatism tuning."""
+    arr = np.asarray(img_u16, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] <= 36 or arr.shape[1] <= 36:
+        return 0.0
+    raw = arr[16:-16, 16:-16]
+    lo, hi = np.percentile(raw, (1.0, 99.0))
+    if hi - lo < 100.0:
+        return 0.0
+    a = np.clip((raw - lo) / (hi - lo), 0.0, 1.0)
+    z = a - float(np.mean(a))
+    var = max(float(np.mean(z * z)), 1e-8)
+    cx = float(np.mean(z[:, :-1] * z[:, 1:])) / var
+    cy = float(np.mean(z[:-1, :] * z[1:, :])) / var
+    return max(0.0, min(cx, cy))
+
+
 def hybrid_sem_sharpness(img_u16: np.ndarray) -> float:
     """Geometric mean of saturation-masked Tenengrad and lag-1/2 autocorr sharpness."""
     t = smoothed_tenengrad(img_u16, sigma=1.2)
@@ -112,6 +146,56 @@ def hybrid_sem_sharpness(img_u16: np.ndarray) -> float:
 def compute_sharpness(img_u16: np.ndarray) -> float:
     """Default SEM sharpness metric combining Tenengrad curvature and autocorr noise immunity."""
     return hybrid_sem_sharpness(img_u16)
+
+
+_FFT_CACHE: dict[
+    tuple[int, int],
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+] = {}
+
+
+def fft_sharpness(img_u16: np.ndarray, mode: str = "tot") -> float:
+    """Hann-windowed 4-sector 2D FFT mid-band SNR above the high-frequency shot-noise floor."""
+    arr_raw = np.asarray(img_u16, dtype=np.float32)
+    h_raw, w_raw = arr_raw.shape[:2]
+    if h_raw < 384 or w_raw < 384:
+        return 0.0
+    arr = arr_raw[16:-16, 16:-16]
+    arr = arr - float(np.mean(arr))
+    h, w = arr.shape
+    cached = _FFT_CACHE.get((h, w))
+    if cached is None:
+        win = np.outer(np.hanning(h), np.hanning(w)).astype(np.float32)
+        yy, xx = np.ogrid[:h, :w]
+        dy = (yy - h // 2).astype(np.float32)
+        dx = (xx - w // 2).astype(np.float32)
+        rr = np.hypot(dy, dx)
+        ang = np.arctan2(dy, dx) % math.pi
+        p8 = math.pi / 8.0
+        hi_mask = (rr >= 135.0) & (rr <= 172.0)
+        band = (rr >= 18.0) & (rr <= 90.0)
+        s0 = band & ((ang < p8) | (ang >= 7.0 * p8))
+        s45 = band & (ang >= p8) & (ang < 3.0 * p8)
+        s90 = band & (ang >= 3.0 * p8) & (ang < 5.0 * p8)
+        s135 = band & (ang >= 5.0 * p8) & (ang < 7.0 * p8)
+        cached = (win, hi_mask, band, s0, s45, s90, s135)
+        _FFT_CACHE[(h, w)] = cached
+    win, hi_mask, band, s0, s45, s90, s135 = cached
+
+    spec = np.fft.fftshift(np.fft.fft2(arr * win))
+    pwr = (spec.real * spec.real + spec.imag * spec.imag) / max(float(h * w), 1.0)
+    hmean = max(float(np.mean(pwr[hi_mask])), 1e-12)
+    p0 = max(float(np.mean(pwr[s0])) / hmean - 1.0, 0.0)
+    p45 = max(float(np.mean(pwr[s45])) / hmean - 1.0, 0.0)
+    p90 = max(float(np.mean(pwr[s90])) / hmean - 1.0, 0.0)
+    p135 = max(float(np.mean(pwr[s135])) / hmean - 1.0, 0.0)
+    if mode == "min":
+        return min(p0, p90)
+    if mode == "geo4":
+        return (max(p0, 0.02) * max(p45, 0.02) * max(p90, 0.02) * max(p135, 0.02)) ** 0.25
+    if mode == "geo":
+        return max(math.sqrt(p0 * p90), math.sqrt(p45 * p135))
+    return max(float(np.mean(pwr[band])) / hmean - 1.0, 0.0)
 
 
 def quadratic_peak(x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> float | None:
@@ -150,6 +234,9 @@ def _image_edge_activity(img_u16: np.ndarray) -> float:
 class MicroscopeAligner:
     """Training-free deterministic alignment cascade for severely misaligned SEMs."""
 
+    def __init__(self) -> None:
+        self._use_nlag1: bool = False
+
     def _optimize_1d_scalar(
         self,
         env: SEMEnvWrapper,
@@ -158,6 +245,8 @@ class MicroscopeAligner:
         eval_fn: Callable[[], float],
         maximize: bool = True,
         iters: int = 2,
+        extrapolate_factor: float = 1.0,
+        min_valid_score: float | None = None,
     ) -> None:
         """Bounded 1D 3-point parabolic optimization on a single control key."""
         if not env.has_control(key) or env.budget_exhausted():
@@ -169,6 +258,7 @@ class MicroscopeAligner:
             if bounds:
                 val = float(np.clip(val, bounds[0], bounds[1]))
             env.set(**{key: val})
+            env.wait(0.1)
             return val, eval_fn()
 
         s0 = eval_fn()
@@ -186,34 +276,59 @@ class MicroscopeAligner:
             # Fit parabola (negate if minimizing)
             y1, y2, y3 = (s_lo, s0, s_hi) if maximize else (-s_lo, -s0, -s_hi)
             xp = quadratic_peak(x_lo, y1, cur, y2, x_hi, y3)
-            if xp is not None and x_lo <= xp <= x_hi:
-                x_cand, s_cand = score_at(xp)
-                last_set = x_cand
-                better = (s_cand > best_s) if maximize else (s_cand < best_s)
-                if better:
-                    best_x, best_s = x_cand, s_cand
+            if xp is not None:
+                if extrapolate_factor > 1.0 and (min_valid_score is None or min(y1, y2, y3) > min_valid_score):
+                    lo_lim = max(bounds[0] if bounds else -1e9, cur - extrapolate_factor * span)
+                    hi_lim = min(bounds[1] if bounds else 1e9, cur + extrapolate_factor * span)
+                else:
+                    lo_lim, hi_lim = x_lo, x_hi
+                if lo_lim <= xp <= hi_lim:
+                    x_cand, s_cand = score_at(xp)
+                    last_set = x_cand
+                    better = (s_cand > best_s) if maximize else (s_cand < best_s)
+                    if better:
+                        best_x, best_s = x_cand, s_cand
             if abs(best_x - last_set) > 1e-12:
                 env.set(**{key: best_x})
+                env.wait(0.1)
                 last_set = best_x
             cur, s0 = best_x, best_s
             span *= 0.45
 
     def _align_column_readouts(self, env: SEMEnvWrapper) -> tuple[float, float, float]:
         """Phase 1: Align gun, aperture wobble, and stigmator centering via live readouts."""
+        env.wait(0.1)
         ro = env.readouts()
         gun = float(ro.get("gunTransmission", 1.0))
+        gun_log_floor = math.log(5e-5)
         if gun < 0.985:
-            for key, step in (("gtX", 0.25), ("gtY", 0.25), ("gsX", 0.25), ("gsY", 0.25)):
+            for key in ("gtX", "gtY", "gsX", "gsY"):
                 if float(env.readouts().get("gunTransmission", 1.0)) >= 0.992:
                     break
                 self._optimize_1d_scalar(
                     env,
                     key,
-                    step,
-                    lambda: (float(env.readouts().get("gunTransmission", 1.0))),
+                    0.30,
+                    lambda: math.log(max(float(env.readouts().get("gunTransmission", 1.0)), 1e-6)),
                     maximize=True,
                     iters=1,
+                    extrapolate_factor=2.2,
+                    min_valid_score=gun_log_floor,
                 )
+            if float(env.readouts().get("gunTransmission", 1.0)) < 0.985:
+                for key in ("gtX", "gtY", "gsX", "gsY"):
+                    if float(env.readouts().get("gunTransmission", 1.0)) >= 0.992:
+                        break
+                    self._optimize_1d_scalar(
+                        env,
+                        key,
+                        0.25,
+                        lambda: math.log(max(float(env.readouts().get("gunTransmission", 1.0)), 1e-6)),
+                        maximize=True,
+                        iters=1,
+                        extrapolate_factor=1.8,
+                        min_valid_score=gun_log_floor,
+                    )
 
         panel = env.readouts().get("panel", {}) or {}
         ap_px = _parse_px_metric(str(panel.get("apMeta", "")))
@@ -221,15 +336,27 @@ class MicroscopeAligner:
             for key in ("apX", "apY"):
                 if _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) <= 0.4:
                     break
-                # Minimize squared error (exact parabola -> 1 pass!)
+                # Minimize squared error; run a second fine pass only if wobble stays > 0.6 px
                 self._optimize_1d_scalar(
                     env,
                     key,
-                    0.25,
+                    0.55,
                     lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) ** 2,
                     maximize=False,
                     iters=1,
                 )
+            if _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) > 0.6:
+                for key in ("apX", "apY"):
+                    if _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) <= 0.4:
+                        break
+                    self._optimize_1d_scalar(
+                        env,
+                        key,
+                        0.25,
+                        lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("apMeta", ""))) ** 2,
+                        maximize=False,
+                        iters=1,
+                    )
 
         panel = env.readouts().get("panel", {}) or {}
         sc_px = _parse_px_metric(str(panel.get("scMeta", "")))
@@ -240,11 +367,23 @@ class MicroscopeAligner:
                 self._optimize_1d_scalar(
                     env,
                     key,
-                    0.25,
+                    0.55,
                     lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) ** 2,
                     maximize=False,
                     iters=1,
                 )
+            if _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) > 0.6:
+                for key in ("scX", "scY"):
+                    if _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) <= 0.4:
+                        break
+                    self._optimize_1d_scalar(
+                        env,
+                        key,
+                        0.25,
+                        lambda: _parse_px_metric(str((env.readouts().get("panel") or {}).get("scMeta", ""))) ** 2,
+                        maximize=False,
+                        iters=1,
+                    )
 
         ro_final = env.readouts()
         panel_final = ro_final.get("panel", {}) or {}
@@ -300,58 +439,286 @@ class MicroscopeAligner:
                 break
         return escapes
 
-    def _measure_sharpness_at(self, env: SEMEnvWrapper, **controls: Any) -> tuple[float, np.ndarray]:
-        img, _ = env.acquire_fast(res="512x384", dwell=6e-7, **controls)
+    def _measure_sharpness_at(
+        self,
+        env: SEMEnvWrapper,
+        use_autocorr_only: bool = True,
+        metric: str = "lag1",
+        dwell: float = 6e-7,
+        **controls: Any,
+    ) -> tuple[float, np.ndarray]:
+        img, _ = env.acquire_fast(res="512x384", dwell=dwell, **controls)
+        if metric in ("fft_tot", "fft_geo", "fft_geo4", "fft_min"):
+            return fft_sharpness(img, mode=metric[4:]), img
+        if metric == "nlag1":
+            return masked_norm_lag1(img), img
+        if metric == "iso":
+            return masked_iso_autocov_lag1(img), img
+        if metric == "lag1" and use_autocorr_only:
+            return masked_autocov_lag1(img), img
         return compute_sharpness(img), img
+
+    def _optimize_stig_global(
+        self,
+        env: SEMEnvWrapper,
+        span: float = 0.60,
+        fine_d: float = 0.10,
+        dwell: float = 6e-7,
+    ) -> float:
+        """Coarse-to-fine [-span, +span] search per stigmator axis with +0.3% hysteresis at 0.0."""
+        stig_metric = "fft_geo" if getattr(self, "_use_nlag1", False) else "iso"
+        last_score = 0.0
+        for sk in ("stigX", "stigY"):
+            if not env.has_control(sk) or env.budget_exhausted():
+                continue
+            bounds = env.control_bounds(sk)
+            lo_b = float(bounds[0]) if bounds else -1.0
+            hi_b = float(bounds[1]) if bounds else 1.0
+            cur_v = float(env._last_controls.get(sk, 0.0))
+            s_zero, _ = self._measure_sharpness_at(env, metric=stig_metric, dwell=dwell)
+            grid_vals = [float(np.clip(v, lo_b, hi_b)) for v in (-span, -0.5 * span, 0.5 * span, span)]
+            raw_pts: list[tuple[float, float]] = [(cur_v, s_zero)]
+            last_v = cur_v
+            for gv in grid_vals:
+                if env.budget_exhausted() or abs(gv - cur_v) < 1e-6:
+                    continue
+                sc, _ = self._measure_sharpness_at(env, metric=stig_metric, dwell=dwell, **{sk: gv})
+                last_v = gv
+                raw_pts.append((gv, sc))
+            pts = sorted(raw_pts, key=lambda p: p[0])
+            best_i = int(np.argmax([p[1] for p in pts]))
+            bv, bs = pts[best_i]
+            if 0 < best_i < len(pts) - 1:
+                xp = quadratic_peak(pts[best_i - 1][0], pts[best_i - 1][1], pts[best_i][0], pts[best_i][1], pts[best_i + 1][0], pts[best_i + 1][1])
+                if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
+                    sp, _ = self._measure_sharpness_at(env, metric=stig_metric, dwell=dwell, **{sk: xp})
+                    last_v = xp
+                    if sp > bs:
+                        bv, bs = xp, sp
+
+            # Keep 0.0 baseline when improvement is within noise/flat tolerance (e.g. LocalSEMSession)
+            if bs <= 1.003 * max(s_zero, 1e-12):
+                if abs(cur_v - last_v) > 1e-9:
+                    env.set(**{sk: cur_v})
+                last_score = s_zero
+                continue
+
+            # Local quadratic refinement around coarse optimum
+            mid_v, mid_s = bv, bs
+            r_lo = float(np.clip(mid_v - fine_d, lo_b, hi_b))
+            r_hi = float(np.clip(mid_v + fine_d, lo_b, hi_b))
+            sl, _ = self._measure_sharpness_at(env, metric=stig_metric, dwell=dwell, **{sk: r_lo})
+            sh, _ = self._measure_sharpness_at(env, metric=stig_metric, dwell=dwell, **{sk: r_hi})
+            last_v = r_hi
+            cands = [(r_lo, sl), (mid_v, mid_s), (r_hi, sh)]
+            bv, bs = max(cands, key=lambda p: p[1])
+            xp2 = quadratic_peak(r_lo, sl, mid_v, mid_s, r_hi, sh)
+            if xp2 is not None and r_lo <= xp2 <= r_hi:
+                sp2, _ = self._measure_sharpness_at(env, metric=stig_metric, dwell=dwell, **{sk: xp2})
+                last_v = xp2
+                if sp2 > bs:
+                    bv, bs = xp2, sp2
+            if abs(bv - last_v) > 1e-9:
+                env.set(**{sk: bv})
+            last_score = bs
+        return last_score
 
     def micro_autofocus(
         self,
         env: SEMEnvWrapper,
         span_m: float | None = None,
-        refine_stig: bool = True,
+        refine_stig: bool = False,
     ) -> float:
-        """Fast 3-5 step local focus (+ optional micro-stig) refinement at current mag."""
+        """Fast local focus (+ optional stig) refinement at current mag without resetting height offset."""
         ro = env._last_readouts or env.readouts()
         mag = float(env._last_controls.get("mag", ro.get("mag", 1000)))
-        cur_f = float(env._last_controls.get("focus", ro.get("stage", {}).get("wd", 0.01)))
-        wd = float(ro.get("stage", {}).get("wd", cur_f))
-        if abs(cur_f - wd) > 2.5e-4:
+        wd = float(ro.get("stage", {}).get("wd", 0.01))
+        cur_f = float(env._last_controls.get("focus", wd))
+        if abs(cur_f - wd) > 8.0e-4:
             cur_f = wd
-        if span_m is None:
-            # Depth of field scales inversely with magnification
-            span_m = float(np.clip(0.25 / max(mag, 100.0), 4e-5, 4e-4))
 
-        _, img0 = self._measure_sharpness_at(env, focus=cur_f)
-        s0 = compute_sharpness(img0)
-        s_lo, _ = self._measure_sharpness_at(env, focus=cur_f - span_m)
-        s_hi, _ = self._measure_sharpness_at(env, focus=cur_f + span_m)
-        pts = [(cur_f - span_m, s_lo), (cur_f, s0), (cur_f + span_m, s_hi)]
-        best_f, best_s = max(pts, key=lambda p: p[1])
-        xp = quadratic_peak(cur_f - span_m, s_lo, cur_f, s0, cur_f + span_m, s_hi)
-        if xp is not None and (cur_f - 1.5 * span_m) <= xp <= (cur_f + 1.5 * span_m):
-            s_p, _ = self._measure_sharpness_at(env, focus=xp)
-            if s_p > best_s:
-                best_f, best_s = xp, s_p
-        env.set(focus=best_f)
+        use_nlag1 = getattr(self, "_use_nlag1", False)
+        m_dwell = 1.2e-6 if (use_nlag1 and mag >= 3500.0) else 6e-7
+        f_m = "fft_tot" if use_nlag1 else "comp"
+        s_m = "fft_geo" if use_nlag1 else "comp"
 
-        if refine_stig and not env.budget_exhausted() and env.telemetry.actions_used < int(env.budget_actions * 0.65):
+        def _focus_pass(center_val: float, sp: float) -> tuple[float, float]:
+            s0, _ = self._measure_sharpness_at(env, metric=f_m, dwell=m_dwell, focus=center_val)
+            sl, _ = self._measure_sharpness_at(env, metric=f_m, dwell=m_dwell, focus=center_val - sp)
+            sh, _ = self._measure_sharpness_at(env, metric=f_m, dwell=m_dwell, focus=center_val + sp)
+            pts_f = [(center_val - sp, sl), (center_val, s0), (center_val + sp, sh)]
+            bf, bs = max(pts_f, key=lambda p: p[1])
+            last_set = center_val + sp
+            xp = quadratic_peak(center_val - sp, sl, center_val, s0, center_val + sp, sh)
+            if xp is not None and (center_val - 1.4 * sp) <= xp <= (center_val + 1.4 * sp):
+                s_p, _ = self._measure_sharpness_at(env, metric=f_m, dwell=m_dwell, focus=xp)
+                last_set = xp
+                if s_p > bs:
+                    bf, bs = xp, s_p
+            if abs(bf - last_set) > 1e-9:
+                env.set(focus=bf)
+            return bf, bs
+
+        if span_m is None and mag >= 3500.0:
+            sp_num = 0.12 if use_nlag1 else 0.20
+            sp_lo = 1.2e-5 if use_nlag1 else 2.0e-5
+            sp_hi = 5.0e-5 if use_nlag1 else 8.0e-5
+            sp1 = float(np.clip(sp_num / max(mag, 100.0), sp_lo, sp_hi))
+            best_f, best_s = _focus_pass(cur_f, sp1)
+            if not env.budget_exhausted():
+                best_f, best_s = _focus_pass(best_f, 0.35 * sp1)
+        else:
+            sp_use = span_m if span_m is not None else float(np.clip(0.08 / max(mag, 100.0), 1.0e-5, 1.5e-4))
+            best_f, best_s = _focus_pass(cur_f, sp_use)
+
+        if refine_stig and not env.budget_exhausted() and env.telemetry.actions_used < int(env.budget_actions * 0.78):
+            d = 0.12 if use_nlag1 else 0.012
+            hyst = 1.01 if use_nlag1 else 1.003
             for sk in ("stigX", "stigY"):
-                if not env.has_control(sk):
+                if not env.has_control(sk) or env.budget_exhausted():
                     continue
+                bounds = env.control_bounds(sk)
                 cur_sv = float(env._last_controls.get(sk, 0.0))
-                d = 0.012
-                sl, _ = self._measure_sharpness_at(env, **{sk: cur_sv - d})
-                sh, _ = self._measure_sharpness_at(env, **{sk: cur_sv + d})
-                spts = [(cur_sv - d, sl), (cur_sv, best_s), (cur_sv + d, sh)]
+                s_cur, _ = self._measure_sharpness_at(env, metric=s_m, dwell=m_dwell)
+                lo_s = cur_sv - d if not bounds else max(float(bounds[0]), cur_sv - d)
+                hi_s = cur_sv + d if not bounds else min(float(bounds[1]), cur_sv + d)
+                sl, _ = self._measure_sharpness_at(env, metric=s_m, dwell=m_dwell, **{sk: lo_s})
+                sh, _ = self._measure_sharpness_at(env, metric=s_m, dwell=m_dwell, **{sk: hi_s})
+                spts = [(lo_s, sl), (cur_sv, s_cur), (hi_s, sh)]
                 bsx, bss = max(spts, key=lambda p: p[1])
-                sxp = quadratic_peak(cur_sv - d, sl, cur_sv, best_s, cur_sv + d, sh)
-                if sxp is not None and (cur_sv - 1.5 * d) <= sxp <= (cur_sv + 1.5 * d):
-                    sp, _ = self._measure_sharpness_at(env, **{sk: sxp})
+                last_s = hi_s
+                sxp = quadratic_peak(lo_s, sl, cur_sv, s_cur, hi_s, sh)
+                if sxp is not None and lo_s <= sxp <= hi_s:
+                    sp, _ = self._measure_sharpness_at(env, metric=s_m, dwell=m_dwell, **{sk: sxp})
+                    last_s = sxp
                     if sp > bss:
                         bsx, bss = sxp, sp
-                env.set(**{sk: bsx})
+                if bss <= hyst * max(s_cur, 1e-12):
+                    bsx, bss = cur_sv, s_cur
+                if abs(bsx - last_s) > 1e-9:
+                    env.set(**{sk: bsx})
                 best_s = bss
         return best_s
+
+    def align_focus_stig_on_target(
+        self,
+        env: SEMEnvWrapper,
+        coarse_mag: float = 8000.0,
+        fine_mag: float = 20000.0,
+        dwell: float = 1.5e-6,
+    ) -> float:
+        """2-round fft_geo4 coordinate ascent (stigX->stigY->focus) at 8000x then 20000x polish."""
+        self._use_nlag1 = True
+        ro = env.readouts()
+        wd = float(((ro.get("stage") or {}).get("wd")) or 0.01)
+        env.set(mag=coarse_mag, stigX=0.0, stigY=0.0)
+
+        def _sweep_1d_geo4(
+            key: str,
+            vals: list[float],
+            sw_dwell: float,
+            allow_quad: bool = True,
+            hyst: float = 1.0,
+        ) -> tuple[float, float]:
+            pts: list[tuple[float, float]] = []
+            last_set = float(env._last_controls.get(key, vals[0]))
+            cur_base = last_set
+            s_cur = 0.0
+            for v in vals:
+                if env.budget_exhausted():
+                    break
+                sc, _ = self._measure_sharpness_at(env, metric="fft_geo4", dwell=sw_dwell, **{key: float(v)})
+                pts.append((float(v), sc))
+                last_set = float(v)
+                if abs(float(v) - cur_base) < 1e-9:
+                    s_cur = sc
+            if not pts:
+                return cur_base, 0.0
+            pts.sort(key=lambda p: p[0])
+            bi = int(np.argmax([p[1] for p in pts]))
+            bv, bs = pts[bi]
+            if allow_quad and 0 < bi < len(pts) - 1 and not env.budget_exhausted():
+                xp = quadratic_peak(
+                    pts[bi - 1][0], pts[bi - 1][1],
+                    pts[bi][0], pts[bi][1],
+                    pts[bi + 1][0], pts[bi + 1][1],
+                )
+                if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
+                    sxp, _ = self._measure_sharpness_at(env, metric="fft_geo4", dwell=sw_dwell, **{key: xp})
+                    last_set = xp
+                    if sxp > bs:
+                        bv, bs = xp, sxp
+            if hyst > 1.0 and bs <= hyst * max(s_cur, 1e-12):
+                bv, bs = cur_base, s_cur
+            tol = 1e-12 if key == "focus" else 1e-9
+            if abs(bv - last_set) > tol:
+                env.set(**{key: bv})
+            return bv, bs
+
+        def _axis_bounds(key: str) -> tuple[float, float]:
+            b = env.control_bounds(key)
+            return (float(b[0]), float(b[1])) if b else (-1.0, 1.0)
+
+        # 1. Coarse 6-pt focus sweep around WD at coarse_mag (8000x)
+        bf, bs = _sweep_1d_geo4(
+            "focus",
+            [wd + df for df in (-1.5e-4, -1.0e-4, -5.0e-5, 0.0, 5.0e-5, 1.0e-4)],
+            sw_dwell=1.2e-6,
+        )
+
+        # 2. Round 0 (8000x): global 5-pt stigX -> stigY -> 5-pt focus
+        for sk in ("stigX", "stigY"):
+            if env.has_control(sk) and not env.budget_exhausted():
+                lo_b, hi_b = _axis_bounds(sk)
+                _, bs = _sweep_1d_geo4(sk, [float(np.clip(v, lo_b, hi_b)) for v in (-0.8, -0.4, 0.0, 0.4, 0.8)], dwell)
+        if env.has_control("focus") and not env.budget_exhausted():
+            cur_f = float(env._last_controls.get("focus", bf))
+            cur_f, bs = _sweep_1d_geo4("focus", [cur_f + df for df in (-8.0e-5, -4.0e-5, 0.0, 4.0e-5, 8.0e-5)], dwell)
+
+        # 3. Round 1 (8000x): 5-pt stigX -> stigY (+-0.40) -> 3-pt focus
+        for sk in ("stigX", "stigY"):
+            if env.has_control(sk) and not env.budget_exhausted():
+                lo_b, hi_b = _axis_bounds(sk)
+                cur_s = float(env._last_controls.get(sk, 0.0))
+                vals = sorted({float(np.clip(cur_s + ds, lo_b, hi_b)) for ds in (-0.40, -0.20, 0.0, 0.20, 0.40)})
+                _, bs = _sweep_1d_geo4(sk, vals, dwell)
+        if env.has_control("focus") and not env.budget_exhausted():
+            cur_f = float(env._last_controls.get("focus", bf))
+            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell)
+
+        # Recovery pass if 8000x fft_geo4 trapped on diagonal/astigmatic plateau
+        if bs < 8.0 and not env.budget_exhausted():
+            rec_f = wd - 8.0e-5
+            if env.has_control("focus"):
+                env.set(focus=rec_f)
+            for sk in ("stigX", "stigY"):
+                if env.has_control(sk) and not env.budget_exhausted():
+                    lo_b, hi_b = _axis_bounds(sk)
+                    _, bs = _sweep_1d_geo4(sk, [float(np.clip(v, lo_b, hi_b)) for v in (-0.8, -0.4, 0.0, 0.4, 0.8)], dwell)
+            if env.has_control("focus") and not env.budget_exhausted():
+                cur_f, bs = _sweep_1d_geo4("focus", [rec_f + df for df in (-6.0e-5, -3.0e-5, 0.0, 3.0e-5, 6.0e-5)], dwell)
+                cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell)
+
+        # 4. Fine polish at 20000x: 5-pt focus -> 3-pt +-0.06 stig (+2% hyst) -> 3-pt +-3um focus
+        env.set(mag=fine_mag)
+        if env.has_control("focus") and not env.budget_exhausted():
+            cur_f = float(env._last_controls.get("focus", cur_f))
+            cur_f, bs = _sweep_1d_geo4(
+                "focus",
+                [cur_f + df for df in (-1.0e-5, -5.0e-6, 0.0, 5.0e-6, 1.0e-5)],
+                dwell,
+            )
+        for sk in ("stigX", "stigY"):
+            if env.has_control(sk) and not env.budget_exhausted():
+                lo_b, hi_b = _axis_bounds(sk)
+                cur_s = float(env._last_controls.get(sk, 0.0))
+                vals = [float(np.clip(cur_s - 0.06, lo_b, hi_b)), cur_s, float(np.clip(cur_s + 0.06, lo_b, hi_b))]
+                _, bs = _sweep_1d_geo4(sk, vals, dwell, hyst=1.02)
+        if env.has_control("focus") and not env.budget_exhausted():
+            cur_f = float(env._last_controls.get("focus", cur_f))
+            cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 3.0e-6, cur_f, cur_f + 3.0e-6], dwell)
+
+        return bs
 
     def align(
         self,
@@ -365,20 +732,39 @@ class MicroscopeAligner:
         ro0 = env.readouts()
         wd = float(ro0.get("stage", {}).get("wd", 0.01))
 
-        # Phase 0: Kinematic & imaging baseline reset in 1 batched set()
+        # Phase 0: Kinematic & imaging baseline reset at high mag (10,000x) so apMeta/scMeta swing is full sensitivity
+        is_cone = "cone-angle" in (spec.challenge_id or "").lower()
+        is_patch_etched = (
+            "patch-etched" in (spec.challenge_id or "").lower()
+            or "missing pillars" in (spec.raw_brief or "").lower()
+        )
+        is_track_defect = (
+            "track-short" in (spec.challenge_id or "").lower()
+            or "track-crack" in (spec.challenge_id or "").lower()
+            or "stepped window" in (spec.raw_brief or "").lower()
+        )
+        is_low_hv_etd = (
+            (not spec.requires_bse_high_hv)
+            and (not is_cone)
+            and (not is_patch_etched)
+            and (
+                is_track_defect
+                or ((spec.track == "defect_hunt") and (spec.specimen == "soimems"))
+            )
+        )
         baseline: dict[str, Any] = {
             "rot": 0.0,
             "srot": 0.0,
-            "tilt": spec.preferred_tilt_rad if spec.requires_tilt else 0.0,
+            "tilt": 0.0 if is_cone else (spec.preferred_tilt_rad if spec.requires_tilt else 0.0),
             "bsX": 0.0,
             "bsY": 0.0,
             "stigX": 0.0,
             "stigY": 0.0,
             "focus": wd,
-            "mag": overview_mag,
-            "spot": 4 if spec.requires_bse_high_hv else 3,
-            "hv": 25000 if spec.requires_bse_high_hv else 10000,
-            "detector": "bse" if spec.requires_bse_high_hv else "etd",
+            "mag": 10000.0,
+            "spot": 2 if (is_cone or is_patch_etched or is_track_defect) else (4 if spec.requires_bse_high_hv else 3),
+            "hv": 1500 if is_cone else (25000 if spec.requires_bse_high_hv else (15000 if is_patch_etched else (4000 if is_low_hv_etd else 10000))),
+            "detector": "bse" if (spec.requires_bse_high_hv or is_patch_etched) else "etd",
             "res": "512x384",
             "dwell": 4e-7,
         }
@@ -387,8 +773,9 @@ class MicroscopeAligner:
             baseline["stageY"] = 0.0
         env.set(**baseline)
 
-        # Phase 1: Column alignment from live readout meters
+        # Phase 1: Column alignment from live readout meters at 10,000x, then restore overview_mag
         gun_t, ap_px, sc_px = self._align_column_readouts(env)
+        env.set(mag=overview_mag)
 
         # Phase 2: Blank region escape + Auto-BC at 512x384 (no redundant resolution flips)
         blank_escapes = self.blank_region_escape(env)
@@ -396,21 +783,48 @@ class MicroscopeAligner:
             env.set(mag=overview_mag)
         img_bc = self.auto_brightness_contrast(env, max_iters=2)
         init_sharpness = compute_sharpness(img_bc)
+        self._use_nlag1 = False
 
-        # Phase 3a: Coarse 5-point global focus sweep (batch mag=focus_mag into first point)
-        focus_mag = max(overview_mag, 800.0)
+        if is_cone:
+            self._use_nlag1 = True
+            ctrl_cone = env._last_controls
+            return AlignmentReport(
+                actions_spent=env.telemetry.actions_used - start_actions,
+                initial_sharpness=init_sharpness,
+                final_sharpness=init_sharpness,
+                gun_transmission=gun_t,
+                ap_wobble_px=ap_px,
+                sc_shift_px=sc_px,
+                final_focus=float(ctrl_cone.get("focus", wd)),
+                final_stig_x=float(ctrl_cone.get("stigX", 0.0)),
+                final_stig_y=float(ctrl_cone.get("stigY", 0.0)),
+                blank_escapes=blank_escapes,
+                focus_curve=[],
+            )
+
+        # Phase 3a: Focus-first coarse 5-point global sweep at 2400x (score both comp & nlag1 at zero cost)
+        focus_mag = max(overview_mag, 2400.0)
         center_f = wd
-        offsets = np.linspace(-8e-4, 8e-4, 5)
-        scores: list[tuple[float, float]] = []
+        offsets = np.linspace(-5e-4, 5e-4, 5)
+        comp_scores: list[tuple[float, float]] = []
+        nlag_scores: list[tuple[float, float]] = []
         edge_acts: list[float] = []
         for idx_o, df in enumerate(offsets):
             if env.budget_exhausted():
                 break
             f_val = center_f + float(df)
             kw = {"focus": f_val, **({"mag": focus_mag} if idx_o == 0 else {})}
-            sc, img_c = self._measure_sharpness_at(env, **kw)
-            scores.append((f_val, sc))
+            sc_comp, img_c = self._measure_sharpness_at(env, metric="comp", **kw)
+            comp_scores.append((f_val, sc_comp))
+            nlag_scores.append((f_val, masked_norm_lag1(img_c)))
             edge_acts.append(_image_edge_activity(img_c))
+
+        comp_ratio = (max(s for _, s in comp_scores) / max(min(s for _, s in comp_scores), 1e-9)) if comp_scores else 1.0
+        nlag_vals = [s for _, s in nlag_scores]
+        if nlag_scores and comp_ratio < 1.35 and min(nlag_vals) >= 0.56 and max(nlag_vals) < 0.90:
+            self._use_nlag1 = True
+        f_metric = "nlag1" if self._use_nlag1 else "comp"
+        scores = nlag_scores if self._use_nlag1 else comp_scores
 
         skip_phase_3b = False
         if scores:
@@ -418,7 +832,8 @@ class MicroscopeAligner:
             best_f, best_s = scores[best_idx]
             max_ea = max(edge_acts) if edge_acts else 0.0
             s_ratio = best_s / max(min(s for _, s in scores), 1e-9)
-            if max_ea < 0.12 or (best_idx in (0, len(scores) - 1) and s_ratio < 1.35):
+            ratio_thr = 1.03 if self._use_nlag1 else 1.35
+            if max_ea < 0.18 or s_ratio < 1.025 or (best_idx in (0, len(scores) - 1) and s_ratio < ratio_thr):
                 best_f = wd
                 best_s = init_sharpness
                 env.set(focus=wd)
@@ -434,7 +849,7 @@ class MicroscopeAligner:
                         scores[best_idx + 1][1],
                     )
                     if xp is not None and scores[0][0] <= xp <= scores[-1][0]:
-                        s_xp, _ = self._measure_sharpness_at(env, focus=xp)
+                        s_xp, _ = self._measure_sharpness_at(env, metric=f_metric, focus=xp)
                         scores.append((xp, s_xp))
                         if s_xp > best_s:
                             best_f, best_s = xp, s_xp
@@ -444,38 +859,104 @@ class MicroscopeAligner:
             best_s = init_sharpness
             skip_phase_3b = True
 
-        # Phase 3b: Alternating parabolic refinement (focus -> stigX -> stigY -> focus)
+        # Phase 3b: Pre-stig Circle-of-Least-Confusion medium focus -> comp stig -> 2-step comp fine focus
+        if is_patch_etched:
+            skip_phase_3b = True
         prev_s = best_s
-        param_schedule: list[tuple[str, float]] = [
-            ("focus", 1.8e-4),
-            ("stigX", 0.025),
-            ("stigY", 0.025),
-            ("focus", 6e-5),
-            ("stigX", 0.010),
-            ("stigY", 0.010),
-        ]
-        if not skip_phase_3b:
-            for idx, (pkey, pspan) in enumerate(param_schedule):
-                if env.budget_exhausted() or not env.has_control(pkey):
-                    break
-                cur_v = float(env._last_controls.get(pkey, 0.0))
-                s_lo, _ = self._measure_sharpness_at(env, **{pkey: cur_v - pspan})
-                s_hi, _ = self._measure_sharpness_at(env, **{pkey: cur_v + pspan})
-                last_v = cur_v + pspan
-                pts = [(cur_v - pspan, s_lo), (cur_v, prev_s), (cur_v + pspan, s_hi)]
-                bv, bs = max(pts, key=lambda p: p[1])
-                xp = quadratic_peak(cur_v - pspan, s_lo, cur_v, prev_s, cur_v + pspan, s_hi)
-                if xp is not None and (cur_v - 1.5 * pspan) <= xp <= (cur_v + 1.5 * pspan):
-                    s_xp, _ = self._measure_sharpness_at(env, **{pkey: xp})
-                    last_v = xp
-                    if s_xp > bs:
-                        bv, bs = xp, s_xp
-                if abs(bv - last_v) > 1e-12:
-                    env.set(**{pkey: bv})
-                gain = (bs - prev_s) / max(prev_s, 1e-6)
-                prev_s = bs
-                if idx >= 3 and gain < 0.02 and pkey == "stigY":
-                    break
+        if not skip_phase_3b and not env.budget_exhausted():
+            cal_mag = max(overview_mag, 5500.0 if self._use_nlag1 else 3500.0)
+            cal_dwell = 1.5e-6 if self._use_nlag1 else 6e-7
+            env.set(mag=cal_mag)
+            if env.has_control("focus") and not env.budget_exhausted():
+                pre_m = "fft_min" if self._use_nlag1 else "comp"
+                sp_m = 6.0e-5 if self._use_nlag1 else 1.0e-4
+                s0_m, _ = self._measure_sharpness_at(env, metric=pre_m, dwell=cal_dwell, focus=best_f)
+                sl_m, _ = self._measure_sharpness_at(env, metric=pre_m, dwell=cal_dwell, focus=best_f - sp_m)
+                sh_m, _ = self._measure_sharpness_at(env, metric=pre_m, dwell=cal_dwell, focus=best_f + sp_m)
+                bm_f, bm_s = max([(best_f - sp_m, sl_m), (best_f, s0_m), (best_f + sp_m, sh_m)], key=lambda p: p[1])
+                last_vm = best_f + sp_m
+                xp_m = quadratic_peak(best_f - sp_m, sl_m, best_f, s0_m, best_f + sp_m, sh_m)
+                if xp_m is not None and (best_f - 1.4 * sp_m) <= xp_m <= (best_f + 1.4 * sp_m):
+                    s_xpm, _ = self._measure_sharpness_at(env, metric=pre_m, dwell=cal_dwell, focus=xp_m)
+                    last_vm = xp_m
+                    if s_xpm > bm_s:
+                        bm_f, bm_s = xp_m, s_xpm
+                if self._use_nlag1 and bm_s <= 1.05 * max(s0_m, 1e-12):
+                    bm_f, bm_s = best_f, s0_m
+                if abs(bm_f - last_vm) > 1e-12:
+                    env.set(focus=bm_f)
+                best_f, prev_s = bm_f, bm_s
+
+            if not env.budget_exhausted():
+                self._optimize_stig_global(env, span=0.80 if self._use_nlag1 else 0.60, fine_d=0.10, dwell=cal_dwell)
+
+            if env.has_control("focus") and not env.budget_exhausted():
+                post_m = "fft_geo" if self._use_nlag1 else "comp"
+                cur_f = float(env._last_controls.get("focus", best_f))
+                for sp_f in ((8.0e-5, 2.5e-5) if self._use_nlag1 else (7.0e-5, 2.2e-5)):
+                    if env.budget_exhausted():
+                        break
+                    s0_c, _ = self._measure_sharpness_at(env, metric=post_m, dwell=cal_dwell, focus=cur_f)
+                    sl_c, _ = self._measure_sharpness_at(env, metric=post_m, dwell=cal_dwell, focus=cur_f - sp_f)
+                    sh_c, _ = self._measure_sharpness_at(env, metric=post_m, dwell=cal_dwell, focus=cur_f + sp_f)
+                    bv2, bs2 = max([(cur_f - sp_f, sl_c), (cur_f, s0_c), (cur_f + sp_f, sh_c)], key=lambda p: p[1])
+                    last_v2 = cur_f + sp_f
+                    xp_c = quadratic_peak(cur_f - sp_f, sl_c, cur_f, s0_c, cur_f + sp_f, sh_c)
+                    if xp_c is not None and (cur_f - 1.4 * sp_f) <= xp_c <= (cur_f + 1.4 * sp_f):
+                        s_xp2, _ = self._measure_sharpness_at(env, metric=post_m, dwell=cal_dwell, focus=xp_c)
+                        last_v2 = xp_c
+                        if s_xp2 > bs2:
+                            bv2, bs2 = xp_c, s_xp2
+                    if abs(bv2 - last_v2) > 1e-12:
+                        env.set(focus=bv2)
+                    cur_f, prev_s = bv2, bs2
+
+            if self._use_nlag1 and not env.budget_exhausted():
+                for sk, d_sk in (("stigX", 0.25), ("stigY", 0.15)):
+                    if not env.has_control(sk) or env.budget_exhausted():
+                        continue
+                    bounds = env.control_bounds(sk)
+                    lo_b = float(bounds[0]) if bounds else -1.0
+                    hi_b = float(bounds[1]) if bounds else 1.0
+                    cur_s = float(env._last_controls.get(sk, 0.0))
+                    lo_s = float(np.clip(cur_s - d_sk, lo_b, hi_b))
+                    hi_s = float(np.clip(cur_s + d_sk, lo_b, hi_b))
+                    s_cur, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell)
+                    s_lo, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell, **{sk: lo_s})
+                    s_hi, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell, **{sk: hi_s})
+                    bx, bsx = max([(lo_s, s_lo), (cur_s, s_cur), (hi_s, s_hi)], key=lambda p: p[1])
+                    last_s = hi_s
+                    xp_s = quadratic_peak(lo_s, s_lo, cur_s, s_cur, hi_s, s_hi)
+                    if xp_s is not None and lo_s <= xp_s <= hi_s:
+                        s_xp, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell, **{sk: xp_s})
+                        last_s = xp_s
+                        if s_xp > bsx:
+                            bx, bsx = xp_s, s_xp
+                    if bsx <= 1.01 * max(s_cur, 1e-12):
+                        bx, bsx = cur_s, s_cur
+                    if abs(bx - last_s) > 1e-9:
+                        env.set(**{sk: bx})
+                    prev_s = bsx
+
+                if env.has_control("focus") and not env.budget_exhausted():
+                    cur_f = float(env._last_controls.get("focus", cur_f))
+                    for sp_f2 in (1.6e-5, 5.5e-6):
+                        if env.budget_exhausted():
+                            break
+                        s0_f, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell, focus=cur_f)
+                        sl_f, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell, focus=cur_f - sp_f2)
+                        sh_f, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell, focus=cur_f + sp_f2)
+                        bv3, bs3 = max([(cur_f - sp_f2, sl_f), (cur_f, s0_f), (cur_f + sp_f2, sh_f)], key=lambda p: p[1])
+                        last_v3 = cur_f + sp_f2
+                        xp_f = quadratic_peak(cur_f - sp_f2, sl_f, cur_f, s0_f, cur_f + sp_f2, sh_f)
+                        if xp_f is not None and (cur_f - 1.4 * sp_f2) <= xp_f <= (cur_f + 1.4 * sp_f2):
+                            s_xpf, _ = self._measure_sharpness_at(env, metric="fft_geo", dwell=cal_dwell, focus=xp_f)
+                            last_v3 = xp_f
+                            if s_xpf > bs3:
+                                bv3, bs3 = xp_f, s_xpf
+                        if abs(bv3 - last_v3) > 1e-12:
+                            env.set(focus=bv3)
+                        cur_f, prev_s = bv3, bs3
 
         # Restore overview mag if changed
         if float(env._last_controls.get("mag", overview_mag)) != overview_mag:
