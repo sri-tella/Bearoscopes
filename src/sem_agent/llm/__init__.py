@@ -38,5 +38,6 @@ def create_vision_llm(config: AgentConfig, secrets: EnvSecrets | None = None) ->
             api_key=sec.anthropic_api_key,
             model_name=config.claude_model,
             max_calls=config.max_llm_calls,
+            workspace_id=sec.anthropic_workspace_id,
         )
     raise ValueError(f"Unknown llm_backend: {backend}")

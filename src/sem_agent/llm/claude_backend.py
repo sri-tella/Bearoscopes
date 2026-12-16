@@ -29,12 +29,16 @@ class ClaudeVisionLLM(VisionLLM):
         api_key: str,
         model_name: str = "claude-sonnet-4-5-20250929",
         max_calls: int = 3,
+        workspace_id: str = "",
     ) -> None:
         super().__init__(max_calls=max_calls)
         if not api_key:
             raise ValueError("ANTHROPIC_API_KEY is required for ClaudeVisionLLM")
         self.model_name = model_name
-        self._client = anthropic.Anthropic(api_key=api_key)
+        client_kwargs: dict[str, Any] = {"api_key": api_key, "timeout": 30.0}
+        if workspace_id:
+            client_kwargs["default_headers"] = {"anthropic-workspace-id": workspace_id}
+        self._client = anthropic.Anthropic(**client_kwargs)
         self._fallback = RuleVisionLLM(max_calls=max_calls)
 
     def _ask(self, img_u8: np.ndarray, prompt: str, max_tokens: int = 256) -> str:
@@ -43,7 +47,6 @@ class ClaudeVisionLLM(VisionLLM):
         msg = self._client.messages.create(
             model=self.model_name,
             max_tokens=max_tokens,
-            temperature=0.0,
             messages=[
                 {
                     "role": "user",
