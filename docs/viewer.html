@@ -1,0 +1,1352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bearoscopes · WebGL SEM Execution Telemetry Viewer</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --surface: #ffffff;
+    --surface-alt: #f8fafc;
+    --border: #dce2ea;
+    --text: #0f172a;
+    --muted: #475569;
+    --navy: #1e3a5f;
+    --accent: #2563eb;
+    --teal: #0f766e;
+    --green: #15803d;
+    --amber: #b45309;
+    --red: #b91c1c;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .topbar {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-mark {
+    width: 30px; height: 30px; border-radius: 6px;
+    background: var(--navy); color: #fff;
+    display: grid; place-items: center; font-weight: 700; font-size: 13px;
+  }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; color: var(--navy); }
+  .brand .sub { font-size: 11.5px; color: var(--muted); }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  select, button, .file-btn {
+    font-family: inherit; font-size: 12px; font-weight: 600;
+    border-radius: 6px; padding: 6px 11px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  }
+  button:hover, .file-btn:hover { background: var(--surface-alt); border-color: #cbd5e1; }
+  button.primary { background: var(--navy); color: #fff; border-color: var(--navy); }
+  button.primary:hover { background: #162d4a; }
+  button.active { background: #eff6ff; color: var(--accent); border-color: #93c5fd; }
+  .badge {
+    font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-alt); color: var(--navy);
+  }
+  .badge.pass { background: #dcfce7; border-color: #86efac; color: var(--green); }
+  .badge.warn { background: #fef3c7; border-color: #fcd34d; color: var(--amber); }
+
+  .brief-bar {
+    max-width: 1500px; margin: 12px auto 0; padding: 0 18px;
+  }
+  .brief-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 14px; display: flex; flex-wrap: wrap; align-items: center;
+    justify-content: space-between; gap: 10px;
+  }
+  .brief-card .brief-text { color: var(--text); font-weight: 500; }
+  .brief-card .drop-hint {
+    font-size: 11.5px; color: var(--muted);
+    border: 1px dashed #cbd5e1; border-radius: 6px; padding: 4px 10px; background: var(--surface-alt);
+  }
+  .brief-card.dragover { border-color: var(--accent); background: #eff6ff; }
+
+  .workspace {
+    max-width: 1500px; margin: 12px auto; padding: 0 18px 20px;
+    display: grid; grid-template-columns: 330px minmax(520px, 1fr) 340px; gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 1220px) { .workspace { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    overflow: hidden;
+  }
+  .panel-hdr {
+    padding: 9px 13px; background: var(--surface-alt); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--navy);
+  }
+  .panel-body { padding: 12px 13px; }
+
+  .popup-card {
+    border: 1px solid var(--border); border-left: 3.5px solid var(--navy);
+    border-radius: 6px; padding: 9px 11px; margin-bottom: 9px; background: var(--surface);
+  }
+  .popup-card.viewer { border-left-color: var(--accent); }
+  .popup-card.decision { border-left-color: var(--teal); }
+  .popup-card.optics { border-left-color: var(--amber); }
+  .popup-label {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted); margin-bottom: 3px;
+  }
+  .popup-title { font-size: 13.5px; font-weight: 700; color: var(--text); margin-bottom: 4px; }
+  .popup-text { font-size: 12.5px; color: #334155; }
+
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+  .kv {
+    background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 8px;
+  }
+  .kv .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; }
+  .kv .v { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
+
+  .viewport-wrap {
+    position: relative; background: #0b111c; border-radius: 6px; overflow: hidden;
+    border: 1px solid #cbd5e1; aspect-ratio: 4 / 3;
+  }
+  #semCanvas { width: 100%; height: 100%; display: block; image-rendering: auto; }
+  .hud-pill {
+    position: absolute; bottom: 8px; left: 8px; right: 8px;
+    display: flex; justify-content: space-between; pointer-events: none;
+    font-family: var(--mono); font-size: 11px; color: #e2e8f0;
+  }
+  .hud-pill span {
+    background: rgba(15, 23, 42, 0.78); padding: 3px 8px; border-radius: 4px;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+  }
+  .engine-status {
+    position: absolute; top: 8px; left: 8px;
+    background: rgba(15, 23, 42, 0.82); color: #f8fafc;
+    font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 4px;
+  }
+
+  .scrubber-row {
+    display: flex; align-items: center; gap: 8px; margin-top: 10px;
+  }
+  input[type="range"] { flex: 1; accent-color: var(--navy); cursor: pointer; }
+  .speed-group { display: flex; gap: 4px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
+
+  #stageSvg { width: 100%; height: 225px; display: block; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px; }
+  pre.api-box {
+    margin: 0; padding: 9px; background: #0f172a; color: #e2e8f0;
+    border-radius: 6px; font-family: var(--mono); font-size: 11px;
+    max-height: 230px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(15, 23, 42, 0.52);
+    display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--surface); border-radius: 10px; border: 1px solid var(--border);
+    width: min(960px, 96vw); max-height: 90vh; overflow: auto; box-shadow: 0 20px 50px rgba(0,0,0,0.2);
+  }
+  .modal-hdr {
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .modal-hdr h2 { margin: 0; font-size: 15px; color: var(--navy); }
+  #semFrame { position: fixed; left: -9999px; top: 0; width: 1024px; height: 768px; opacity: 0; pointer-events: none; border: 0; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <div class="brand-mark">BS</div>
+    <div>
+      <h1>Bearoscopes · WebGL SEM Execution Telemetry Viewer</h1>
+      <div class="sub">Driven by <code>standalone_sem.html</code> Three.js/WebGL physics engine + real agent <code>trace.jsonl</code></div>
+    </div>
+  </div>
+  <div class="toolbar">
+    <a href="index.html" class="file-btn" style="text-decoration:none;">Project Hub</a>
+    <select id="runSelect"></select>
+    <label class="file-btn" title="Select telemetry.json and/or trace.jsonl">
+      Load Run Files
+      <input id="fileInput" type="file" multiple accept=".json,.jsonl" style="display:none">
+    </label>
+    <button id="btnGraph">Execution Flow Graph</button>
+    <span class="badge pass" id="scoreBadge">LOADING</span>
+  </div>
+</div>
+
+<div class="brief-bar">
+  <div class="brief-card" id="dropZone">
+    <div>
+      <span class="badge" id="specimenBadge">SPECIMEN</span>
+      <span class="brief-text" id="taskBrief" style="margin-left:8px;"></span>
+    </div>
+    <div class="drop-hint">Tip: Drag &amp; drop any <code>telemetry.json</code> + <code>trace.jsonl</code> here to replay your run</div>
+  </div>
+</div>
+
+<div class="workspace">
+  <!-- LEFT: Operator & Decision Popups -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span>Viewer &amp; Agent Rationale</span>
+      <span id="phaseTag" class="badge">INIT</span>
+    </div>
+    <div class="panel-body">
+      <div class="popup-card viewer">
+        <div class="popup-label">What the Viewer Sees (WebGL Physics)</div>
+        <div class="popup-title" id="stepTitle">—</div>
+        <div class="popup-text" id="viewerNote">—</div>
+      </div>
+
+      <div class="popup-card decision">
+        <div class="popup-label">Agent Decision &amp; Code Component</div>
+        <div class="popup-text" id="decisionNote">—</div>
+        <div class="popup-text" id="componentNote" style="margin-top:5px; font-family:var(--mono); font-size:11px; color:#0f766e;">—</div>
+      </div>
+
+      <div class="popup-card optics">
+        <div class="popup-label">Live Engine Optical State</div>
+        <div class="kv-grid">
+          <div class="kv"><div class="k">Stage X / Y</div><div class="v" id="kvStage">—</div></div>
+          <div class="kv"><div class="k">Mag / HFW</div><div class="v" id="kvMag">—</div></div>
+          <div class="kv"><div class="k">Focus / WD</div><div class="v" id="kvFocus">—</div></div>
+          <div class="kv"><div class="k">Stig (X, Y)</div><div class="v" id="kvStig">—</div></div>
+          <div class="kv"><div class="k">Rot / Tilt</div><div class="v" id="kvGeom">—</div></div>
+          <div class="kv"><div class="k">Gun Trans / Det</div><div class="v" id="kvGun">—</div></div>
+          <div class="kv"><div class="k">Landing / Probe</div><div class="v" id="kvBeam">—</div></div>
+          <div class="kv"><div class="k">Tenengrad / Clip</div><div class="v" id="kvSharp">—</div></div>
+          <div class="kv"><div class="k">Charging / Alarm</div><div class="v" id="kvSafety">—</div></div>
+          <div class="kv"><div class="k">VLM / Conf</div><div class="v" id="kvVlm">—</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CENTER: Exact WebGL Detector Viewport -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span>Virtual SEM Detector Viewport (1024×768 WebGL)</span>
+      <span id="stepCounter" style="font-family:var(--mono);">0 / 0</span>
+    </div>
+    <div class="panel-body">
+      <div class="viewport-wrap">
+        <canvas id="semCanvas" width="1024" height="768"></canvas>
+        <div class="engine-status" id="engineStatus">Initializing Three.js WebGL Engine…</div>
+        <div class="hud-pill">
+          <span id="hudLeft">MAG —</span>
+          <span id="hudRight">SIM t = 0.00s · ACTION 0</span>
+        </div>
+      </div>
+
+      <div class="scrubber-row">
+        <button class="primary" id="btnPlay">▶ Play</button>
+        <button id="btnPrev">◀</button>
+        <button id="btnNext">▶</button>
+        <input type="range" id="scrubber" min="0" max="0" value="0">
+      </div>
+
+      <div class="speed-group">
+        <span style="font-size:11.5px; color:var(--muted); font-weight:600;">Playback:</span>
+        <button class="spd" data-ms="500">0.5×</button>
+        <button class="spd active" data-ms="220">1×</button>
+        <button class="spd" data-ms="90">2.5×</button>
+        <button class="spd" data-ms="25">Turbo</button>
+        <button id="btnCompact" class="active" title="Merge back-to-back set+acquire into single steps (still applies every set to WebGL)">Skip Stationary Pauses: ON</button>
+      </div>
+      <div class="speed-group">
+        <span style="font-size:11.5px; color:var(--muted); font-weight:600;">Window Filter:</span>
+        <button class="flt active" data-flt="raw">Raw WebGL</button>
+        <button class="flt" data-flt="contrast">Auto-Contrast</button>
+        <button class="flt" data-flt="heatmap">Patch Saliency (32×24)</button>
+        <button class="flt" data-flt="edges">Tenengrad Edges</button>
+        <button id="btnBbox" class="active">Output Box: ON</button>
+        <button id="btnRecenter" title="Snap back to agent's recorded stage & mag">Recenter</button>
+        <button id="btnAutoRecenter" class="active" title="Automatically recenter when Play is pressed">Auto-Recenter: ON</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT: Stage Trajectory + Exact Telemetry Payload -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span>Stage Trajectory &amp; Telemetry</span>
+      <span id="runMeta" style="font-family:var(--mono);">—</span>
+    </div>
+    <div class="panel-body">
+      <svg id="stageSvg" viewBox="0 0 320 240"></svg>
+      <div style="margin:9px 0 4px; font-size:11px; font-weight:700; text-transform:uppercase; color:var(--muted);">
+        Live Tenengrad Sharpness Curve
+      </div>
+      <svg id="sharpSvg" viewBox="0 0 320 64" style="width:100%; height:64px; display:block; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px;"></svg>
+      <div id="diagSummary" style="margin:8px 0 0; padding:7px 9px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px; font-family:var(--mono); font-size:11px; color:var(--text);">—</div>
+      <div style="margin:9px 0 5px; font-size:11px; font-weight:700; text-transform:uppercase; color:var(--muted);">
+        Recorded Telemetry Event (<code>trace.jsonl</code>)
+      </div>
+      <pre class="api-box" id="apiBox" style="max-height:165px;">{}</pre>
+    </div>
+  </div>
+</div>
+
+<!-- Execution Flow Graph Modal -->
+<div class="modal-backdrop" id="graphModal">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h2>UniversalSEMAgent Execution Flow Graph</h2>
+      <button id="btnCloseGraph">Close</button>
+    </div>
+    <div style="padding:14px;">
+      <svg id="flowSvg" viewBox="0 0 900 390" style="width:100%; height:auto; background:#f8fafc; border:1px solid #dce2ea; border-radius:8px;"></svg>
+    </div>
+  </div>
+</div>
+
+<iframe id="semFrame" src="standalone_sem.html?engine"></iframe>
+
+<script>
+const DEFAULT_RUNS = [{"name":"hunt-patch-etched","telemetry":{"challenge_id":"hunt-patch-etched","specimen":"metalens","brief":"Find the centre of a square on the metalens where both the film and the pillars are missing. Report stage X and Y in metres, within 3 \u00b5m of the centre. Keep the target in view, magnified and sharp.","task_kind":"defect_fabrication","answer":{"x":5.145871616381511e-06,"y":4.695082729033672e-05},"submission":{"correct":true,"reason":"correct","score":989.06,"attempts_left":0,"status":"solved"},"confidence":0.92,"alignment":{"actions":11,"gun_transmission":1.0,"ap_wobble_px":0.0,"sc_shift_px":0.0},"actions_used":19,"frames_acquired":7,"wall_elapsed_s":0.9146301249274984,"sim_elapsed_s":4.550000000000001,"touch_alarms":0,"llm_calls":0,"llm_cost_usd":0.0,"timing_breakdown":{"total_wall_s":0.915,"http_calls":53,"set_wall_s":0.016,"wait_wall_s":0.632,"img_wall_s":0.0,"other_http_wall_s":0.016,"llm_latency_s":0.0,"client_compute_s":0.25,"non_wait_wall_s":0.283,"server_time_used":1.078,"server_wall_used":1.078,"server_sim_used":5.958,"server_actions_used":19},"det_diagnostics":{"mode":"etched","side_px":444.6624486773014,"rect":0.9420863658418244,"rw":445.7349703746591,"rh":443.5899269799438,"gx":547.9111328125,"gy":528.6513671875,"answer_valid":true},"readouts_final":{"charging":false,"stageMeta":"Z limit \u2265 3.00 mm (touch alarm) \u00b7 eucentric \u00b7 charge drift 9.10 nm","hv":15000,"spot":2,"detector":"bse"},"configure":{"specimen":"metalens","seed32":53710185,"flaws":["patch_etched"],"dust":0.4820078248438914,"opts":{"patch_min":25,"patch_max":55,"cone_deg_min":3.5,"cone_deg_max":12.0},"defects":[{"id":"hunt-patch-etched","anchor":"patch_etched","at":[0.0,0.0,0.0],"size":35.0,"skip":[],"prims":[]}],"hidden":{"gunAligned":false,"A0":[0.2666381421964924,0.19943960377017175],"P0":[-0.1601329558748691,0.19611463478850172],"SC0":[-0.014458376476634971,0.15803005905413772]},"start":{"controls":{"stageX":0.00023653033583642653,"stageY":0.00028423184063618623,"rot":4.485734908885783,"tilt":0.5362675017443121,"srot":0.47238861913268837,"wd":0.009307485528514521,"focus":0.008800334996829333,"bsX":-1.361245062938613e-05,"bsY":1.0204406220406965e-05,"stigX":0.010711882065109049,"stigY":0.0371316548013392,"mag":750,"spot":6,"hv":8500,"dwell":1e-06,"brightness":8,"contrast":46,"detector":"etd","res":"1024x768","gtX":0.0,"gtY":0.0,"gsX":0.0,"gsY":0.0,"apX":0.0,"apY":0.0,"scX":0.0,"scY":0.0},"vacuum":"vac","beam":true,"sample":true},"lock":["autoBrightness","autoCB","autoContrast","autoFocus","autoLens","autoSource","autoStig","autoStigCentre","clearHistory","load","misalign","seed","specimen","unload"]},"seed32":53710185},"trace":[{"op":"set","action":1,"wall_s":0.004,"requested":{"rot":0.0,"srot":0.0,"tilt":0.0,"bsX":0.0,"bsY":0.0,"stigX":0.0,"stigY":0.0,"focus":0.009307485528514521,"mag":10000.0,"spot":2,"hv":15000,"detector":"bse","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0.0,"stageY":0.0},"applied":{"rot":0,"srot":0,"tilt":0,"bsX":0,"bsY":0,"stigX":0,"stigY":0,"focus":0.009307485528514521,"mag":10000,"spot":2,"hv":15000,"detector":"bse","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0,"stageY":0}},{"op":"set","action":2,"wall_s":0.032,"requested":{"gtX":-0.3,"apX":-0.55,"scX":-0.55},"applied":{"gtX":-0.3,"apX":-0.55,"scX":-0.55}},{"op":"set","action":3,"wall_s":0.057,"requested":{"gtX":0.3,"apX":0.55,"scX":0.55},"applied":{"gtX":0.3,"apX":0.55,"scX":0.55}},{"op":"set","action":4,"wall_s":0.078,"requested":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0.0,"apX":0.0,"scX":0.0},"applied":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0,"apX":0,"scX":0}},{"op":"set","action":5,"wall_s":0.102,"requested":{"gtY":0.3,"apY":0.55,"scY":0.55},"applied":{"gtY":0.3,"apY":0.55,"scY":0.55}},{"op":"set","action":6,"wall_s":0.121,"requested":{"gsX":-0.3,"apX":0.1612756952841596,"apY":-0.19700194599854048,"scX":0.01376940052820086,"scY":-0.15810685720234835,"gtY":0.0},"applied":{"gsX":-0.3,"apX":0.1612756952841596,"apY":-0.19700194599854048,"scX":0.01376940052820086,"scY":-0.15810685720234835,"gtY":0}},{"op":"set","action":7,"wall_s":0.122,"requested":{"gsX":0.3},"applied":{"gsX":0.3}},{"op":"set","action":8,"wall_s":0.123,"requested":{"gsY":-0.3,"gsX":0.0},"applied":{"gsY":-0.3,"gsX":0}},{"op":"set","action":9,"wall_s":0.124,"requested":{"gsY":0.3},"applied":{"gsY":0.3}},{"op":"set","action":10,"wall_s":0.125,"requested":{"gtX":-0.23538252758985262,"apX":0.1612756952841596,"scX":0.01376940052820086,"gtY":-0.04684312778381875,"apY":-0.19700194599854048,"scY":-0.15810685720234835,"gsX":-0.042181293416979335,"gsY":-0.1342124250248287,"mag":300.0},"applied":{"gtX":-0.23538252758985262,"apX":0.1612756952841596,"scX":0.01376940052820086,"gtY":-0.04684312778381875,"apY":-0.19700194599854048,"scY":-0.15810685720234835,"gsX":-0.042181293416979335,"gsY":-0.1342124250248287,"mag":300}},{"op":"acquire","frame":1,"wall_s":0.202,"sim_t":3.2,"mag":300.0,"pixel":4.134114583333333e-07,"stage":{"x":0,"y":0,"wd":0.009307485528514521,"tilt":0,"rot":0}},{"op":"set","action":11,"wall_s":0.234,"requested":{"brightness":8.27100022888533,"contrast":31.349386642435256},"applied":{"brightness":8.27100022888533,"contrast":31.349386642435256}},{"op":"set","action":12,"wall_s":0.256,"requested":{"res":"1024x768","dwell":8e-07,"mag":180.0},"applied":{"res":"1024x768","dwell":8e-07,"mag":180}},{"op":"acquire","frame":2,"wall_s":0.373,"sim_t":4.45,"mag":180.0,"pixel":6.890190972222222e-07,"stage":{"x":0,"y":0,"wd":0.009307485528514521,"tilt":0,"rot":0}},{"op":"set","action":13,"wall_s":0.459,"requested":{"stageX":5.8210673957473935e-06,"stageY":4.651506073642025e-05,"mag":1200.0,"res":"1024x768","dwell":8e-07},"applied":{"stageX":5.8210673957473935e-06,"stageY":4.651506073642025e-05,"mag":1200,"res":"1024x768","dwell":8e-07}},{"op":"set","action":14,"wall_s":0.46,"requested":{"res":"512x384","dwell":6e-07,"focus":0.00919748552851452},"applied":{"res":"512x384","dwell":6e-07,"focus":0.00919748552851452}},{"op":"acquire","frame":3,"wall_s":0.514,"sim_t":4.75,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":5.8210673957473935e-06,"y":4.651506073642025e-05,"wd":0.009307485528514521,"tilt":0,"rot":0}},{"op":"set","action":15,"wall_s":0.524,"requested":{"focus":0.009222485528514521},"applied":{"focus":0.009222485528514521}},{"op":"acquire","frame":4,"wall_s":0.572,"sim_t":5.05,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":5.8210673957473935e-06,"y":4.651506073642025e-05,"wd":0.009307485528514521,"tilt":0,"rot":0}},{"op":"set","action":16,"wall_s":0.577,"requested":{"focus":0.009247485528514522},"applied":{"focus":0.009247485528514522}},{"op":"acquire","frame":5,"wall_s":0.625,"sim_t":5.35,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":5.8210673957473935e-06,"y":4.651506073642025e-05,"wd":0.009307485528514521,"tilt":0,"rot":0}},{"op":"set","action":17,"wall_s":0.631,"requested":{"focus":0.009217098640178265},"applied":{"focus":0.009217098640178265}},{"op":"acquire","frame":6,"wall_s":0.676,"sim_t":5.65,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":5.8210673957473935e-06,"y":4.651506073642025e-05,"wd":0.009307485528514521,"tilt":0,"rot":0}},{"op":"set","action":18,"wall_s":0.684,"requested":{"res":"1024x768","dwell":8e-07},"applied":{"res":"1024x768","dwell":8e-07}},{"op":"acquire","frame":7,"wall_s":0.814,"sim_t":6.9,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":5.8210673957473935e-06,"y":4.651506073642025e-05,"wd":0.009307485528514521,"tilt":0,"rot":0}},{"op":"submit","action":19,"wall_s":0.886,"answer":{"x":5.145871616381511e-06,"y":4.695082729033672e-05},"reply":{"correct":true,"reason":"correct","score":989.06,"attempts_left":0,"status":"solved"}}]},{"name":"hunt-patch-unetched","telemetry":{"challenge_id":"hunt-patch-unetched","specimen":"metalens","brief":"Measure the side length of the unetched square on the metalens in metres. Look for a flat film with no pillars. Maximum relative error is 3%.","task_kind":"defect_fabrication","answer":{"value":3.489658081693783e-05},"submission":{"correct":true,"reason":"correct","score":949.24,"attempts_left":0,"status":"solved"},"confidence":0.92,"alignment":{"actions":11,"gun_transmission":1.0,"ap_wobble_px":0.0,"sc_shift_px":0.0},"actions_used":30,"frames_acquired":16,"wall_elapsed_s":1.315994375036098,"sim_elapsed_s":7.449999999999999,"touch_alarms":0,"llm_calls":0,"llm_cost_usd":0.0,"timing_breakdown":{"total_wall_s":1.316,"http_calls":91,"set_wall_s":0.029,"wait_wall_s":1.018,"img_wall_s":0.0,"other_http_wall_s":0.018,"llm_latency_s":0.0,"client_compute_s":0.251,"non_wait_wall_s":0.298,"server_time_used":1.436,"server_wall_used":1.436,"server_sim_used":8.889,"server_actions_used":30},"det_diagnostics":{"mode":"unetched","side_px":337.6450276208914,"rect":0.9862485032697799,"rw":338.1327405385125,"rh":337.15731470327034,"gx":4668.1982421875,"gy":4375.2939453125,"answer_valid":true},"readouts_final":{"charging":false,"stageMeta":"Z limit \u2265 3.00 mm (touch alarm) \u00b7 eucentric \u00b7 charge drift 14.8 nm","hv":4000,"spot":2,"detector":"etd"},"configure":{"specimen":"metalens","seed32":614361100,"flaws":["patch_unetched"],"dust":0.4525458097140843,"opts":{"patch_min":25,"patch_max":55,"cone_deg_min":3.5,"cone_deg_max":12.0},"defects":[{"id":"hunt-patch-unetched","anchor":"patch_unetched","at":[0.0,0.0,0.0],"size":35.0,"skip":[],"prims":[]}],"hidden":{"gunAligned":false,"A0":[-0.29559566454980535,-0.15098550288860382],"P0":[0.16047236269050213,0.050939072565917655],"SC0":[0.29687943351342766,-0.11345450942613981]},"start":{"controls":{"stageX":-0.0003517760335169067,"stageY":8.437855614264521e-05,"rot":4.777741209842344,"tilt":0.510526742179684,"srot":1.1272076665568458,"wd":0.0110149402923533,"focus":0.011470224961327012,"bsX":1.1939354060306258e-05,"bsY":-1.650875251794639e-05,"stigX":0.03842639844824533,"stigY":-0.014897005718826135,"mag":870,"spot":6,"hv":10000,"dwell":1.5e-06,"brightness":4,"contrast":66,"detector":"bse","res":"1024x768","gtX":0.0,"gtY":0.0,"gsX":0.0,"gsY":0.0,"apX":0.0,"apY":0.0,"scX":0.0,"scY":0.0},"vacuum":"vac","beam":true,"sample":true},"lock":["autoBrightness","autoCB","autoContrast","autoFocus","autoLens","autoSource","autoStig","autoStigCentre","clearHistory","load","misalign","seed","specimen","unload"]},"seed32":614361100},"trace":[{"op":"set","action":1,"wall_s":0.004,"requested":{"rot":0.0,"srot":0.0,"tilt":0.0,"bsX":0.0,"bsY":0.0,"stigX":0.0,"stigY":0.0,"focus":0.0110149402923533,"mag":10000.0,"spot":2,"hv":4000,"detector":"etd","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0.0,"stageY":0.0},"applied":{"rot":0,"srot":0,"tilt":0,"bsX":0,"bsY":0,"stigX":0,"stigY":0,"focus":0.0110149402923533,"mag":10000,"spot":2,"hv":4000,"detector":"etd","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0,"stageY":0}},{"op":"set","action":2,"wall_s":0.03,"requested":{"gtX":-0.3,"apX":-0.55,"scX":-0.55},"applied":{"gtX":-0.3,"apX":-0.55,"scX":-0.55}},{"op":"set","action":3,"wall_s":0.05,"requested":{"gtX":0.3,"apX":0.55,"scX":0.55},"applied":{"gtX":0.3,"apX":0.55,"scX":0.55}},{"op":"set","action":4,"wall_s":0.07,"requested":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0.0,"apX":0.0,"scX":0.0},"applied":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0,"apX":0,"scX":0}},{"op":"set","action":5,"wall_s":0.088,"requested":{"gtY":0.3,"apY":0.55,"scY":0.55},"applied":{"gtY":0.3,"apY":0.55,"scY":0.55}},{"op":"set","action":6,"wall_s":0.113,"requested":{"gsX":-0.3,"apX":-0.16031423339975226,"apY":-0.050687512180333946,"scX":-0.29642615596185495,"scY":0.11395290863725172,"gtY":0.0},"applied":{"gsX":-0.3,"apX":-0.16031423339975226,"apY":-0.050687512180333946,"scX":-0.29642615596185495,"scY":0.11395290863725172,"gtY":0}},{"op":"set","action":7,"wall_s":0.116,"requested":{"gsX":0.3},"applied":{"gsX":0.3}},{"op":"set","action":8,"wall_s":0.116,"requested":{"gsY":-0.3,"gsX":0.0},"applied":{"gsY":-0.3,"gsX":0}},{"op":"set","action":9,"wall_s":0.117,"requested":{"gsY":0.3},"applied":{"gsY":0.3}},{"op":"set","action":10,"wall_s":0.118,"requested":{"gtX":-0.15935531627446056,"apX":-0.16031423339975226,"scX":-0.29642615596185495,"gtY":0.03222639954390201,"apY":-0.050687512180333946,"scY":0.11395290863725172,"gsX":0.20667855361265552,"gsY":0.09793624267523962,"mag":300.0},"applied":{"gtX":-0.15935531627446056,"apX":-0.16031423339975226,"scX":-0.29642615596185495,"gtY":0.03222639954390201,"apY":-0.050687512180333946,"scY":0.11395290863725172,"gsX":0.20667855361265552,"gsY":0.09793624267523962,"mag":300}},{"op":"acquire","frame":1,"wall_s":0.185,"sim_t":9.35,"mag":300.0,"pixel":4.134114583333333e-07,"stage":{"x":0,"y":0,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":11,"wall_s":0.199,"requested":{"brightness":15.794003204394597,"contrast":42.29800869764249},"applied":{"brightness":15.794003204394597,"contrast":42.29800869764249}},{"op":"set","action":12,"wall_s":0.219,"requested":{"res":"1024x768","dwell":8e-07,"mag":180.0},"applied":{"res":"1024x768","dwell":8e-07,"mag":180}},{"op":"acquire","frame":2,"wall_s":0.339,"sim_t":10.6,"mag":180.0,"pixel":6.890190972222222e-07,"stage":{"x":0,"y":0,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":13,"wall_s":0.428,"requested":{"stageX":-5.89111328125e-05,"stageY":2.1704101562499998e-05,"mag":1200.0,"res":"1024x768","dwell":1.2e-06},"applied":{"stageX":-5.89111328125e-05,"stageY":2.1704101562499998e-05,"mag":1200,"res":"1024x768","dwell":1.2e-06}},{"op":"set","action":14,"wall_s":0.429,"requested":{"dwell":5e-07,"reduced":true,"rsize":50,"stigX":-0.8,"focus":0.0109299402923533},"applied":{"dwell":5e-07,"reduced":true,"rsize":50,"stigX":-0.8,"focus":0.0109299402923533}},{"op":"acquire","frame":3,"wall_s":0.481,"sim_t":10.9,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":15,"wall_s":0.485,"requested":{"stigX":-0.4},"applied":{"stigX":-0.4}},{"op":"acquire","frame":4,"wall_s":0.526,"sim_t":11.2,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":16,"wall_s":0.53,"requested":{"stigX":0.0},"applied":{"stigX":0}},{"op":"acquire","frame":5,"wall_s":0.57,"sim_t":11.5,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":17,"wall_s":0.574,"requested":{"stigX":0.4},"applied":{"stigX":0.4}},{"op":"acquire","frame":6,"wall_s":0.62,"sim_t":11.8,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":18,"wall_s":0.624,"requested":{"stigX":0.8},"applied":{"stigX":0.8}},{"op":"acquire","frame":7,"wall_s":0.67,"sim_t":12.1,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":19,"wall_s":0.675,"requested":{"stigY":-0.8,"stigX":0.013762076184404667},"applied":{"stigY":-0.8,"stigX":0.013762076184404667}},{"op":"acquire","frame":8,"wall_s":0.719,"sim_t":12.4,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":20,"wall_s":0.725,"requested":{"stigY":-0.4},"applied":{"stigY":-0.4}},{"op":"acquire","frame":9,"wall_s":0.773,"sim_t":12.7,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":21,"wall_s":0.779,"requested":{"stigY":0.0},"applied":{"stigY":0}},{"op":"acquire","frame":10,"wall_s":0.829,"sim_t":13.0,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":22,"wall_s":0.835,"requested":{"stigY":0.4},"applied":{"stigY":0.4}},{"op":"acquire","frame":11,"wall_s":0.88,"sim_t":13.3,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":23,"wall_s":0.885,"requested":{"stigY":0.8},"applied":{"stigY":0.8}},{"op":"acquire","frame":12,"wall_s":0.929,"sim_t":13.6,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":24,"wall_s":0.934,"requested":{"focus":0.0109049402923533,"stigY":0.07767443141941065},"applied":{"focus":0.0109049402923533,"stigY":0.07767443141941065}},{"op":"acquire","frame":13,"wall_s":0.977,"sim_t":13.9,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":25,"wall_s":0.983,"requested":{"focus":0.0109299402923533},"applied":{"focus":0.0109299402923533}},{"op":"acquire","frame":14,"wall_s":1.027,"sim_t":14.2,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":26,"wall_s":1.034,"requested":{"focus":0.010954940292353301},"applied":{"focus":0.010954940292353301}},{"op":"acquire","frame":15,"wall_s":1.081,"sim_t":14.5,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"set","action":27,"wall_s":1.088,"requested":{"focus":0.010920440273102967},"applied":{"focus":0.010920440273102967}},{"op":"set","action":28,"wall_s":1.089,"requested":{"reduced":false},"applied":{"reduced":false}},{"op":"set","action":29,"wall_s":1.09,"requested":{"dwell":1.2e-06},"applied":{"dwell":1.2e-06}},{"op":"acquire","frame":16,"wall_s":1.228,"sim_t":15.95,"mag":1200.0,"pixel":1.0335286458333332e-07,"stage":{"x":-5.89111328125e-05,"y":2.1704101562499998e-05,"wd":0.0110149402923533,"tilt":0,"rot":0}},{"op":"submit","action":30,"wall_s":1.293,"answer":{"value":3.489658081693783e-05},"reply":{"correct":true,"reason":"correct","score":949.24,"attempts_left":0,"status":"solved"}}]},{"name":"hunt-track-short","telemetry":{"challenge_id":"hunt-track-short","specimen":"asic","brief":"Find the centre of a metal particle that connects two neighbouring wires on the third metal layer (M3). Look in the stepped window on the chip. Report stage X and Y in metres, within 0.6 \u00b5m of the centre. Keep the target in view, magnified and sharp.","task_kind":"defect_particle","answer":{"x":-0.0004328570825710871,"y":0.00024579739816566707},"submission":{"correct":true,"reason":"correct","score":983.84,"attempts_left":0,"status":"solved"},"confidence":0.92,"alignment":{"actions":11,"gun_transmission":1.0,"ap_wobble_px":0.0,"sc_shift_px":0.0},"actions_used":63,"frames_acquired":47,"wall_elapsed_s":4.9466472920030355,"sim_elapsed_s":33.7,"touch_alarms":0,"llm_calls":0,"llm_cost_usd":0.0,"timing_breakdown":{"total_wall_s":4.947,"http_calls":217,"set_wall_s":0.065,"wait_wall_s":3.888,"img_wall_s":0.0,"other_http_wall_s":0.016,"llm_latency_s":0.0,"client_compute_s":0.978,"non_wait_wall_s":1.059,"server_time_used":4.934,"server_wall_used":4.934,"server_sim_used":33.226,"server_actions_used":63},"det_diagnostics":{"mode":"m3_short","score":750.115966796875,"answer_valid":true},"readouts_final":{"charging":false,"stageMeta":"Z limit \u2265 3.00 mm (touch alarm) \u00b7 eucentric \u00b7 charge drift 15.0 nm","hv":4000,"spot":2,"detector":"etd"},"configure":{"specimen":"asic","seed32":1116735497,"flaws":["track_short"],"dust":0.3522818059179875,"opts":{"crack_w_min":0.26,"crack_w_max":0.65,"short_d_min":1.0,"short_d_max":2.4},"defects":[{"id":"hunt-track-short","anchor":"track_short","at":[0.0,0.0,0.0],"size":1.6,"skip":[],"prims":[]}],"hidden":{"gunAligned":false,"A0":[0.4568251088888556,-0.17059595508659336],"P0":[-0.06255762412481902,0.24552093180186974],"SC0":[0.20211109172551758,0.13886896892232659]},"start":{"controls":{"stageX":0.00018472991582535293,"stageY":0.00037212999950557034,"rot":0.5115755696997359,"tilt":0.4165474095633242,"srot":-0.5499830376346606,"wd":0.00967547856173444,"focus":0.010169336948006815,"bsX":1.3909971774000504e-05,"bsY":1.1582843622084962e-05,"stigX":-0.019341491602489748,"stigY":-0.026072446152073186,"mag":950,"spot":5,"hv":10000,"dwell":3e-07,"brightness":3,"contrast":50,"detector":"bse","res":"512x384","gtX":0.0,"gtY":0.0,"gsX":0.0,"gsY":0.0,"apX":0.0,"apY":0.0,"scX":0.0,"scY":0.0},"vacuum":"vac","beam":true,"sample":true},"lock":["autoBrightness","autoCB","autoContrast","autoFocus","autoLens","autoSource","autoStig","autoStigCentre","clearHistory","load","misalign","seed","specimen","unload"]},"seed32":1116735497},"trace":[{"op":"set","action":1,"wall_s":0.004,"requested":{"rot":0.0,"srot":0.0,"tilt":0.0,"bsX":0.0,"bsY":0.0,"stigX":0.0,"stigY":0.0,"focus":0.00967547856173444,"mag":10000.0,"spot":2,"hv":4000,"detector":"etd","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0.0,"stageY":0.0},"applied":{"rot":0,"srot":0,"tilt":0,"bsX":0,"bsY":0,"stigX":0,"stigY":0,"focus":0.00967547856173444,"mag":10000,"spot":2,"hv":4000,"detector":"etd","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0,"stageY":0}},{"op":"set","action":2,"wall_s":0.028,"requested":{"gtX":-0.3,"apX":-0.55,"scX":-0.55},"applied":{"gtX":-0.3,"apX":-0.55,"scX":-0.55}},{"op":"set","action":3,"wall_s":0.05,"requested":{"gtX":0.3,"apX":0.55,"scX":0.55},"applied":{"gtX":0.3,"apX":0.55,"scX":0.55}},{"op":"set","action":4,"wall_s":0.069,"requested":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0.0,"apX":0.0,"scX":0.0},"applied":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0,"apX":0,"scX":0}},{"op":"set","action":5,"wall_s":0.093,"requested":{"gtY":0.3,"apY":0.55,"scY":0.55},"applied":{"gtY":0.3,"apY":0.55,"scY":0.55}},{"op":"set","action":6,"wall_s":0.112,"requested":{"gsX":-0.3,"apX":0.06204607234962011,"apY":-0.2451066020423887,"scX":-0.20163447251114416,"scY":-0.13872849414986646,"gtY":0.0},"applied":{"gsX":-0.3,"apX":0.06204607234962011,"apY":-0.2451066020423887,"scX":-0.20163447251114416,"scY":-0.13872849414986646,"gtY":0}},{"op":"set","action":7,"wall_s":0.113,"requested":{"gsX":0.3},"applied":{"gsX":0.3}},{"op":"set","action":8,"wall_s":0.114,"requested":{"gsY":-0.3,"gsX":0.0},"applied":{"gsY":-0.3,"gsX":0}},{"op":"set","action":9,"wall_s":0.115,"requested":{"gsY":0.3},"applied":{"gsY":0.3}},{"op":"set","action":10,"wall_s":0.115,"requested":{"gtX":0.04861282268519334,"apX":0.06204607234962011,"scX":-0.20163447251114416,"gtY":0.20572372760454552,"apY":-0.2451066020423887,"scY":-0.13872849414986646,"gsX":0.06272580165715562,"gsY":0.20439111789800418,"mag":300.0},"applied":{"gtX":0.04861282268519334,"apX":0.06204607234962011,"scX":-0.20163447251114416,"gtY":0.20572372760454552,"apY":-0.2451066020423887,"scY":-0.13872849414986646,"gsX":0.06272580165715562,"gsY":0.20439111789800418,"mag":300}},{"op":"acquire","frame":1,"wall_s":0.18,"sim_t":17.1,"mag":300.0,"pixel":4.134114583333333e-07,"stage":{"x":0,"y":0,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":11,"wall_s":0.193,"requested":{"brightness":17.676585030899517,"contrast":45.93075392051792},"applied":{"brightness":17.676585030899517,"contrast":45.93075392051792}},{"op":"set","action":12,"wall_s":0.21,"requested":{"res":"1024x768","dwell":6e-07,"mag":100.0},"applied":{"res":"1024x768","dwell":6e-07,"mag":100}},{"op":"acquire","frame":2,"wall_s":0.328,"sim_t":18.2,"mag":100.0,"pixel":1.2402343749999999e-06,"stage":{"x":0,"y":0,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":13,"wall_s":0.366,"requested":{"dwell":8e-07,"mag":250.0,"stageX":-0.0003764111328125,"stageY":5.5190429687499996e-05},"applied":{"dwell":8e-07,"mag":250,"stageX":-0.0003764111328125,"stageY":5.5190429687499996e-05}},{"op":"acquire","frame":3,"wall_s":0.492,"sim_t":19.45,"mag":250.0,"pixel":4.9609375e-07,"stage":{"x":-0.0003764111328125,"y":5.5190429687499996e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":14,"wall_s":0.531,"requested":{"mag":2000.0,"stageX":-0.0004195712890625,"stageY":5.519042968750001e-05},"applied":{"mag":2000,"stageX":-0.0004195712890625,"stageY":5.519042968750001e-05}},{"op":"set","action":15,"wall_s":0.532,"requested":{"res":"512x384","focus":0.00955047856173444},"applied":{"res":"512x384","focus":0.009550478561734438}},{"op":"acquire","frame":4,"wall_s":0.589,"sim_t":19.8,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":5.519042968750001e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":16,"wall_s":0.594,"requested":{"focus":0.00959047856173444},"applied":{"focus":0.00959047856173444}},{"op":"acquire","frame":5,"wall_s":0.643,"sim_t":20.15,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":5.519042968750001e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":17,"wall_s":0.65,"requested":{"focus":0.00963047856173444},"applied":{"focus":0.00963047856173444}},{"op":"acquire","frame":6,"wall_s":0.697,"sim_t":20.5,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":5.519042968750001e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":18,"wall_s":0.703,"requested":{"focus":0.00951047856173444},"applied":{"focus":0.00951047856173444}},{"op":"acquire","frame":7,"wall_s":0.752,"sim_t":20.85,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":5.519042968750001e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":19,"wall_s":0.759,"requested":{"focus":0.009560966590284959},"applied":{"focus":0.009560966590284959}},{"op":"acquire","frame":8,"wall_s":0.804,"sim_t":21.2,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":5.519042968750001e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":20,"wall_s":0.811,"requested":{"focus":0.00955047856173444},"applied":{"focus":0.009550478561734438}},{"op":"set","action":21,"wall_s":0.812,"requested":{"res":"1024x768","stageY":-0.00014923046874999998},"applied":{"res":"1024x768","stageY":-0.00014923046874999998}},{"op":"acquire","frame":9,"wall_s":0.94,"sim_t":22.45,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":-0.00014923046874999998,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":22,"wall_s":0.969,"requested":{"stageY":-0.00011516031901041664},"applied":{"stageY":-0.00011516031901041664}},{"op":"acquire","frame":10,"wall_s":1.095,"sim_t":23.7,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":-0.00011516031901041664,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":23,"wall_s":1.124,"requested":{"stageY":-8.109016927083331e-05},"applied":{"stageY":-8.109016927083331e-05}},{"op":"acquire","frame":11,"wall_s":1.268,"sim_t":24.95,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":-8.109016927083331e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":24,"wall_s":1.304,"requested":{"stageY":-4.702001953124998e-05},"applied":{"stageY":-4.702001953124998e-05}},{"op":"acquire","frame":12,"wall_s":1.43,"sim_t":26.2,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":-4.702001953124998e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":25,"wall_s":1.464,"requested":{"stageY":-1.2949869791666643e-05},"applied":{"stageY":-1.2949869791666643e-05}},{"op":"acquire","frame":13,"wall_s":1.598,"sim_t":27.45,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":-1.2949869791666643e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":26,"wall_s":1.629,"requested":{"stageY":2.1120279947916697e-05},"applied":{"stageY":2.1120279947916697e-05}},{"op":"acquire","frame":14,"wall_s":1.752,"sim_t":28.7,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":2.1120279947916697e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":27,"wall_s":1.782,"requested":{"stageY":5.519042968750001e-05},"applied":{"stageY":5.519042968750001e-05}},{"op":"acquire","frame":15,"wall_s":1.907,"sim_t":29.95,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":5.519042968750001e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":28,"wall_s":1.936,"requested":{"stageY":8.926057942708335e-05},"applied":{"stageY":8.926057942708335e-05}},{"op":"acquire","frame":16,"wall_s":2.064,"sim_t":31.2,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":8.926057942708335e-05,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":29,"wall_s":2.098,"requested":{"stageY":0.0001233307291666667},"applied":{"stageY":0.0001233307291666667}},{"op":"acquire","frame":17,"wall_s":2.231,"sim_t":32.45,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":0.0001233307291666667,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":30,"wall_s":2.258,"requested":{"stageY":0.00015740087890625003},"applied":{"stageY":0.00015740087890625003}},{"op":"acquire","frame":18,"wall_s":2.387,"sim_t":33.7,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":0.00015740087890625003,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":31,"wall_s":2.418,"requested":{"stageY":0.00019147102864583337},"applied":{"stageY":0.00019147102864583337}},{"op":"acquire","frame":19,"wall_s":2.547,"sim_t":34.95,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":0.00019147102864583337,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":32,"wall_s":2.578,"requested":{"stageY":0.0002255411783854167},"applied":{"stageY":0.0002255411783854167}},{"op":"acquire","frame":20,"wall_s":2.706,"sim_t":36.2,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":0.0002255411783854167,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":33,"wall_s":2.738,"requested":{"stageY":0.00025961132812499997},"applied":{"stageY":0.00025961132812499997}},{"op":"acquire","frame":21,"wall_s":2.865,"sim_t":37.45,"mag":2000.0,"pixel":6.201171875e-08,"stage":{"x":-0.0004195712890625,"y":0.00025961132812499997,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":34,"wall_s":3.095,"requested":{"stageX":-0.0004328079786150659,"stageY":0.0002457734950007193,"mag":4500.0,"res":"1024x768","dwell":1.2e-06},"applied":{"stageX":-0.0004328079786150659,"stageY":0.0002457734950007193,"mag":4500,"res":"1024x768","dwell":1.2e-06}},{"op":"acquire","frame":22,"wall_s":3.231,"sim_t":38.9,"mag":4500.0,"pixel":2.7560763888888887e-08,"stage":{"x":-0.0004328079786150659,"y":0.0002457734950007193,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":35,"wall_s":3.261,"requested":{"stageX":-0.00043285862768610665,"stageY":0.0002458708024455596},"applied":{"stageX":-0.00043285862768610665,"stageY":0.0002458708024455596}},{"op":"set","action":36,"wall_s":3.262,"requested":{"res":"512x384","dwell":1e-06,"stigX":-0.8,"mag":6000.0,"focus":0.00959047856173444},"applied":{"res":"512x384","dwell":1e-06,"stigX":-0.8,"mag":6000,"focus":0.00959047856173444}},{"op":"acquire","frame":23,"wall_s":3.318,"sim_t":39.3,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":37,"wall_s":3.324,"requested":{"stigX":-0.4},"applied":{"stigX":-0.4}},{"op":"acquire","frame":24,"wall_s":3.378,"sim_t":39.7,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":38,"wall_s":3.384,"requested":{"stigX":0.0},"applied":{"stigX":0}},{"op":"acquire","frame":25,"wall_s":3.435,"sim_t":40.1,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":39,"wall_s":3.439,"requested":{"stigX":0.4},"applied":{"stigX":0.4}},{"op":"acquire","frame":26,"wall_s":3.495,"sim_t":40.5,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":40,"wall_s":3.499,"requested":{"stigX":0.8},"applied":{"stigX":0.8}},{"op":"acquire","frame":27,"wall_s":3.549,"sim_t":40.9,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":41,"wall_s":3.554,"requested":{"stigY":-0.8,"stigX":-0.41684821177330084},"applied":{"stigY":-0.8,"stigX":-0.41684821177330084}},{"op":"acquire","frame":28,"wall_s":3.605,"sim_t":41.3,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":42,"wall_s":3.61,"requested":{"stigY":-0.4},"applied":{"stigY":-0.4}},{"op":"acquire","frame":29,"wall_s":3.664,"sim_t":41.7,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":43,"wall_s":3.67,"requested":{"stigY":0.0},"applied":{"stigY":0}},{"op":"acquire","frame":30,"wall_s":3.729,"sim_t":42.1,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":44,"wall_s":3.734,"requested":{"stigY":0.4},"applied":{"stigY":0.4}},{"op":"acquire","frame":31,"wall_s":3.789,"sim_t":42.5,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":45,"wall_s":3.794,"requested":{"stigY":0.8},"applied":{"stigY":0.8}},{"op":"acquire","frame":32,"wall_s":3.842,"sim_t":42.9,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":46,"wall_s":3.847,"requested":{"focus":0.009565478561734439,"stigY":0.09597993522111486},"applied":{"focus":0.009565478561734439,"stigY":0.09597993522111486}},{"op":"acquire","frame":33,"wall_s":3.896,"sim_t":43.3,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":47,"wall_s":3.901,"requested":{"focus":0.00959047856173444},"applied":{"focus":0.00959047856173444}},{"op":"acquire","frame":34,"wall_s":3.95,"sim_t":43.7,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":48,"wall_s":3.955,"requested":{"focus":0.00961547856173444},"applied":{"focus":0.00961547856173444}},{"op":"acquire","frame":35,"wall_s":4.007,"sim_t":44.1,"mag":6000.0,"pixel":2.067057291666667e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":49,"wall_s":4.011,"requested":{"focus":0.009586803772553802},"applied":{"focus":0.009586803772553802}},{"op":"set","action":50,"wall_s":4.013,"requested":{"stigX":-0.5368482117733009,"mag":12000.0},"applied":{"stigX":-0.5368482117733009,"mag":12000}},{"op":"acquire","frame":36,"wall_s":4.064,"sim_t":44.5,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":51,"wall_s":4.069,"requested":{"stigX":-0.41684821177330084},"applied":{"stigX":-0.41684821177330084}},{"op":"acquire","frame":37,"wall_s":4.121,"sim_t":44.9,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":52,"wall_s":4.126,"requested":{"stigX":-0.29684821177330084},"applied":{"stigX":-0.29684821177330084}},{"op":"acquire","frame":38,"wall_s":4.179,"sim_t":45.3,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":53,"wall_s":4.184,"requested":{"stigY":-0.02402006477888513,"stigX":-0.43602082633347783},"applied":{"stigY":-0.02402006477888513,"stigX":-0.43602082633347783}},{"op":"acquire","frame":39,"wall_s":4.238,"sim_t":45.7,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":54,"wall_s":4.242,"requested":{"stigY":0.09597993522111486},"applied":{"stigY":0.09597993522111486}},{"op":"acquire","frame":40,"wall_s":4.298,"sim_t":46.1,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":55,"wall_s":4.302,"requested":{"stigY":0.21597993522111486},"applied":{"stigY":0.21597993522111486}},{"op":"acquire","frame":41,"wall_s":4.358,"sim_t":46.5,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":56,"wall_s":4.363,"requested":{"stigY":0.33597993522111486},"applied":{"stigY":0.33597993522111486}},{"op":"acquire","frame":42,"wall_s":4.418,"sim_t":46.9,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":57,"wall_s":4.425,"requested":{"focus":0.009580803772553801,"stigY":0.16916323165714203},"applied":{"focus":0.009580803772553801,"stigY":0.16916323165714203}},{"op":"acquire","frame":43,"wall_s":4.481,"sim_t":47.3,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":58,"wall_s":4.486,"requested":{"focus":0.009586803772553802},"applied":{"focus":0.009586803772553802}},{"op":"acquire","frame":44,"wall_s":4.541,"sim_t":47.7,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":59,"wall_s":4.547,"requested":{"focus":0.009592803772553803},"applied":{"focus":0.009592803772553803}},{"op":"acquire","frame":45,"wall_s":4.597,"sim_t":48.1,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":60,"wall_s":4.601,"requested":{"focus":0.0095748037725538},"applied":{"focus":0.0095748037725538}},{"op":"acquire","frame":46,"wall_s":4.658,"sim_t":48.5,"mag":12000.0,"pixel":1.0335286458333334e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"set","action":61,"wall_s":4.664,"requested":{"focus":0.00958064226263727},"applied":{"focus":0.00958064226263727}},{"op":"set","action":62,"wall_s":4.665,"requested":{"res":"1024x768","dwell":1.2e-06,"mag":4500.0},"applied":{"res":"1024x768","dwell":1.2e-06,"mag":4500}},{"op":"acquire","frame":47,"wall_s":4.797,"sim_t":49.95,"mag":4500.0,"pixel":2.7560763888888887e-08,"stage":{"x":-0.00043285862768610665,"y":0.0002458708024455596,"wd":0.00967547856173444,"tilt":0,"rot":0}},{"op":"submit","action":63,"wall_s":4.863,"answer":{"x":-0.0004328570825710871,"y":0.00024579739816566707},"reply":{"correct":true,"reason":"correct","score":983.84,"attempts_left":0,"status":"solved"}}]},{"name":"hunt-gap-particle","telemetry":{"challenge_id":"hunt-gap-particle","specimen":"soimems","brief":"Find the centre of a particle smaller than 1 \u00b5m in a gap between the fingers of the MEMS sensor. Report stage X and Y in metres, within 0.45 \u00b5m of the centre. Keep the target in view, magnified and sharp.","task_kind":"defect_particle","answer":{"x":-0.00013233564147127272,"y":-3.081962949394783e-05},"submission":{"correct":true,"reason":"correct","score":961.59,"attempts_left":0,"status":"solved"},"confidence":0.92,"alignment":{"actions":11,"gun_transmission":1.0,"ap_wobble_px":0.0,"sc_shift_px":0.0},"actions_used":69,"frames_acquired":49,"wall_elapsed_s":4.283415791927837,"sim_elapsed_s":25.75,"touch_alarms":0,"llm_calls":0,"llm_cost_usd":0.0,"timing_breakdown":{"total_wall_s":4.283,"http_calls":229,"set_wall_s":0.082,"wait_wall_s":3.257,"img_wall_s":0.0,"other_http_wall_s":0.017,"llm_latency_s":0.0,"client_compute_s":0.929,"non_wait_wall_s":1.027,"server_time_used":4.344,"server_wall_used":4.344,"server_sim_used":26.417,"server_actions_used":69},"det_diagnostics":{"score":744.5265931950904,"eq_d_um":0.6788617237934277,"otsu_t":107.0,"g_rmad":0.023428028212487698,"answer_valid":true},"readouts_final":{"charging":false,"stageMeta":"Z limit \u2265 3.00 mm (touch alarm) \u00b7 eucentric","hv":4000,"spot":3,"detector":"etd"},"configure":{"specimen":"soimems","seed32":896984998,"flaws":["gap_particle"],"dust":0.3172183351030901,"opts":{"crack_w_min":0.45,"crack_w_max":1.6,"gap_particle_d_min":0.28,"gap_particle_d_max":0.75},"defects":[{"id":"hunt-gap-particle","anchor":"gap_particle","at":[0.0,0.0,0.0],"size":0.5,"skip":[],"prims":[]}],"hidden":{"gunAligned":false,"A0":[-0.28160127875540525,0.35588063296657646],"P0":[-0.11644362627333459,0.2473837810470101],"SC0":[0.21378434082424425,0.028691852348024228]},"start":{"controls":{"stageX":-0.0001887448018345325,"stageY":0.00030271213480098066,"rot":0.4107045521598152,"tilt":0.4632383913778512,"srot":-1.5212610663150332,"wd":0.009217000823116061,"focus":0.008485288609464006,"bsX":-9.350111609070403e-06,"bsY":-1.0110102995677445e-05,"stigX":0.04176918962067168,"stigY":0.026076206649888384,"mag":840,"spot":8,"hv":4000,"dwell":3e-07,"brightness":1,"contrast":47,"detector":"bse","res":"1024x768","gtX":0.0,"gtY":0.0,"gsX":0.0,"gsY":0.0,"apX":0.0,"apY":0.0,"scX":0.0,"scY":0.0},"vacuum":"vac","beam":true,"sample":true},"lock":["autoBrightness","autoCB","autoContrast","autoFocus","autoLens","autoSource","autoStig","autoStigCentre","clearHistory","load","misalign","seed","specimen","unload"]},"seed32":896984998},"trace":[{"op":"set","action":1,"wall_s":0.004,"requested":{"rot":0.0,"srot":0.0,"tilt":0.0,"bsX":0.0,"bsY":0.0,"stigX":0.0,"stigY":0.0,"focus":0.009217000823116061,"mag":10000.0,"spot":3,"hv":4000,"detector":"etd","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0.0,"stageY":0.0},"applied":{"rot":0,"srot":0,"tilt":0,"bsX":0,"bsY":0,"stigX":0,"stigY":0,"focus":0.009217000823116061,"mag":10000,"spot":3,"hv":4000,"detector":"etd","res":"512x384","dwell":4e-07,"reduced":false,"fastMove":false,"stageX":0,"stageY":0}},{"op":"set","action":2,"wall_s":0.029,"requested":{"gtX":-0.3,"apX":-0.55,"scX":-0.55},"applied":{"gtX":-0.3,"apX":-0.55,"scX":-0.55}},{"op":"set","action":3,"wall_s":0.051,"requested":{"gtX":0.3,"apX":0.55,"scX":0.55},"applied":{"gtX":0.3,"apX":0.55,"scX":0.55}},{"op":"set","action":4,"wall_s":0.072,"requested":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0.0,"apX":0.0,"scX":0.0},"applied":{"gtY":-0.3,"apY":-0.55,"scY":-0.55,"gtX":0,"apX":0,"scX":0}},{"op":"set","action":5,"wall_s":0.091,"requested":{"gtY":0.3,"apY":0.55,"scY":0.55},"applied":{"gtY":0.3,"apY":0.55,"scY":0.55}},{"op":"set","action":6,"wall_s":0.113,"requested":{"gsX":-0.3,"apX":0.11668527099788004,"apY":-0.24755942873250023,"scX":-0.21356187290969902,"scY":-0.028352511168268514,"gtY":0.0},"applied":{"gsX":-0.3,"apX":0.11668527099788004,"apY":-0.24755942873250023,"scX":-0.21356187290969902,"scY":-0.028352511168268514,"gtY":0}},{"op":"set","action":7,"wall_s":0.114,"requested":{"gsX":0.3},"applied":{"gsX":0.3}},{"op":"set","action":8,"wall_s":0.116,"requested":{"gsY":-0.3,"gsX":0.0},"applied":{"gsY":-0.3,"gsX":0}},{"op":"set","action":9,"wall_s":0.117,"requested":{"gsY":0.3},"applied":{"gsY":0.3}},{"op":"set","action":10,"wall_s":0.119,"requested":{"gtX":-0.1148593315941883,"apX":0.11668527099788004,"scX":-0.21356187290969902,"gtY":-0.2611983190159543,"apY":-0.24755942873250023,"scY":-0.028352511168268514,"gsX":-0.08762029541336969,"gsY":0.19870774484467818,"mag":300.0},"applied":{"gtX":-0.1148593315941883,"apX":0.11668527099788004,"scX":-0.21356187290969902,"gtY":-0.2611983190159543,"apY":-0.24755942873250023,"scY":-0.028352511168268514,"gsX":-0.08762029541336969,"gsY":0.19870774484467818,"mag":300}},{"op":"acquire","frame":1,"wall_s":0.186,"sim_t":51.6,"mag":300.0,"pixel":4.134114583333333e-07,"stage":{"x":0,"y":0,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":11,"wall_s":0.199,"requested":{"brightness":13.720531013962004,"contrast":30.12130922407874},"applied":{"brightness":13.720531013962004,"contrast":30.12130922407874}},{"op":"set","action":12,"wall_s":0.217,"requested":{"res":"1024x768","dwell":6e-07,"mag":220.0},"applied":{"res":"1024x768","dwell":6e-07,"mag":220}},{"op":"acquire","frame":2,"wall_s":0.338,"sim_t":52.7,"mag":220.0,"pixel":5.637428977272727e-07,"stage":{"x":0,"y":0,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":13,"wall_s":0.373,"requested":{"mag":4000.0,"stageX":0.00014713689630681818,"stageY":-7.328657670454546e-06},"applied":{"mag":4000,"stageX":0.00014713689630681818,"stageY":-7.328657670454546e-06}},{"op":"set","action":14,"wall_s":0.374,"requested":{"res":"512x384","dwell":8e-07,"stigX":-0.8,"focus":0.00913700082311606},"applied":{"res":"512x384","dwell":8e-07,"stigX":-0.8,"focus":0.00913700082311606}},{"op":"acquire","frame":3,"wall_s":0.428,"sim_t":53.05,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":15,"wall_s":0.433,"requested":{"stigX":-0.4},"applied":{"stigX":-0.4}},{"op":"acquire","frame":4,"wall_s":0.478,"sim_t":53.4,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":16,"wall_s":0.485,"requested":{"stigX":0.0},"applied":{"stigX":0}},{"op":"acquire","frame":5,"wall_s":0.534,"sim_t":53.75,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":17,"wall_s":0.54,"requested":{"stigX":0.4},"applied":{"stigX":0.4}},{"op":"acquire","frame":6,"wall_s":0.591,"sim_t":54.1,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":18,"wall_s":0.596,"requested":{"stigX":0.8},"applied":{"stigX":0.8}},{"op":"acquire","frame":7,"wall_s":0.65,"sim_t":54.45,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":19,"wall_s":0.656,"requested":{"stigY":-0.8,"stigX":0.3410648608469688},"applied":{"stigY":-0.8,"stigX":0.3410648608469688}},{"op":"acquire","frame":8,"wall_s":0.709,"sim_t":54.8,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":20,"wall_s":0.715,"requested":{"stigY":-0.4},"applied":{"stigY":-0.4}},{"op":"acquire","frame":9,"wall_s":0.771,"sim_t":55.15,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":21,"wall_s":0.776,"requested":{"stigY":0.0},"applied":{"stigY":0}},{"op":"acquire","frame":10,"wall_s":0.824,"sim_t":55.5,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":22,"wall_s":0.831,"requested":{"stigY":0.4},"applied":{"stigY":0.4}},{"op":"acquire","frame":11,"wall_s":0.885,"sim_t":55.85,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":23,"wall_s":0.892,"requested":{"stigY":0.8},"applied":{"stigY":0.8}},{"op":"acquire","frame":12,"wall_s":0.944,"sim_t":56.2,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":24,"wall_s":0.95,"requested":{"focus":0.00911200082311606,"stigY":-0.361396476322516},"applied":{"focus":0.00911200082311606,"stigY":-0.361396476322516}},{"op":"acquire","frame":13,"wall_s":1.003,"sim_t":56.55,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":25,"wall_s":1.009,"requested":{"focus":0.00913700082311606},"applied":{"focus":0.00913700082311606}},{"op":"acquire","frame":14,"wall_s":1.057,"sim_t":56.9,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":26,"wall_s":1.063,"requested":{"focus":0.009162000823116061},"applied":{"focus":0.009162000823116061}},{"op":"acquire","frame":15,"wall_s":1.112,"sim_t":57.25,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":27,"wall_s":1.118,"requested":{"focus":0.00908700082311606},"applied":{"focus":0.00908700082311606}},{"op":"acquire","frame":16,"wall_s":1.172,"sim_t":57.6,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":28,"wall_s":1.178,"requested":{"focus":0.00911323649084604},"applied":{"focus":0.00911323649084604}},{"op":"set","action":29,"wall_s":1.179,"requested":{"stigX":-0.00893513915303118,"focus":0.00913700082311606},"applied":{"stigX":-0.00893513915303118,"focus":0.00913700082311606}},{"op":"acquire","frame":17,"wall_s":1.239,"sim_t":57.95,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":30,"wall_s":1.247,"requested":{"stigX":0.3410648608469688},"applied":{"stigX":0.3410648608469688}},{"op":"acquire","frame":18,"wall_s":1.301,"sim_t":58.3,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":31,"wall_s":1.309,"requested":{"stigX":0.6910648608469687},"applied":{"stigX":0.6910648608469687}},{"op":"acquire","frame":19,"wall_s":1.354,"sim_t":58.65,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":32,"wall_s":1.36,"requested":{"stigY":-0.711396476322516,"stigX":0.27673835011314607},"applied":{"stigY":-0.711396476322516,"stigX":0.27673835011314607}},{"op":"acquire","frame":20,"wall_s":1.407,"sim_t":59.0,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":33,"wall_s":1.412,"requested":{"stigY":-0.361396476322516},"applied":{"stigY":-0.361396476322516}},{"op":"acquire","frame":21,"wall_s":1.458,"sim_t":59.35,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":34,"wall_s":1.464,"requested":{"stigY":-0.011396476322516003},"applied":{"stigY":-0.011396476322516003}},{"op":"acquire","frame":22,"wall_s":1.519,"sim_t":59.7,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":35,"wall_s":1.526,"requested":{"focus":0.009117000823116062,"stigY":-0.36575964862663746},"applied":{"focus":0.009117000823116062,"stigY":-0.36575964862663746}},{"op":"acquire","frame":23,"wall_s":1.581,"sim_t":60.05,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":36,"wall_s":1.587,"requested":{"focus":0.00913700082311606},"applied":{"focus":0.00913700082311606}},{"op":"acquire","frame":24,"wall_s":1.633,"sim_t":60.4,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":37,"wall_s":1.639,"requested":{"focus":0.00915700082311606},"applied":{"focus":0.00915700082311606}},{"op":"acquire","frame":25,"wall_s":1.688,"sim_t":60.75,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":38,"wall_s":1.695,"requested":{"focus":0.009177000823116059},"applied":{"focus":0.009177000823116059}},{"op":"acquire","frame":26,"wall_s":1.742,"sim_t":61.1,"mag":4000.0,"pixel":3.1005859375e-08,"stage":{"x":0.00014713689630681818,"y":-7.328657670454546e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":39,"wall_s":1.748,"requested":{"focus":0.009151463042820196},"applied":{"focus":0.009151463042820196}},{"op":"set","action":40,"wall_s":1.749,"requested":{"mag":1400.0},"applied":{"mag":1400}},{"op":"set","action":41,"wall_s":1.75,"requested":{"res":"1024x768","stageX":0.00011556729403409091,"stageY":-0.00010676846590909091},"applied":{"res":"1024x768","stageX":0.00011556729403409091,"stageY":-0.00010676846590909091}},{"op":"acquire","frame":27,"wall_s":1.877,"sim_t":62.35,"mag":1400.0,"pixel":8.858816964285713e-08,"stage":{"x":0.00011556729403409091,"y":-0.00010676846590909091,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":42,"wall_s":1.93,"requested":{"stageY":-5.704856178977273e-05},"applied":{"stageY":-5.704856178977273e-05}},{"op":"acquire","frame":28,"wall_s":2.05,"sim_t":63.6,"mag":1400.0,"pixel":8.858816964285713e-08,"stage":{"x":0.00011556729403409091,"y":-5.704856178977273e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":43,"wall_s":2.109,"requested":{"stageY":-7.328657670454549e-06},"applied":{"stageY":-7.328657670454549e-06}},{"op":"acquire","frame":29,"wall_s":2.245,"sim_t":64.85,"mag":1400.0,"pixel":8.858816964285713e-08,"stage":{"x":0.00011556729403409091,"y":-7.328657670454549e-06,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":44,"wall_s":2.302,"requested":{"stageY":4.239124644886362e-05},"applied":{"stageY":4.239124644886362e-05}},{"op":"acquire","frame":30,"wall_s":2.434,"sim_t":66.1,"mag":1400.0,"pixel":8.858816964285713e-08,"stage":{"x":0.00011556729403409091,"y":4.239124644886362e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":45,"wall_s":2.492,"requested":{"stageY":9.211115056818182e-05},"applied":{"stageY":9.211115056818182e-05}},{"op":"acquire","frame":31,"wall_s":2.609,"sim_t":67.35,"mag":1400.0,"pixel":8.858816964285713e-08,"stage":{"x":0.00011556729403409091,"y":9.211115056818182e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":46,"wall_s":2.659,"requested":{"stageX":-0.00013614390980113637,"stageY":-0.00010113103693181818},"applied":{"stageX":-0.00013614390980113637,"stageY":-0.00010113103693181818}},{"op":"acquire","frame":32,"wall_s":2.781,"sim_t":68.6,"mag":1400.0,"pixel":8.858816964285713e-08,"stage":{"x":-0.00013614390980113637,"y":-0.00010113103693181818,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":47,"wall_s":2.833,"requested":{"stageY":-5.155206853693181e-05},"applied":{"stageY":-5.155206853693181e-05}},{"op":"acquire","frame":33,"wall_s":2.952,"sim_t":69.85,"mag":1400.0,"pixel":8.858816964285713e-08,"stage":{"x":-0.00013614390980113637,"y":-5.155206853693181e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":48,"wall_s":3.106,"requested":{"stageX":-0.0001323097593541559,"stageY":-3.0818491524553306e-05,"mag":3500.0},"applied":{"stageX":-0.0001323097593541559,"stageY":-3.0818491524553306e-05,"mag":3500}},{"op":"set","action":49,"wall_s":3.108,"requested":{"res":"512x384","dwell":5e-07},"applied":{"res":"512x384","dwell":5e-07}},{"op":"acquire","frame":34,"wall_s":3.161,"sim_t":70.15,"mag":3500.0,"pixel":3.5435267857142856e-08,"stage":{"x":-0.0001323097593541559,"y":-3.0818491524553306e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":50,"wall_s":3.234,"requested":{"stageX":-0.00013230672271552727,"stageY":-3.080680366106285e-05,"mag":8000.0},"applied":{"stageX":-0.00013230672271552724,"stageY":-3.080680366106285e-05,"mag":8000}},{"op":"set","action":51,"wall_s":3.236,"requested":{"dwell":8e-07,"focus":0.009139463042820196,"mag":10000.0},"applied":{"dwell":8e-07,"focus":0.009139463042820196,"mag":10000}},{"op":"acquire","frame":35,"wall_s":3.284,"sim_t":70.5,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":52,"wall_s":3.291,"requested":{"focus":0.009151463042820196},"applied":{"focus":0.009151463042820196}},{"op":"acquire","frame":36,"wall_s":3.338,"sim_t":70.85,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":53,"wall_s":3.345,"requested":{"focus":0.009163463042820195},"applied":{"focus":0.009163463042820195}},{"op":"acquire","frame":37,"wall_s":3.394,"sim_t":71.2,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":54,"wall_s":3.399,"requested":{"focus":0.009127463042820196},"applied":{"focus":0.009127463042820196}},{"op":"acquire","frame":38,"wall_s":3.455,"sim_t":71.55,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":55,"wall_s":3.461,"requested":{"focus":0.009115463042820196},"applied":{"focus":0.009115463042820196}},{"op":"acquire","frame":39,"wall_s":3.504,"sim_t":71.9,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":56,"wall_s":3.509,"requested":{"focus":0.009133409059518727},"applied":{"focus":0.009133409059518727}},{"op":"set","action":57,"wall_s":3.51,"requested":{"stigX":0.15673835011314607},"applied":{"stigX":0.15673835011314607}},{"op":"acquire","frame":40,"wall_s":3.564,"sim_t":72.25,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":58,"wall_s":3.57,"requested":{"stigX":0.27673835011314607},"applied":{"stigX":0.27673835011314607}},{"op":"acquire","frame":41,"wall_s":3.615,"sim_t":72.6,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":59,"wall_s":3.62,"requested":{"stigX":0.39673835011314607},"applied":{"stigX":0.39673835011314607}},{"op":"acquire","frame":42,"wall_s":3.678,"sim_t":72.95,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":60,"wall_s":3.684,"requested":{"stigY":-0.48575964862663745,"stigX":0.27519919790692715},"applied":{"stigY":-0.48575964862663745,"stigX":0.27519919790692715}},{"op":"acquire","frame":43,"wall_s":3.731,"sim_t":73.3,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":61,"wall_s":3.738,"requested":{"stigY":-0.36575964862663746},"applied":{"stigY":-0.36575964862663746}},{"op":"acquire","frame":44,"wall_s":3.788,"sim_t":73.65,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":62,"wall_s":3.795,"requested":{"stigY":-0.24575964862663746},"applied":{"stigY":-0.24575964862663746}},{"op":"acquire","frame":45,"wall_s":3.84,"sim_t":74.0,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":63,"wall_s":3.846,"requested":{"focus":0.009127409059518726,"stigY":-0.35727639685568485},"applied":{"focus":0.009127409059518726,"stigY":-0.35727639685568485}},{"op":"acquire","frame":46,"wall_s":3.894,"sim_t":74.35,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":64,"wall_s":3.899,"requested":{"focus":0.009133409059518727},"applied":{"focus":0.009133409059518727}},{"op":"acquire","frame":47,"wall_s":3.946,"sim_t":74.7,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":65,"wall_s":3.957,"requested":{"focus":0.009139409059518728},"applied":{"focus":0.009139409059518728}},{"op":"acquire","frame":48,"wall_s":4.002,"sim_t":75.05,"mag":10000.0,"pixel":1.2402343749999999e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"set","action":66,"wall_s":4.01,"requested":{"focus":0.009135648916065846},"applied":{"focus":0.009135648916065846}},{"op":"set","action":67,"wall_s":4.011,"requested":{"mag":8000.0},"applied":{"mag":8000}},{"op":"set","action":68,"wall_s":4.012,"requested":{"res":"1024x768","dwell":1.2e-06},"applied":{"res":"1024x768","dwell":1.2e-06}},{"op":"acquire","frame":49,"wall_s":4.14,"sim_t":76.5,"mag":8000.0,"pixel":1.55029296875e-08,"stage":{"x":-0.00013230672271552724,"y":-3.080680366106285e-05,"wd":0.009217000823116061,"tilt":0,"rot":0}},{"op":"submit","action":69,"wall_s":4.229,"answer":{"x":-0.00013233564147127272,"y":-3.081962949394783e-05},"reply":{"correct":true,"reason":"correct","score":961.59,"attempts_left":0,"status":"solved"}}]}];
+
+let runs = [...DEFAULT_RUNS];
+let runIdx = 0;
+let steps = [];
+let stepIdx = 0;
+let compactMode = true;
+let playing = false;
+let stepMs = 220;
+let playTimer = null;
+let engineReady = false;
+let busy = false;
+let showBbox = true;
+let autoRecenter = true;
+let userExplored = false;
+let activeFilter = "raw";
+let lastReadouts = null;
+let actualDefect = null;
+let agentSnapshot = null;
+let sharpHistory = [];
+let msgSeq = 1;
+const pending = new Map();
+
+const semFrame = document.getElementById("semFrame");
+const canvas = document.getElementById("semCanvas");
+const ctx = canvas.getContext("2d");
+const rawCanvas = document.createElement("canvas");
+rawCanvas.width = 1024; rawCanvas.height = 768;
+const rawCtx = rawCanvas.getContext("2d");
+const frameRGBA = rawCtx.createImageData(1024, 768);
+const frameU32 = new Uint32Array(frameRGBA.data.buffer);
+frameU32.fill(0xFF1C110B);
+const ovCanvas = document.createElement("canvas");
+ovCanvas.width = 32; ovCanvas.height = 24;
+const ovCtx = ovCanvas.getContext("2d");
+const edgeCanvas = document.createElement("canvas");
+edgeCanvas.width = 512; edgeCanvas.height = 384;
+const edgeCtx = edgeCanvas.getContext("2d");
+
+window.addEventListener("message", (ev) => {
+  const d = ev.data;
+  if (!d || d.__semBridgeReply !== true) return;
+  const p = pending.get(d.id);
+  if (!p) return;
+  pending.delete(d.id);
+  if (d.ok) p.resolve(d.res);
+  else p.reject(new Error(d.err || "Bridge error"));
+});
+
+function callEngine(cmd, payload = {}, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const id = msgSeq++;
+    const timer = setTimeout(() => {
+      if (pending.has(id)) {
+        pending.delete(id);
+        reject(new Error("Engine timeout: " + cmd));
+      }
+    }, timeoutMs);
+    pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); }
+    });
+    semFrame.contentWindow.postMessage({ __semBridge: true, id, cmd, ...payload }, "*");
+  });
+}
+
+async function waitForEngine() {
+  const statusEl = document.getElementById("engineStatus");
+  if (location.protocol === "file:") {
+    statusEl.textContent = "Cannot load ES module WebGL over file:// — run: python3 -m http.server 8765 -d docs";
+    statusEl.style.background = "rgba(185, 28, 28, 0.92)";
+    return;
+  }
+  for (let i = 0; i < 120; i++) {
+    try {
+      const res = await callEngine("ping", {}, 250);
+      if (res && res.ready) {
+        engineReady = true;
+        statusEl.textContent = "WebGL Engine Ready (" + res.mode + ")";
+        setTimeout(() => { statusEl.style.opacity = "0.75"; }, 800);
+        return;
+      }
+    } catch (_) {}
+    await new Promise(r => setTimeout(r, 150));
+  }
+  statusEl.textContent = "Failed to initialize standalone_sem.html?engine (check console / HTTP server)";
+}
+
+function buildSteps(rawTrace) {
+  // Collapse consecutive set+acquire when compactMode is ON, while preserving all requested controls to apply!
+  const out = [];
+  for (let i = 0; i < rawTrace.length; i++) {
+    const ev = rawTrace[i];
+    if (compactMode && ev.op === "set" && i + 1 < rawTrace.length && rawTrace[i + 1].op === "acquire") {
+      const acq = rawTrace[i + 1];
+      out.push({
+        op: "set+acquire",
+        action: ev.action,
+        frame: acq.frame,
+        sim_t: acq.sim_t,
+        wall_s: acq.wall_s,
+        requested: ev.requested || {},
+        applied: ev.applied || {},
+        stage: acq.stage || null,
+        mag: acq.mag,
+        raw: [ev, acq]
+      });
+      i++;
+    } else {
+      out.push({
+        op: ev.op,
+        name: ev.name ?? null,
+        action: ev.action ?? null,
+        frame: ev.frame ?? null,
+        sim_t: ev.sim_t ?? null,
+        wall_s: ev.wall_s ?? null,
+        requested: ev.requested || null,
+        applied: ev.applied || null,
+        stage: ev.stage || null,
+        mag: ev.mag ?? null,
+        answer: ev.answer ?? null,
+        reply: ev.reply ?? null,
+        raw: ev
+      });
+    }
+  }
+  return out;
+}
+
+function describeStep(s, tel) {
+  const req = s.requested || {};
+  const keys = Object.keys(req);
+  if (s.op === "submit") {
+    const ansDesc = typeof s.answer?.value === "number"
+      ? `Measured value submitted: ${(s.answer.value * 1e6).toFixed(2)} µm.`
+      : `Final coordinates submitted: (${((s.answer?.x ?? 0) * 1e6).toFixed(2)} µm, ${((s.answer?.y ?? 0) * 1e6).toFixed(2)} µm).`;
+    return {
+      phase: "submit",
+      title: "Verified Submission",
+      viewer: ansDesc,
+      decision: `Scored ${tel.submission?.score ?? "—"} in ${tel.actions_used ?? "?"} actions (${tel.wall_elapsed_s?.toFixed(2) ?? "?"}s wall).`,
+      comp: "SEMEnvWrapper.submit() -> runs/ telemetry.json"
+    };
+  }
+  if (keys.includes("rot") || keys.includes("srot") || keys.includes("tilt")) {
+    return {
+      phase: "set",
+      title: "Batched Kinematic Baseline Reset",
+      viewer: `Resets rotation (${req.rot ?? 0}°), tilt (${req.tilt ?? 0}°), stage home, and baseline detector settings in 1 call.`,
+      decision: "Zeros coordinate distortion up front so pixel offsets map linearly to stage µm.",
+      comp: "MicroscopeAligner.align() -> POST /controls"
+    };
+  }
+  if (keys.some(k => ["gtX","gtY","gsX","gsY","apX","apY","scX","scY"].includes(k))) {
+    return {
+      phase: "column",
+      title: "Column Beam & Aperture Alignment",
+      viewer: `Adjusting ${keys.join(", ")} to center electron beam & eliminate aperture/stig wobble.`,
+      decision: "Uses live readouts/quadratics to maximize gun transmission before imaging.",
+      comp: "alignment.py :: column_align()"
+    };
+  }
+  if (keys.includes("focus") || keys.includes("stigX") || keys.includes("stigY")) {
+    const fmm = req.focus !== undefined ? (req.focus * 1e3).toFixed(3) + " mm" : "—";
+    return {
+      phase: "focus",
+      title: (s.mag || 0) > 1500 ? "High-Mag Fine Focus / Stig" : "Coarse Focus & Stig Sweep",
+      viewer: `Sweeping lens focus (${fmm}) and stigmation; WebGL PSF blur updates live with lens settings.`,
+      decision: "Bracketing sharpness (Tenengrad / FFT) to lock surface focus.",
+      comp: "alignment.py :: autofocus_parabolic()"
+    };
+  }
+  if (keys.includes("brightness") || keys.includes("contrast")) {
+    return {
+      phase: "focus",
+      title: "Detector Brightness & Contrast",
+      viewer: `Setting brightness=${req.brightness?.toFixed(1)}, contrast=${req.contrast?.toFixed(1)} to prevent clipping.`,
+      decision: "Normalizes histogram dynamic range for downstream ViT/CV detectors.",
+      comp: "alignment.py :: calibrate_contrast_brightness()"
+    };
+  }
+  if (keys.includes("stageX") || keys.includes("stageY")) {
+    const sx = typeof req.stageX === "number" ? (req.stageX * 1e6).toFixed(1) + " µm" : "—";
+    const sy = typeof req.stageY === "number" ? (req.stageY * 1e6).toFixed(1) + " µm" : "—";
+    const highMag = (req.mag || s.mag || 0) > 900;
+    return {
+      phase: highMag ? "zoom" : "scan",
+      title: highMag ? "Target Slew & High-Mag Verification" : "Stage Tile Search Sweep",
+      viewer: `Slewing stage to (${sx}, ${sy}) at ${req.mag || s.mag || "—"}× magnification.`,
+      decision: highMag ? "Centering candidate defect for high-SNR verification." : "Scanning specimen tiles to localize anomaly.",
+      comp: highMag ? "navigation.pixel_to_stage_delta()" : "navigation.spiral_tiles() + AnomalyDINO"
+    };
+  }
+  if (keys.includes("mag") || keys.includes("res") || keys.includes("dwell")) {
+    return {
+      phase: (req.mag || 0) > 1500 ? "hq" : "zoom",
+      title: `Mag / Scan Mode (${req.mag || s.mag || "—"}×, ${req.res || "current"})`,
+      viewer: `Configuring magnification=${req.mag ?? "—"}×, resolution=${req.res ?? "—"}, dwell=${req.dwell ?? "—"}s.`,
+      decision: "Balancing scan speed during search vs. high-SNR 1024×768 verification.",
+      comp: "SEMEnvWrapper.acquire_fast() / acquire_hq()"
+    };
+  }
+  return {
+    phase: "scan",
+    title: s.op === "acquire" ? `Acquire Frame #${s.frame}` : `Control Update (Action #${s.action})`,
+    viewer: `Scanning frame at ${s.mag ?? "—"}× magnification.`,
+    decision: "Collecting detector scanlines for perception pipeline.",
+    comp: "SEMEnvWrapper.acquire()"
+  };
+}
+
+function renderLinesToCanvas(linesObj) {
+  if (!linesObj || !linesObj.chunks) return;
+  for (const ch of linesObj.chunks) {
+    const bin = atob(ch.pixels);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const u16 = new Uint16Array(u8.buffer);
+    const step = ch.step || 1;
+    const rows = ch.rows, width = ch.width, r0 = ch.row0, c0 = ch.col0;
+    const sw = Math.floor(width / step);
+    const sh = Math.floor(rows / step);
+    for (let sy = 0; sy < sh; sy++) {
+      const valRow = sy * sw;
+      for (let sx = 0; sx < sw; sx++) {
+        const g = u16[valRow + sx] >> 8;
+        const rgba = (255 << 24) | (g << 16) | (g << 8) | g;
+        for (let dy = 0; dy < step; dy++) {
+          const y = r0 + sy * step + dy;
+          if (y >= 768) continue;
+          const base = y * 1024 + c0 + sx * step;
+          for (let dx = 0; dx < step; dx++) {
+            frameU32[base + dx] = rgba;
+          }
+        }
+      }
+    }
+  }
+  rawCtx.putImageData(frameRGBA, 0, 0);
+}
+
+function infernoColor(t) {
+  const c = Math.max(0, Math.min(1, t));
+  if (c < 0.33) {
+    const u = c / 0.33;
+    return [Math.round(12 + 120 * u), Math.round(8 + 20 * u), Math.round(30 + 110 * u)];
+  }
+  if (c < 0.66) {
+    const u = (c - 0.33) / 0.33;
+    return [Math.round(132 + 108 * u), Math.round(28 + 80 * u), Math.round(140 - 105 * u)];
+  }
+  const u = (c - 0.66) / 0.34;
+  return [Math.round(240 + 15 * u), Math.round(108 + 140 * u), Math.round(35 + 115 * u)];
+}
+
+function compositeViewport() {
+  ctx.clearRect(0, 0, 1024, 768);
+  ctx.drawImage(rawCanvas, 0, 0);
+
+  const px = frameRGBA.data;
+  if (activeFilter === "contrast") {
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < px.length; i += 16) hist[px[i]]++;
+    const tot = px.length / 16;
+    let acc = 0, p2 = 0, p98 = 255;
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= tot * 0.02) { p2 = v; break; } }
+    acc = 0;
+    for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= tot * 0.02) { p98 = v; break; } }
+    const span = Math.max(4, p98 - p2);
+    const outImg = ctx.createImageData(1024, 768);
+    const dst = outImg.data;
+    for (let i = 0; i < px.length; i += 4) {
+      const g = Math.max(0, Math.min(255, Math.round(((px[i] - p2) * 255) / span)));
+      dst[i] = g; dst[i + 1] = g; dst[i + 2] = g; dst[i + 3] = 255;
+    }
+    ctx.putImageData(outImg, 0, 0);
+  } else if (activeFilter === "heatmap") {
+    // 32x24 patch attention / saliency score (local variance + gradient energy z-scored vs median patch)
+    const scores = new Float32Array(32 * 24);
+    for (let py = 0; py < 24; py++) {
+      for (let px0 = 0; px0 < 32; px0++) {
+        let sum = 0, sum2 = 0, grad = 0, n = 0;
+        const y0 = py * 32, x0 = px0 * 32;
+        for (let y = y0; y < y0 + 32; y += 2) {
+          for (let x = x0; x < x0 + 32; x += 2) {
+            const idx = (y * 1024 + x) * 4;
+            const v = px[idx];
+            const vx = px[idx + 8] ?? v;
+            const vy = px[((y + 2 < 768 ? y + 2 : y) * 1024 + x) * 4];
+            sum += v; sum2 += v * v;
+            grad += Math.abs(vx - v) + Math.abs(vy - v);
+            n++;
+          }
+        }
+        const mean = sum / n;
+        const varv = Math.max(0, sum2 / n - mean * mean);
+        scores[py * 32 + px0] = Math.sqrt(varv) + 0.65 * (grad / n);
+      }
+    }
+    const sorted = Array.from(scores).sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length * 0.5)] || 1;
+    const p95 = Math.max(med + 4, sorted[Math.floor(sorted.length * 0.96)] || med + 20);
+    const img = ovCtx.createImageData(32, 24);
+    for (let i = 0; i < 32 * 24; i++) {
+      const norm = Math.max(0, Math.min(1, (scores[i] - med * 0.85) / (p95 - med * 0.85)));
+      const [r, g, b] = infernoColor(norm);
+      img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = b;
+      img.data[i * 4 + 3] = Math.round(35 + 175 * Math.pow(norm, 1.3));
+    }
+    ovCtx.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(ovCanvas, 0, 0, 1024, 768);
+    ctx.strokeStyle = "rgba(255,255,255,0.16)";
+    ctx.lineWidth = 1;
+    for (let x = 32; x < 1024; x += 32) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 768); ctx.stroke(); }
+    for (let y = 32; y < 768; y += 32) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1024, y); ctx.stroke(); }
+    ctx.restore();
+  } else if (activeFilter === "edges") {
+    const eimg = edgeCtx.createImageData(512, 384);
+    for (let y = 1; y < 383; y++) {
+      const ry = y * 2;
+      for (let x = 1; x < 511; x++) {
+        const rx = x * 2;
+        const l = px[(ry * 1024 + (rx - 2)) * 4];
+        const r = px[(ry * 1024 + (rx + 2)) * 4];
+        const u = px[((ry - 2) * 1024 + rx) * 4];
+        const d = px[((ry + 2) * 1024 + rx) * 4];
+        const mag = Math.min(255, Math.round(Math.hypot(r - l, d - u) * 1.4));
+        const o = (y * 512 + x) * 4;
+        eimg.data[o] = 20; eimg.data[o + 1] = mag; eimg.data[o + 2] = Math.min(255, Math.round(mag * 1.15));
+        eimg.data[o + 3] = Math.min(220, mag + 20);
+      }
+    }
+    edgeCtx.putImageData(eimg, 0, 0);
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    ctx.drawImage(edgeCanvas, 0, 0, 1024, 768);
+    ctx.restore();
+  }
+
+  // Output Bounding Box & projected target coordinate overlay
+  if (showBbox && runs.length > 0 && lastReadouts) {
+    const tel = runs[runIdx].telemetry || {};
+    const diag = tel.det_diagnostics || {};
+    const sub = tel.submission || {};
+    const ans = tel.answer || {};
+    const ro = lastReadouts;
+    const isFinal = stepIdx >= steps.length - 2;
+
+    function stageToPixel(tx_m, ty_m) {
+      const dx_m = ro.stage.x - tx_m;
+      const dy_m = ro.stage.y - ty_m;
+      const rad = (ro.stage.rot * Math.PI) / 180;
+      const cosR = Math.cos(rad), sinR = Math.sin(rad);
+      const tiltC = Math.max(0.35, Math.cos((ro.stage.tilt * Math.PI) / 180));
+      const rx_m = dx_m * cosR + dy_m * sinR;
+      const ry_m = (-dx_m * sinR + dy_m * cosR) * tiltC;
+      return { u: 512 + rx_m / ro.pixel, v: 384 + ry_m / ro.pixel };
+    }
+
+    // 1) Project answer {x, y} from stage meters into current frame pixels
+    if (typeof ans.x === "number" && typeof ans.y === "number" && ro.pixel > 0) {
+      const { u, v } = stageToPixel(ans.x, ans.y);
+      if (u >= -120 && u <= 1144 && v >= -120 && v <= 888) {
+        ctx.save();
+        ctx.strokeStyle = isFinal ? "#22c55e" : "#38bdf8";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(u, v, 18, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(u - 26, v); ctx.lineTo(u + 26, v); ctx.moveTo(u, v - 26); ctx.lineTo(u, v + 26); ctx.stroke();
+
+        // 2) Draw detector bounding box scaled physically by (finalPixel / ro.pixel) so zooming out shrinks it cleanly
+        let finalPixel = ro.pixel;
+        for (let k = steps.length - 1; k >= 0; k--) {
+          if (typeof steps[k].raw?.pixel === "number") { finalPixel = steps[k].raw.pixel; break; }
+          if (Array.isArray(steps[k].raw) && typeof steps[k].raw[1]?.pixel === "number") { finalPixel = steps[k].raw[1].pixel; break; }
+        }
+        const scaleRatio = finalPixel / ro.pixel;
+        let bw = null, bh = null;
+        if (Array.isArray(diag.bbox) && diag.bbox.length === 4) {
+          bw = (diag.bbox[2] - diag.bbox[0]) * scaleRatio;
+          bh = (diag.bbox[3] - diag.bbox[1]) * scaleRatio;
+        } else if (typeof diag.rw === "number" && typeof diag.rh === "number") {
+          bw = diag.rw * scaleRatio;
+          bh = diag.rh * scaleRatio;
+        } else {
+          const boxUm = typeof diag.eq_d_um === "number" ? Math.max(2.0, diag.eq_d_um * 3.0) : 6.0;
+          const sz = (boxUm * 1e-6) / ro.pixel;
+          bw = sz; bh = sz;
+        }
+        bw = Math.max(8, Math.min(700, bw));
+        bh = Math.max(8, Math.min(700, bh));
+        const bx = u - bw / 2, by = v - bh / 2;
+        ctx.setLineDash(isFinal ? [] : [7, 5]);
+        ctx.fillStyle = isFinal ? "rgba(34, 197, 94, 0.12)" : "rgba(56, 189, 248, 0.10)";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeRect(bx, by, bw, bh);
+        ctx.setLineDash([]);
+
+        const lbl = isFinal
+          ? `Agent Answer (${sub.correct ? "PASS" : "DONE"} · ${sub.score ?? "—"})`
+          : `Agent Answer (${(ans.x * 1e6).toFixed(1)}, ${(ans.y * 1e6).toFixed(1)} µm)`;
+        ctx.font = "700 13px sans-serif";
+        const tw = ctx.measureText(lbl).width + 14;
+        const ly = Math.max(24, by - 6);
+        ctx.fillStyle = isFinal ? "rgba(21, 128, 61, 0.92)" : "rgba(15, 23, 42, 0.86)";
+        ctx.fillRect(bx, ly - 18, tw, 22);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(lbl, bx + 7, ly - 3);
+        ctx.restore();
+      }
+    } else if (isFinal && typeof diag.rw === "number" && typeof diag.rh === "number") {
+      // Measurement tasks (e.g., patch-unetched) without {x, y} answer
+      const bw = diag.rw, bh = diag.rh, bx = 512 - bw / 2, by = 384 - bh / 2;
+      ctx.save();
+      ctx.strokeStyle = "#22c55e"; ctx.lineWidth = 2.5;
+      ctx.fillStyle = "rgba(34, 197, 94, 0.10)";
+      ctx.fillRect(bx, by, bw, bh); ctx.strokeRect(bx, by, bw, bh);
+      const valUm = typeof ans.value === "number" ? (ans.value * 1e6).toFixed(2) + " µm" : "—";
+      const lbl = `MEASURED ${valUm} · Score ${sub.score ?? "—"}`;
+      ctx.font = "700 13px sans-serif";
+      ctx.fillStyle = "rgba(21, 128, 61, 0.92)";
+      ctx.fillRect(bx, Math.max(24, by - 24), ctx.measureText(lbl).width + 14, 22);
+      ctx.fillStyle = "#fff";
+      ctx.fillText(lbl, bx + 7, Math.max(24, by - 24) + 15);
+      ctx.restore();
+    }
+
+    // 3) Actual Defect marker from WebGL semApi.metrics() for side-by-side comparison
+    if (actualDefect && ro.pixel > 0) {
+      const { u: au, v: av } = stageToPixel(actualDefect.x_m, actualDefect.y_m);
+      if (au >= -120 && au <= 1144 && av >= -120 && av <= 888) {
+        ctx.save();
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(au, av - 16); ctx.lineTo(au + 16, av);
+        ctx.lineTo(au, av + 16); ctx.lineTo(au - 16, av); ctx.closePath();
+        ctx.stroke();
+        const tag = actualDefect.seeded ? "Actual Defect" : "Actual (Local Seed)";
+        const albl = `${tag} (${(actualDefect.x_m * 1e6).toFixed(1)}, ${(actualDefect.y_m * 1e6).toFixed(1)} µm)`;
+        ctx.font = "700 12px sans-serif";
+        const atw = ctx.measureText(albl).width + 12;
+        ctx.fillStyle = "rgba(180, 83, 9, 0.90)";
+        ctx.fillRect(au + 18, av - 11, atw, 20);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(albl, au + 24, av + 3);
+        ctx.restore();
+      }
+    }
+  }
+}
+
+function inferFlaws(tel) {
+  if (Array.isArray(tel.flaws)) return tel.flaws;
+  const s = ((tel.challenge_id || "") + " " + (tel.task_kind || "")).toLowerCase();
+  if (s.includes("patch-etched") || s.includes("patch_etched")) return ["patch_etched"];
+  if (s.includes("patch-unetched") || s.includes("patch_unetched")) return ["patch_unetched"];
+  if (s.includes("track-short") || s.includes("track_short")) return ["track_short"];
+  if (s.includes("track-crack") || s.includes("track_crack")) return ["track_crack"];
+  if (s.includes("gap-particle") || s.includes("gap_particle")) return ["gap_particle"];
+  if (s.includes("pad-crack") || s.includes("pad_crack")) return ["pad_crack"];
+  if (s.includes("cone")) return ["cone"];
+  if (s.includes("particle")) return ["particle"];
+  return [];
+}
+
+function buildConfigurePayload(tel, trace) {
+  if (tel.configure && typeof tel.configure === "object") {
+    const cfg = JSON.parse(JSON.stringify(tel.configure));
+    if (!Array.isArray(cfg.defects) || cfg.defects.length === 0) {
+      const flaws = Array.isArray(cfg.flaws) && cfg.flaws.length > 0 ? cfg.flaws : inferFlaws(tel);
+      if (flaws.length > 0) {
+        const anchor = flaws[0] === "cone" ? "lens" : flaws[0];
+        cfg.defects = [{ id: "actual_defect", anchor, at: [0, 0, 0], size: 2.0, skip: [], prims: [] }];
+      }
+    }
+    return cfg;
+  }
+  const cfg = { specimen: tel.specimen || "soimems" };
+  if (typeof tel.seed32 === "number") cfg.seed32 = tel.seed32;
+  else if (typeof tel.seed === "number") cfg.seed32 = tel.seed >>> 0;
+  const flaws = inferFlaws(tel);
+  if (flaws.length > 0) {
+    cfg.flaws = flaws;
+    const anchor = flaws[0] === "cone" ? "lens" : flaws[0];
+    cfg.defects = [{ id: "actual_defect", anchor, at: [0, 0, 0], size: 2.0, skip: [], prims: [] }];
+  }
+  if (tel.opts && typeof tel.opts === "object") cfg.opts = tel.opts;
+  if (typeof tel.dust === "number") cfg.dust = tel.dust;
+
+  // Recover hidden column misalignments (G0, GS0, A0, SC0) from the agent's calibrated set values
+  // and working distance (wd) from the first acquire so playback doesn't misalign a pre-aligned column into static.
+  let gtX = 0, gtY = 0, gsX = 0, gsY = 0, apX = 0, apY = 0, scX = 0, scY = 0;
+  let hasCol = false, firstWd = null;
+  for (const ev of (trace || [])) {
+    if (ev.op === "set" && ev.requested) {
+      const r = ev.requested;
+      if (typeof r.gtX === "number") { gtX = r.gtX; hasCol = true; }
+      if (typeof r.gtY === "number") { gtY = r.gtY; hasCol = true; }
+      if (typeof r.gsX === "number") { gsX = r.gsX; hasCol = true; }
+      if (typeof r.gsY === "number") { gsY = r.gsY; hasCol = true; }
+      if (typeof r.apX === "number") { apX = r.apX; hasCol = true; }
+      if (typeof r.apY === "number") { apY = r.apY; hasCol = true; }
+      if (typeof r.scX === "number") { scX = r.scX; hasCol = true; }
+      if (typeof r.scY === "number") { scY = r.scY; hasCol = true; }
+    }
+    if (ev.op === "acquire") {
+      if (firstWd === null && ev.stage && typeof ev.stage.wd === "number") firstWd = ev.stage.wd;
+      break;
+    }
+  }
+  if (hasCol) {
+    const clamp1 = v => Math.max(-1, Math.min(1, v));
+    cfg.hidden = {
+      gunAligned: false,
+      G0: [clamp1(-gtX), clamp1(-gtY)],
+      GS0: [clamp1(-gsX), clamp1(-gsY)],
+      A0: [clamp1(-apX), clamp1(-apY)],
+      SC0: [clamp1(-scX), clamp1(-scY)]
+    };
+  }
+  if (typeof firstWd === "number") {
+    cfg.start = { controls: { wd: firstWd } };
+  }
+  return cfg;
+}
+
+async function initRun(idx) {
+  stopPlay();
+  if (runs.length === 0) {
+    document.getElementById("specimenBadge").textContent = "NO RUN LOADED";
+    document.getElementById("taskBrief").textContent = "Load or drag-and-drop telemetry.json + trace.jsonl from a real run to replay.";
+    document.getElementById("scoreBadge").textContent = "READY";
+    document.getElementById("scoreBadge").className = "badge";
+    drawFlowGraph("set");
+    return;
+  }
+  runIdx = idx;
+  const run = runs[runIdx];
+  const tel = run.telemetry;
+  steps = buildSteps(run.trace);
+  stepIdx = 0;
+  sharpHistory = new Array(steps.length).fill(null);
+
+  document.getElementById("specimenBadge").textContent = `${(tel.specimen || "SEM").toUpperCase()} · ${tel.challenge_id || run.name}`;
+  document.getElementById("taskBrief").textContent = tel.brief || "Recorded execution telemetry";
+  const sub = tel.submission || {};
+  const sb = document.getElementById("scoreBadge");
+  sb.textContent = `${sub.correct ? "PASS" : "RUN"} · Score ${sub.score ?? "—"} · ${tel.actions_used ?? "?"} acts`;
+  sb.className = "badge " + (sub.correct ? "pass" : "warn");
+  document.getElementById("runMeta").textContent = `${tel.frames_acquired ?? "?"} frames · ${(tel.wall_elapsed_s ?? 0).toFixed(2)}s`;
+  document.getElementById("scrubber").max = Math.max(0, steps.length - 1);
+
+  if (engineReady) {
+    frameU32.fill(0xFF1C110B);
+    ctx.putImageData(frameRGBA, 0, 0);
+    const cfgRes = await callEngine("batch", { configure: buildConfigurePayload(tel, run.trace), stream: true, metrics: true });
+    actualDefect = null;
+    const hasSeed = (typeof tel.seed32 === "number" || typeof tel.seed === "number");
+    if (cfgRes && cfgRes.metrics && Array.isArray(cfgRes.metrics.defects) && cfgRes.metrics.defects.length > 0) {
+      const at = cfgRes.metrics.defects[0].at;
+      if (Array.isArray(at) && at.length === 3) {
+        actualDefect = { x_m: -at[0] * 1e-6, y_m: -at[2] * 1e-6, seeded: hasSeed };
+      }
+    }
+    userExplored = false;
+    await applyUpTo(0);
+  }
+}
+
+async function applyUpTo(targetIdx) {
+  if (!engineReady || busy || steps.length === 0) return;
+  busy = true;
+  try {
+    // If jumping backwards or user manually panned/zoomed while paused, restore exact recorded state
+    const startFrom = (targetIdx < stepIdx || userExplored) ? 0 : stepIdx;
+    if (targetIdx < stepIdx || userExplored) {
+      await callEngine("batch", { configure: buildConfigurePayload(runs[runIdx].telemetry, runs[runIdx].trace), stream: true });
+    }
+    let lastOut = null;
+    for (let i = startFrom; i <= targetIdx; i++) {
+      const s = steps[i];
+      const isTarget = (i === targetIdx);
+      if (!isTarget) {
+        const mid = {};
+        if (s.requested && Object.keys(s.requested).length > 0) mid.set = s.requested;
+        if (s.op === "act" && s.name) mid.act = s.name;
+        if (Object.keys(mid).length > 0) await callEngine("batch", mid);
+      } else {
+        const pre = await callEngine("batch", {
+          ...(s.requested && Object.keys(s.requested).length > 0 ? { set: s.requested } : {}),
+          ...(s.op === "act" && s.name ? { act: s.name } : {}),
+          stream: false,
+          readouts: true
+        });
+        const ft = Math.min(Math.max((pre.readouts?.frameTime || 0.4) + 0.05, 0.2), 10.0);
+        lastOut = await callEngine("batch", {
+          stream: true,
+          step: ft,
+          lines: true,
+          readouts: true,
+          get: ["focus", "stigX", "stigY", "rot", "tilt", "mag", "stageX", "stageY"]
+        });
+      }
+    }
+    stepIdx = targetIdx;
+    userExplored = false;
+    if (lastOut && lastOut.readouts) {
+      lastReadouts = lastOut.readouts;
+      agentSnapshot = { stageX: lastReadouts.stage.x, stageY: lastReadouts.stage.y, mag: lastReadouts.mag };
+    }
+    if (lastOut && lastOut.lines) renderLinesToCanvas(lastOut.lines);
+    compositeViewport();
+    updatePanels(lastOut ? lastOut.readouts : null, lastOut ? lastOut.get : null);
+  } finally {
+    busy = false;
+  }
+}
+
+function updatePanels(ro, ctrl) {
+  const run = runs[runIdx];
+  const tel = run.telemetry;
+  const s = steps[stepIdx];
+  const info = describeStep(s, tel);
+
+  document.getElementById("stepCounter").textContent = `${stepIdx + 1} / ${steps.length}`;
+  document.getElementById("scrubber").value = stepIdx;
+  document.getElementById("phaseTag").textContent = info.phase.toUpperCase();
+  document.getElementById("stepTitle").textContent = info.title;
+  document.getElementById("viewerNote").textContent = info.viewer;
+  document.getElementById("decisionNote").textContent = info.decision;
+  document.getElementById("componentNote").textContent = info.comp;
+  document.getElementById("apiBox").textContent = JSON.stringify(s.raw, null, 2);
+
+    if (ro) {
+    const sx = (ro.stage.x * 1e6).toFixed(2), sy = (ro.stage.y * 1e6).toFixed(2);
+    const wd = (ro.stage.wd * 1e3).toFixed(2);
+    const foc = (ro.focus * 1e3).toFixed(3);
+    const hfw = (ro.hfw * 1e6).toFixed(1);
+    document.getElementById("kvStage").textContent = `${sx}, ${sy} µm`;
+    document.getElementById("kvMag").textContent = `${ro.mag.toFixed(0)}× / ${hfw} µm`;
+    document.getElementById("kvFocus").textContent = `${foc} / ${wd} mm`;
+    document.getElementById("kvStig").textContent = ctrl ? `${ctrl.stigX.toFixed(3)}, ${ctrl.stigY.toFixed(3)}` : "—";
+    document.getElementById("kvGeom").textContent = `${ro.stage.rot.toFixed(1)}° / ${ro.stage.tilt.toFixed(1)}°`;
+    document.getElementById("kvGun").textContent = `${(ro.gunTransmission * 100).toFixed(0)}% · ${ro.detector}`;
+    const landKv = typeof ro.landing === "number" ? (ro.landing / 1e3).toFixed(1) : "—";
+    const curPa = typeof ro.probeCurrent === "number" ? (ro.probeCurrent * 1e12).toFixed(0) : "—";
+    document.getElementById("kvBeam").textContent = `${landKv} kV / ${curPa} pA`;
+    document.getElementById("kvSafety").textContent = `${ro.charging ? "CHG!" : "OK"} / ${ro.touchAlarm ? "ALARM!" : "0"}`;
+    const confStr = typeof tel.confidence === "number" ? tel.confidence.toFixed(2) : "—";
+    document.getElementById("kvVlm").textContent = `${tel.llm_calls ?? 0} calls · ${confStr}`;
+
+    // Compute live Tenengrad sharpness & clipping % on frameRGBA
+    const px = frameRGBA.data;
+    let gradSum = 0, clipCnt = 0, nSamp = 0;
+    for (let y = 2; y < 766; y += 4) {
+      for (let x = 2; x < 1022; x += 4) {
+        const i = (y * 1024 + x) * 4;
+        const v = px[i];
+        if (v <= 2 || v >= 253) clipCnt++;
+        const gx = px[i + 8] - px[i - 8];
+        const gy = px[((y + 2) * 1024 + x) * 4] - px[((y - 2) * 1024 + x) * 4];
+        gradSum += gx * gx + gy * gy;
+        nSamp++;
+      }
+    }
+    const tenengrad = Math.round(gradSum / Math.max(1, nSamp));
+    const clipPct = ((clipCnt * 100) / Math.max(1, nSamp)).toFixed(1);
+    sharpHistory[stepIdx] = tenengrad;
+    document.getElementById("kvSharp").textContent = `${tenengrad} / ${clipPct}%`;
+    drawSharpnessCurve();
+
+    const tb = tel.timing_breakdown || {};
+    const al = tel.alignment || {};
+    const diag = tel.det_diagnostics || {};
+    const agentMode = (tel.llm_calls || 0) > 0
+      ? `UniversalSEMAgent (CV + DINOv2 + VLM×${tel.llm_calls})`
+      : `UniversalSEMAgent (CV/AnomalyDINO · VLM skipped)`;
+    const diagParts = Object.entries(diag).slice(0, 4).map(([k, v]) => `${k}=${typeof v === "number" ? v.toFixed(2) : v}`);
+    document.getElementById("diagSummary").textContent =
+      `${agentMode} | Align ${al.actions ?? "?"} acts (gunT=${((al.gun_transmission ?? 0)*100).toFixed(0)}%) | ` +
+      `HTTP ${tb.http_calls ?? "?"} · Compute ${tb.client_compute_s ?? "?"}s · Wait ${tb.wait_wall_s ?? "?"}s` +
+      (diagParts.length ? ` | ${diagParts.join(" · ")}` : "");
+
+    document.getElementById("hudLeft").textContent = `MAG ${ro.mag.toFixed(0)}× · HFW ${hfw} µm · ROT ${ro.stage.rot.toFixed(1)}° · TILT ${ro.stage.tilt.toFixed(1)}°`;
+    document.getElementById("hudRight").textContent = `SIM t = ${(s.sim_t ?? ro.t).toFixed(2)}s · ACT ${s.action ?? "—"}`;
+    drawStageMap(ro, tel);
+  }
+  drawFlowGraph(info.phase);
+}
+
+function drawSharpnessCurve() {
+  const svg = document.getElementById("sharpSvg");
+  const vals = sharpHistory.map((v, i) => (v === null ? null : { i, v })).filter(Boolean);
+  if (vals.length === 0) { svg.innerHTML = ""; return; }
+  const maxV = Math.max(10, ...vals.map(p => p.v));
+  const n = Math.max(1, sharpHistory.length - 1);
+  const pts = vals.map(p => `${(10 + (p.i / n) * 300).toFixed(1)},${(56 - (p.v / maxV) * 46).toFixed(1)}`).join(" ");
+  const cur = sharpHistory[stepIdx];
+  const cx = (10 + (stepIdx / n) * 300).toFixed(1);
+  const cy = cur !== null ? (56 - (cur / maxV) * 46).toFixed(1) : "56";
+  svg.innerHTML = `<polyline points="${pts}" fill="none" stroke="#0f766e" stroke-width="1.8"/>` +
+    `<circle cx="${cx}" cy="${cy}" r="3.5" fill="#2563eb"/>` +
+    `<text x="10" y="12" fill="#475569" font-size="9" font-family="monospace">Peak Tenengrad: ${maxV}</text>`;
+}
+
+function drawStageMap(ro, tel) {
+  const svg = document.getElementById("stageSvg");
+  const mapX = um => 160 + (um / 420) * 130;
+  const mapY = um => 120 - (um / 420) * 100;
+  let out = `<rect x="22" y="14" width="276" height="212" rx="6" fill="#fff" stroke="#cbd5e1" stroke-width="1.3"/>`;
+  out += `<line x1="160" y1="14" x2="160" y2="226" stroke="#e2e8f0" stroke-dasharray="3,3"/>`;
+  out += `<line x1="22" y1="120" x2="298" y2="120" stroke="#e2e8f0" stroke-dasharray="3,3"/>`;
+
+  if (actualDefect) {
+    const ax = mapX(actualDefect.x_m * 1e6), ay = mapY(actualDefect.y_m * 1e6);
+    out += `<polygon points="${ax},${ay-6} ${ax+6},${ay} ${ax},${ay+6} ${ax-6},${ay}" fill="rgba(245,158,11,0.2)" stroke="#d97706" stroke-width="1.6"/>`;
+    out += `<text x="${ax + 8}" y="${ay + 3}" fill="#b45309" font-size="9.5" font-weight="700">Actual</text>`;
+  }
+  if (tel.answer && typeof tel.answer.x === "number") {
+    const tx = mapX(tel.answer.x * 1e6), ty = mapY(tel.answer.y * 1e6);
+    out += `<circle cx="${tx}" cy="${ty}" r="6" fill="rgba(220,38,38,0.12)" stroke="#dc2626" stroke-width="1.6"/>`;
+    out += `<text x="${tx + 8}" y="${ty + 3}" fill="#b91c1c" font-size="9.5" font-weight="700">Target</text>`;
+  }
+
+  const pts = [];
+  for (let i = 0; i <= stepIdx; i++) {
+    const st = steps[i].stage;
+    const rq = steps[i].requested;
+    if (st) pts.push(`${mapX(st.x * 1e6).toFixed(1)},${mapY(st.y * 1e6).toFixed(1)}`);
+    else if (rq && rq.stageX !== undefined && rq.stageY !== undefined) pts.push(`${mapX(rq.stageX * 1e6).toFixed(1)},${mapY(rq.stageY * 1e6).toFixed(1)}`);
+  }
+  if (pts.length > 1) out += `<polyline points="${pts.join(" ")}" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-opacity="0.8"/>`;
+
+  const cx = mapX(ro.stage.x * 1e6), cy = mapY(ro.stage.y * 1e6);
+  const fw = Math.max(7, Math.min(120, ((ro.hfw * 1e6) / 420) * 130));
+  const fh = fw * 0.75 * Math.max(0.45, Math.cos(ro.stage.tilt * Math.PI / 180));
+  out += `<g transform="translate(${cx.toFixed(1)},${cy.toFixed(1)}) rotate(${(-ro.stage.rot).toFixed(1)})">`;
+  out += `<rect x="${(-fw/2).toFixed(1)}" y="${(-fh/2).toFixed(1)}" width="${fw.toFixed(1)}" height="${fh.toFixed(1)}" fill="rgba(15,118,110,0.15)" stroke="#0f766e" stroke-width="1.6"/></g>`;
+  svg.innerHTML = out;
+}
+
+function drawFlowGraph(activeRole) {
+  const svg = document.getElementById("flowSvg");
+  const nodes = [
+    { id: "reset", x: 35, y: 40, w: 190, h: 64, t: "Batched Baseline", s: "POST /controls (rot/tilt/home)", roles: ["set"] },
+    { id: "col", x: 265, y: 40, w: 190, h: 64, t: "Column Alignment", s: "gt / ap / sc Quadratic", roles: ["column"] },
+    { id: "focus", x: 495, y: 40, w: 190, h: 64, t: "Focus & Stigmation", s: "Tenengrad / FFT Sweep", roles: ["focus"] },
+    { id: "scan", x: 65, y: 165, w: 220, h: 68, t: "Zone Search & ViT", s: "spiral_tiles + AnomalyDINO", roles: ["scan"] },
+    { id: "slew", x: 340, y: 165, w: 220, h: 68, t: "Pixel → Stage Slew", s: "pixel_to_stage_delta", roles: ["zoom"] },
+    { id: "hq", x: 615, y: 165, w: 220, h: 68, t: "1024×768 HQ Verify", s: "micro_autofocus + verify", roles: ["hq"] },
+    { id: "sub", x: 335, y: 290, w: 230, h: 68, t: "Submit & Telemetry", s: "POST /submit · runs/ trace", roles: ["submit"] },
+  ];
+  const edges = [["reset","col"],["col","focus"],["focus","scan"],["scan","slew"],["slew","hq"],["hq","sub"]];
+  const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
+  let out = `<defs><marker id="arr" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#64748b"/></marker></defs>`;
+  edges.forEach(([a,b]) => {
+    const na = byId[a], nb = byId[b];
+    const x1 = na.x + na.w, y1 = na.y + na.h/2, x2 = nb.x, y2 = nb.y + nb.h/2;
+    if (y1 === y2) out += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arr)"/>`;
+    else out += `<path d="M ${na.x+na.w/2} ${na.y+na.h} L ${na.x+na.w/2} ${y1+32} L ${nb.x+nb.w/2} ${y1+32} L ${nb.x+nb.w/2} ${nb.y}" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arr)"/>`;
+  });
+  nodes.forEach(n => {
+    const active = n.roles.includes(activeRole);
+    out += `<rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="8" fill="${active ? "#1e3a5f" : "#fff"}" stroke="${active ? "#1e3a5f" : "#cbd5e1"}" stroke-width="${active ? 2.2 : 1.3}"/>`;
+    out += `<text x="${n.x+n.w/2}" y="${n.y+27}" text-anchor="middle" fill="${active ? "#fff" : "#0f172a"}" font-size="12.5" font-weight="700">${n.t}</text>`;
+    out += `<text x="${n.x+n.w/2}" y="${n.y+46}" text-anchor="middle" fill="${active ? "#cbd5e1" : "#64748b"}" font-size="10.5">${n.s}</text>`;
+  });
+  svg.innerHTML = out;
+}
+
+function stopPlay() {
+  playing = false;
+  if (playTimer) { clearTimeout(playTimer); playTimer = null; }
+  document.getElementById("btnPlay").textContent = "▶ Play";
+  canvas.style.cursor = "grab";
+}
+
+async function recenterToAgent() {
+  if (!engineReady || !agentSnapshot || busy) return;
+  busy = true;
+  try {
+    await callEngine("batch", { set: agentSnapshot, stream: false });
+    const pre = await callEngine("batch", { readouts: true });
+    const ft = Math.min(Math.max((pre.readouts?.frameTime || 0.4) + 0.05, 0.2), 10.0);
+    const out = await callEngine("batch", {
+      stream: true, step: ft, lines: true, readouts: true,
+      get: ["focus", "stigX", "stigY", "rot", "tilt", "mag", "stageX", "stageY"]
+    });
+    userExplored = false;
+    if (out.readouts) lastReadouts = out.readouts;
+    if (out.lines) renderLinesToCanvas(out.lines);
+    compositeViewport();
+    updatePanels(out.readouts || null, out.get || null);
+  } finally {
+    busy = false;
+  }
+}
+
+async function manualExploreSet(patch) {
+  if (!engineReady || playing || busy) return;
+  busy = true;
+  userExplored = true;
+  try {
+    const pre = await callEngine("batch", { set: patch, stream: false, readouts: true });
+    const ft = Math.min(Math.max((pre.readouts?.frameTime || 0.3) + 0.04, 0.16), 3.0);
+    const out = await callEngine("batch", {
+      stream: true, step: ft, lines: true, readouts: true,
+      get: ["focus", "stigX", "stigY", "rot", "tilt", "mag", "stageX", "stageY"]
+    });
+    if (out.readouts) lastReadouts = out.readouts;
+    if (out.lines) renderLinesToCanvas(out.lines);
+    compositeViewport();
+    updatePanels(out.readouts || null, out.get || null);
+  } finally {
+    busy = false;
+  }
+}
+
+async function tickPlay() {
+  if (!playing) return;
+  if (stepIdx < steps.length - 1) {
+    await applyUpTo(stepIdx + 1);
+    if (playing) playTimer = setTimeout(tickPlay, stepMs);
+  } else {
+    stopPlay();
+  }
+}
+
+document.getElementById("btnPlay").onclick = async () => {
+  if (playing) return stopPlay();
+  if (stepIdx >= steps.length - 1) stepIdx = 0;
+  if (autoRecenter && userExplored) await recenterToAgent();
+  playing = true;
+  canvas.style.cursor = "default";
+  document.getElementById("btnPlay").textContent = "⏸ Pause";
+  tickPlay();
+};
+document.getElementById("btnPrev").onclick = () => { stopPlay(); if (stepIdx > 0) applyUpTo(stepIdx - 1); };
+document.getElementById("btnNext").onclick = () => { stopPlay(); if (stepIdx < steps.length - 1) applyUpTo(stepIdx + 1); };
+document.getElementById("scrubber").oninput = (e) => { stopPlay(); applyUpTo(Number(e.target.value)); };
+
+document.querySelectorAll(".spd").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".spd").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    stepMs = Number(btn.dataset.ms);
+  };
+});
+
+document.querySelectorAll(".flt").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".flt").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeFilter = btn.dataset.flt;
+    compositeViewport();
+  };
+});
+
+document.getElementById("btnBbox").onclick = () => {
+  showBbox = !showBbox;
+  const b = document.getElementById("btnBbox");
+  b.classList.toggle("active", showBbox);
+  b.textContent = `Output Box: ${showBbox ? "ON" : "OFF"}`;
+  compositeViewport();
+};
+
+document.getElementById("btnRecenter").onclick = () => {
+  if (!playing) recenterToAgent();
+};
+
+document.getElementById("btnAutoRecenter").onclick = () => {
+  autoRecenter = !autoRecenter;
+  const b = document.getElementById("btnAutoRecenter");
+  b.classList.toggle("active", autoRecenter);
+  b.textContent = `Auto-Recenter: ${autoRecenter ? "ON" : "OFF"}`;
+};
+
+let dragState = null;
+let dragTarget = null;
+let dragLoopRunning = false;
+
+function screenDeltaToStage(dxPx, dyPx, ro) {
+  const rad = (ro.stage.rot * Math.PI) / 180;
+  const cosR = Math.cos(rad), sinR = Math.sin(rad);
+  const tiltC = Math.max(0.35, Math.cos((ro.stage.tilt * Math.PI) / 180));
+  const rx_m = dxPx * ro.pixel;
+  const ry_m = (dyPx * ro.pixel) / tiltC;
+  return {
+    dx_m: rx_m * cosR - ry_m * sinR,
+    dy_m: rx_m * sinR + ry_m * cosR
+  };
+}
+
+async function pumpDragLoop() {
+  if (dragLoopRunning || !engineReady) return;
+  dragLoopRunning = true;
+  try {
+    while (dragTarget) {
+      const target = dragTarget;
+      dragTarget = null;
+      userExplored = true;
+      const out = await callEngine("batch", {
+        set: { stageX: target.stageX, stageY: target.stageY, fastMove: true, res: "256x192", dwell: 2e-7 },
+        stream: true, step: 0.04, lines: true, readouts: true,
+        get: ["focus", "stigX", "stigY", "rot", "tilt", "mag", "stageX", "stageY"]
+      });
+      if (out.readouts) lastReadouts = out.readouts;
+      if (out.lines) renderLinesToCanvas(out.lines);
+      compositeViewport();
+      updatePanels(out.readouts || null, out.get || null);
+    }
+  } finally {
+    dragLoopRunning = false;
+  }
+}
+
+canvas.style.cursor = "grab";
+canvas.addEventListener("pointerdown", (e) => {
+  if (playing || !lastReadouts) return;
+  dragState = {
+    x: e.clientX,
+    y: e.clientY,
+    stageX: lastReadouts.stage.x,
+    stageY: lastReadouts.stage.y,
+    moved: false
+  };
+  canvas.style.cursor = "grabbing";
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!dragState || playing || !lastReadouts) return;
+  const rect = canvas.getBoundingClientRect();
+  const dxPx = ((e.clientX - dragState.x) * 1024) / Math.max(1, rect.width);
+  const dyPx = ((e.clientY - dragState.y) * 768) / Math.max(1, rect.height);
+  dragState.x = e.clientX;
+  dragState.y = e.clientY;
+  if (Math.hypot(dxPx, dyPx) < 0.5) return;
+  dragState.moved = true;
+  const { dx_m, dy_m } = screenDeltaToStage(dxPx, dyPx, lastReadouts);
+  const clampM = v => Math.max(-6e-4, Math.min(6e-4, v));
+  dragState.stageX = clampM(dragState.stageX + dx_m);
+  dragState.stageY = clampM(dragState.stageY + dy_m);
+  dragTarget = { stageX: dragState.stageX, stageY: dragState.stageY };
+  pumpDragLoop();
+});
+canvas.addEventListener("pointerup", async (e) => {
+  if (!dragState || playing) { dragState = null; return; }
+  const wasMoved = dragState.moved;
+  const finalPos = { stageX: dragState.stageX, stageY: dragState.stageY };
+  dragState = null;
+  canvas.style.cursor = "grab";
+  if (wasMoved) {
+    dragTarget = null;
+    while (dragLoopRunning) await new Promise(r => setTimeout(r, 20));
+    await manualExploreSet({ stageX: finalPos.stageX, stageY: finalPos.stageY, fastMove: false, res: "1024x768", dwell: 6e-7 });
+  }
+});
+canvas.addEventListener("wheel", (e) => {
+  if (playing || !lastReadouts) return;
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.25 : 0.8;
+  const newMag = Math.max(20, Math.min(100000, lastReadouts.mag * factor));
+  manualExploreSet({ mag: newMag });
+}, { passive: false });
+
+document.getElementById("btnCompact").onclick = async () => {
+  stopPlay();
+  compactMode = !compactMode;
+  const b = document.getElementById("btnCompact");
+  b.classList.toggle("active", compactMode);
+  b.textContent = `Skip Stationary Pauses: ${compactMode ? "ON" : "OFF"}`;
+  await initRun(runIdx);
+};
+
+function populateRunSelect() {
+  const sel = document.getElementById("runSelect");
+  sel.innerHTML = "";
+  runs.forEach((r, i) => {
+    const opt = document.createElement("option");
+    opt.value = i;
+    opt.textContent = `${r.name} (${r.telemetry.actions_used ?? "?"} acts, score ${r.telemetry.submission?.score ?? "—"})`;
+    sel.appendChild(opt);
+  });
+  sel.value = runIdx;
+}
+document.getElementById("runSelect").onchange = (e) => initRun(Number(e.target.value));
+
+async function handleUploadedFiles(fileList) {
+  let tel = null, trace = null, name = "custom-run";
+  try {
+    for (const f of fileList) {
+      const txt = await f.text();
+      if (f.name.endsWith(".json")) {
+        tel = JSON.parse(txt);
+        name = tel.challenge_id || f.name.replace(/\.json$/, "");
+      } else if (f.name.endsWith(".jsonl")) {
+        trace = txt.split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+      }
+    }
+  } catch (err) {
+    alert("Failed to parse telemetry file: " + (err && err.message ? err.message : err));
+    return;
+  }
+  if (!trace) { alert("Please include a trace.jsonl file."); return; }
+  runs.unshift({ name, telemetry: tel || { challenge_id: name, specimen: "soimems", brief: "Uploaded trace.jsonl" }, trace });
+  populateRunSelect();
+  await initRun(0);
+}
+
+document.getElementById("fileInput").onchange = (e) => handleUploadedFiles(e.target.files);
+const dz = document.getElementById("dropZone");
+dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
+dz.ondragleave = () => dz.classList.remove("dragover");
+dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("dragover"); handleUploadedFiles(e.dataTransfer.files); };
+
+const modal = document.getElementById("graphModal");
+document.getElementById("btnGraph").onclick = () => modal.classList.add("open");
+document.getElementById("btnCloseGraph").onclick = () => modal.classList.remove("open");
+modal.onclick = (e) => { if (e.target === modal) modal.classList.remove("open"); };
+
+(async () => {
+  populateRunSelect();
+  await waitForEngine();
+  await initRun(0);
+})();
+</script>
+</body>
+</html>

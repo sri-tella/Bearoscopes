@@ -14,6 +14,7 @@
         <a class="active" href="index.html">Overview</a>
         <a href="challenge-3-2.html">Challenge 3.2 (Defect Hunt)</a>
         <a href="challenge-3-3.html">Challenge 3.3 (Metrology)</a>
+        <a href="viewer.html">WebGL Viewer</a>
         <a href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">GitHub Repo</a>
       </nav>
     </div>
@@ -32,6 +33,7 @@
       <div class="cta-row">
         <a class="btn btn-primary" href="challenge-3-2.html">Read Challenge 3.2 Summary</a>
         <a class="btn btn-primary" href="challenge-3-3.html">Read Challenge 3.3 Summary</a>
+        <a class="btn btn-secondary" href="viewer.html">Launch Live WebGL Telemetry Viewer</a>
         <a class="btn btn-secondary" href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">View Source on GitHub</a>
       </div>
       <div class="badge-row">
@@ -114,6 +116,29 @@
             <a class="btn btn-outline" href="challenge-3-3.html">Open Challenge 3.3 Report</a>
           </p>
         </article>
+      </div>
+    </section>
+
+    <section class="section" id="webgl-viewer">
+      <div class="section-header">
+        <h2>Interactive WebGL SEM Telemetry Viewer</h2>
+        <span>Built by Nicholas Nolen (PR #1)</span>
+      </div>
+      <div class="card">
+        <span class="pill">Live Physics Replay</span>
+        <h3>Step-by-Step Three.js / WebGL Trace Inspector</h3>
+        <p>
+          Replay exact-seed <code>UniversalSEMAgent</code> runs directly in your browser using the
+          <code>standalone_sem.html</code> Three.js/WebGL physics engine driven by real <code>trace.jsonl</code> and
+          <code>telemetry.json</code> artifacts, or drag and drop your own run files.
+        </p>
+        <ul class="clean">
+          <li><strong>Live Tenengrad sharpness curves</strong> with Auto-Contrast, Patch Saliency (32x24), and Tenengrad Edge window filters.</li>
+          <li><strong>Physically scaled answer comparison</strong> (<code>Agent Answer</code> vs. <code>Actual Defect</code>), Execution Flow Graph modal, and cursor pan/zoom when paused.</li>
+        </ul>
+        <p style="margin-top: 1rem;">
+          <a class="btn btn-outline" href="viewer.html">Launch Live WebGL Telemetry Viewer</a>
+        </p>
       </div>
     </section>
 
