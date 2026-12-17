@@ -69,12 +69,16 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_benchmark_local(args: argparse.Namespace) -> int:
+    sec = EnvSecrets.from_env()
+    verify_vlm = getattr(args, "verify_vlm", False)
     cfg = AgentConfig(
         llm_backend=args.llm,
         use_dinov2=not args.no_dino,
+        always_verify_vlm=verify_vlm,
+        max_llm_calls=30 if verify_vlm else 5,
         verbose=args.verbose,
     )
-    agent = UniversalSEMAgent(config=cfg)
+    agent = UniversalSEMAgent(config=cfg, secrets=sec)
     tasks = build_benchmark_suite(seed=args.seed)
     if args.limit and args.limit > 0:
         tasks = tasks[: args.limit]
@@ -112,7 +116,11 @@ def _cmd_benchmark_local(args: argparse.Namespace) -> int:
         )
 
     print("-" * 92)
-    print(f"Passed: {passed}/{len(tasks)} | Total Score: {total_score:.1f} | LLM Calls: {agent.vlm.calls_used}")
+    print(
+        f"Passed: {passed}/{len(tasks)} | Total Score: {total_score:.1f} | "
+        f"LLM Calls: {agent.vlm.calls_used} | LLM Cost: ${agent.vlm.estimated_cost_usd:.4f} | "
+        f"LLM Latency: {agent.vlm.total_latency_s:.2f}s"
+    )
     return 0 if passed == len(tasks) else 1
 
 
@@ -254,6 +262,60 @@ def _cmd_register_3_2(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_claude_demo(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+    from sem_agent.llm.claude_tool_agent import ClaudeToolSEMAgent
+
+    sec = EnvSecrets.from_env()
+    if not sec.anthropic_api_key:
+        print("ANTHROPIC_API_KEY (or ANT_KEY) must be set in .env for claude-demo", file=sys.stderr)
+        return 1
+    cfg = AgentConfig(llm_backend="claude")
+    agent = ClaudeToolSEMAgent(config=cfg, secrets=sec)
+    suite = {t.challenge["id"]: t for t in build_benchmark_suite(seed=args.seed)}
+    wanted = [s.strip() for s in args.tasks.split(",") if s.strip()]
+    missing = [cid for cid in wanted if cid not in suite]
+    if missing:
+        print(f"Unknown task(s): {missing}. Available: {sorted(suite)}", file=sys.stderr)
+        return 1
+
+    results = []
+    print(f"Model: {cfg.claude_model}")
+    print(f"{'Challenge':20s} | {'Specimen':9s} | {'Result':6s} | {'Error':10s} | {'Tools':5s} | {'Acts':4s} | {'Wall(s)':7s} | {'Cost($)':7s}")
+    print("-" * 88)
+    for cid in wanted:
+        t = suite[cid]
+        sess = LocalSEMSession(specimen=t.specimen, seed=t.seed, challenge=t.challenge, truth=t.truth)
+        res = agent.solve(sess, t.challenge, truth=t.truth)
+        results.append(res)
+        status = "PASS" if res.correct else "FAIL"
+        print(
+            f"{res.challenge_id:20s} | {res.specimen:9s} | {status:6s} | {res.error_str:10s} | "
+            f"{res.tool_calls:5d} | {res.actions_used:4d} | {res.wall_elapsed_s:7.2f} | {res.estimated_cost_usd:7.4f}"
+        )
+
+    passed = sum(1 for r in results if r.correct)
+    tot_cost = sum(r.estimated_cost_usd for r in results)
+    tot_wall = sum(r.wall_elapsed_s for r in results)
+    tot_tools = sum(r.tool_calls for r in results)
+    tot_alarms = sum(r.touch_alarms for r in results)
+    print("-" * 88)
+    print(
+        f"Passed: {passed}/{len(results)} | Tool Calls: {tot_tools} | "
+        f"Touch Alarms: {tot_alarms} | Total Wall: {tot_wall:.2f}s | Total Cost: ${tot_cost:.4f}"
+    )
+    if args.save_json:
+        p = Path(args.save_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps([asdict(r) for r in results], indent=2))
+    return 0 if passed == len(results) else 1
+
+
+def _cmd_mcp_serve(args: argparse.Namespace) -> int:
+    from sem_agent.mcp_server import serve_stdio
+    return serve_stdio()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sem-agent", description="Universal SEM Autonomous Agent CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -268,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--seed", type=int, default=101)
     p_bm.add_argument("--limit", type=int, default=0)
     p_bm.add_argument("--no-dino", action="store_true")
+    p_bm.add_argument("--verify-vlm", action="store_true", help="Force VLM visual QA verification on every task")
     p_bm.add_argument("--verbose", action="store_true")
     p_bm.set_defaults(func=_cmd_benchmark_local)
 
@@ -296,6 +359,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--operator", required=True)
     p_reg.add_argument("--join", action="store_true", help="Join an existing team using invite_code_3_2 as team_code")
     p_reg.set_defaults(func=_cmd_register_3_2)
+
+    p_cd = sub.add_parser("claude-demo", help="Run native Anthropic tool_use SEM agent on offline physics twin")
+    p_cd.add_argument(
+        "--tasks",
+        default="um-mems-width,um-asic-pad,um-tilt-height,hunt-broken-wire",
+        help="Comma-separated offline physics twin challenge IDs",
+    )
+    p_cd.add_argument("--seed", type=int, default=101)
+    p_cd.add_argument("--save-json", default="")
+    p_cd.set_defaults(func=_cmd_claude_demo)
+
+    p_mcp = sub.add_parser("mcp-serve", help="Run stdio MCP server exposing offline SEM tools")
+    p_mcp.set_defaults(func=_cmd_mcp_serve)
 
     return p
 

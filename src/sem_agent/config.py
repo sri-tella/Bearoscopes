@@ -69,8 +69,11 @@ class AgentConfig:
     minimax_vlm_url: str = field(
         default_factory=lambda: os.environ.get("MINIMAX_VLM_URL", "https://api.minimax.io/v1/coding_plan/vlm")
     )
-    claude_model: str = "claude-fable-5-2"
+    claude_model: str = field(
+        default_factory=lambda: os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
+    )
     max_llm_calls: int = 5
+    always_verify_vlm: bool = False
     budget_safety_fraction: float = 0.85
     max_actions_default: int = 180
     max_time_default_s: float = 600.0

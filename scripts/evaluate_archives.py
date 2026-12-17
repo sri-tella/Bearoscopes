@@ -54,19 +54,21 @@ def projected_score(err: float, tol: float, charged_s: float) -> float:
     return 1000.0 * q * math.exp(-charged_s / 900.0)
 
 
-def main() -> None:
-    print(f"{'Task':22s} {'Run':5s} {'Pred':>18s} {'Err':>10s} {'q':>7s} {'S@5s':>7s} {'S@15s':>7s} {'geo4':>6s}")
-    print("-" * 92)
+def main(runs_dir: Path | None = None) -> None:
+    base_dir = runs_dir if runs_dir is not None else RUNS_DIR
     best_q_scores: dict[str, float] = {}
+    found_count = 0
+    rows: list[str] = []
     for cid in TOLS:
         tol, tkind = TOLS[cid]
         truth = TRUTH[cid]
         for who in ("sri", "nick"):
-            d = RUNS_DIR / f"scored_{who}_{cid}"
+            d = base_dir / f"scored_{who}_{cid}"
             img_p = d / "hq_raw_u16.png"
             tr_p = d / "trace.jsonl"
             if not (img_p.exists() and tr_p.exists()):
                 continue
+            found_count += 1
             im = cv2.imread(str(img_p), cv2.IMREAD_UNCHANGED)
             acqs = [json.loads(l) for l in tr_p.read_text().splitlines() if l.strip()]
             acqs = [e for e in acqs if e.get("op") == "acquire"]
@@ -116,7 +118,21 @@ def main() -> None:
             s5 = projected_score(err, tol, 5.0)
             s15 = projected_score(err, tol, 15.0)
             best_q_scores[cid] = max(best_q_scores.get(cid, 0.0), q)
-            print(f"{cid:22s} {who:5s} {pred_str:>18s} {err_str:>10s} {q:7.4f} {s5:7.2f} {s15:7.2f} {geo4:6.2f}")
+            rows.append(f"{cid:22s} {who:5s} {pred_str:>18s} {err_str:>10s} {q:7.4f} {s5:7.2f} {s15:7.2f} {geo4:6.2f}")
+
+    if found_count == 0:
+        print(
+            f"No scored 16-bit archives found in {base_dir} (runs/scored_<operator>_<cid>/ is gitignored).\n"
+            "On a fresh clone, run offline verification instead:\n"
+            "  uv run --no-sync pytest -q\n"
+            "  uv run --no-sync sem-agent benchmark-local --llm rule --no-dino"
+        )
+        return
+
+    print(f"{'Task':22s} {'Run':5s} {'Pred':>18s} {'Err':>10s} {'q':>7s} {'S@5s':>7s} {'S@15s':>7s} {'geo4':>6s}")
+    print("-" * 92)
+    for row in rows:
+        print(row)
 
     tot_s5 = sum(q * 1000.0 * math.exp(-5.0 / 900.0) for q in best_q_scores.values())
     tot_s15 = sum(q * 1000.0 * math.exp(-15.0 / 900.0) for q in best_q_scores.values())

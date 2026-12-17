@@ -15,7 +15,7 @@
         <a href="challenge-3-2.html">Challenge 3.2 (Defect Hunt)</a>
         <a href="challenge-3-3.html">Challenge 3.3 (Metrology)</a>
         <a href="viewer.html">WebGL Viewer</a>
-        <a href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">GitHub Repo</a>
+        <a href="https://github.com/sri-tella/Bearoscopes" target="_blank" rel="noopener">GitHub Repo</a>
       </nav>
     </div>
   </header>
@@ -25,37 +25,37 @@
       <div class="kicker">Machine Learning for Microscopy Hackathon 3</div>
       <h1>Universal SEM Autonomous Agent</h1>
       <p class="lead">
-        A hybrid hierarchical computer-vision and vision-language agent built by Team Bearoscopes for autonomous
+        A hybrid neuro-symbolic computer-vision and vision-language agent built by Team Bearoscopes (<strong>Baylor University, USA &mdash; Student Team</strong>) for autonomous
         scanning electron microscopy across both <strong>Challenge 3.2 (SEM Defect Hunt)</strong> and
-        <strong>Challenge 3.3 (Universal SEM Metrology)</strong>, with all built-in microscope
+        <strong>Challenge 3.3 (Universal SEM Metrology)</strong>, including 20&ndash;25 kV BSE subsurface imaging and eucentric tilt 3D recovery, with all built-in microscope
         <code>auto*</code> routines locked.
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="challenge-3-2.html">Read Challenge 3.2 Summary</a>
         <a class="btn btn-primary" href="challenge-3-3.html">Read Challenge 3.3 Summary</a>
         <a class="btn btn-secondary" href="viewer.html">Launch Live WebGL Telemetry Viewer</a>
-        <a class="btn btn-secondary" href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">View Source on GitHub</a>
+        <a class="btn btn-secondary" href="https://github.com/sri-tella/Bearoscopes" target="_blank" rel="noopener">View Source on GitHub</a>
       </div>
       <div class="badge-row">
         <div class="stat-card">
           <div class="stat-label">Challenge 3.2 Scored</div>
           <div class="stat-value">8,528.85 / 9,000</div>
-          <div class="stat-sub">9/9 solved, Rank #2 overall, 0 alarms</div>
+          <div class="stat-sub">9/9 solved, Rank #2 overall, 0 alarms, deterministic fast-path</div>
         </div>
         <div class="stat-card">
           <div class="stat-label">Challenge 3.3 Unified</div>
           <div class="stat-value">16 / 16 Tasks</div>
-          <div class="stat-sub">4 specimens, 0.02% to 2.78% offline twin error</div>
+          <div class="stat-sub">4 specimens, 0.01% to 2.78% offline twin error</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Real SEM Benchmarks</div>
-          <div class="stat-value">47,381 Images</div>
-          <div class="stat-sub">8 public datasets (97.27% Carinthia-S hit rate)</div>
+          <div class="stat-label">Claude Tool-Use &amp; QA</div>
+          <div class="stat-value">4 / 4 PASS</div>
+          <div class="stat-sub">claude-sonnet-4-6 tool_use + visual QA + stdio MCP</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Test &amp; Optics Gates</div>
-          <div class="stat-value">59 Pytest Pass</div>
-          <div class="stat-sub">4/4 pyMOE PASS, 18/18 live practice sweeps PASS</div>
+          <div class="stat-label">Test &amp; Real-SEM Gates</div>
+          <div class="stat-value">64 Pytest Pass</div>
+          <div class="stat-sub">4/4 pyMOE PASS, 47,381 real SEMs (97.27% Carinthia-S)</div>
         </div>
       </div>
     </div>
@@ -110,7 +110,7 @@
           <ul class="clean">
             <li><strong>Deterministic compiler (&lt;1 ms)</strong> selects specimen, tolerance, and detector physics.</li>
             <li><strong>Physics-routed acquisition:</strong> 4 to 10 kV ETD surface mode, 20 to 25 kV BSE subsurface penetration, and eucentric tilt projection (<code>H = L_proj / sin(tilt)</code>).</li>
-            <li><strong>16/16 offline physics twin PASS</strong> (0.02% to 2.78% rel error) + <strong>4/4 pyMOE PASS</strong>.</li>
+            <li><strong>16/16 offline physics twin PASS</strong> (0.01% to 2.78% rel error) + <strong>4/4 pyMOE PASS</strong>.</li>
           </ul>
           <p style="margin-top: 1rem;">
             <a class="btn btn-outline" href="challenge-3-3.html">Open Challenge 3.3 Report</a>
@@ -164,11 +164,12 @@
           </p>
         </div>
         <div class="card">
-          <h3>Multi-Tier VLM &amp; Perception</h3>
+          <h3>Multi-Tier VLM, Claude Tool-Use &amp; MCP</h3>
           <p>
-            High-confidence detections execute deterministically, backed by
-            <code>AnomalyDINO</code> (<code>dinov2_vits14</code>), periodic self-subtraction, local Apple Silicon
-            <code>Qwen2.5-VL-7B</code>, MiniMax VLM, and Claude Sonnet rescue.
+            High-confidence detections execute deterministically (0 wasted VLM calls on scored runs), while novel
+            briefs, visual QA (<code>--verify-vlm</code>: 4/4 PASS, $0.008), and closed-loop <code>tool_use</code>
+            control (<code>claude-demo</code>: 4/4 PASS, 0 alarms, $0.24) run on <code>claude-sonnet-4-6</code>,
+            plus <code>sem-agent mcp-serve</code>, Apple Silicon <code>Qwen2.5-VL-7B</code>, and Kodiak 72B.
           </p>
         </div>
       </div>
@@ -179,19 +180,23 @@
         <h2>Reproducibility &amp; Quickstart</h2>
       </div>
       <div class="card">
-        <pre><code>git clone -b sem-agent https://github.com/sri-tella/Bearoscopes.git
+        <pre><code>git clone https://github.com/sri-tella/Bearoscopes.git
 cd Bearoscopes
 uv sync
 
-# Run full offline unit, alignment, metrology, defect-hunt, and replay test suite (59 passed, 2 skipped)
+# Run full offline unit, alignment, metrology, defect-hunt, MCP, and replay test suite (64 passed, 2 skipped)
 uv run --no-sync pytest -q
 
 # Run 20-task offline physics twin benchmark (16 Challenge 3.3 + 4 Challenge 3.2 tasks)
 uv run --no-sync sem-agent benchmark-local --llm rule --no-dino
 
-# Validate pyMOE diffractive optics &amp; 16-bit Challenge 3.2 archive replay ceiling
-uv run --no-sync python scripts/validate_pymoe_geometry.py
-uv run --no-sync python scripts/evaluate_archives.py</code></pre>
+# Run Anthropic Claude visual QA &amp; native tool_use closed-loop SEM demos (requires ANTHROPIC_API_KEY)
+uv run --no-sync sem-agent benchmark-local --llm claude --verify-vlm --limit 4 --no-dino
+uv run --no-sync sem-agent claude-demo --tasks um-mems-width,um-asic-pad,um-tilt-height,hunt-broken-wire --seed 101
+
+# Launch stdio MCP server &amp; validate pyMOE optics
+uv run --no-sync sem-agent mcp-serve
+uv run --no-sync python scripts/validate_pymoe_geometry.py</code></pre>
       </div>
     </section>
 
@@ -201,12 +206,13 @@ uv run --no-sync python scripts/evaluate_archives.py</code></pre>
       </div>
       <div class="card">
         <p style="margin: 0;">
+          <strong>Affiliation:</strong> Baylor University (Waco, TX, USA &mdash; Student Team)<br />
           <strong>Members:</strong> Sri Tella (Team Leader), Nicholas, Liam, Joseph, and Banny.<br />
           <strong>Submission Links:</strong>
           <a href="challenge-3-2.html">Challenge 3.2 Summary</a> |
           <a href="challenge-3-3.html">Challenge 3.3 Summary</a> |
-          <a href="https://github.com/sri-tella/Bearoscopes/blob/sem-agent/submissions/video_scripts.md" target="_blank" rel="noopener">Video Walkthrough Scripts</a> |
-          <a href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">GitHub Repository (<code>sem-agent</code>)</a>
+          <a href="https://github.com/sri-tella/Bearoscopes/blob/main/submissions/video_scripts.md" target="_blank" rel="noopener">Video Walkthrough Scripts</a> |
+          <a href="https://github.com/sri-tella/Bearoscopes" target="_blank" rel="noopener">GitHub Repository (<code>main</code>)</a>
         </p>
       </div>
     </section>

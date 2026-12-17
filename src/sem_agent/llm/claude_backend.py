@@ -18,7 +18,7 @@ from sem_agent.llm.base import (
     extract_json_block,
 )
 from sem_agent.llm.rule_backend import RuleVisionLLM
-from sem_agent.task_spec import TaskSpec
+from sem_agent.task_spec import TaskKind, TaskSpec, parse_task_deterministic
 
 
 class ClaudeVisionLLM(VisionLLM):
@@ -27,7 +27,7 @@ class ClaudeVisionLLM(VisionLLM):
     def __init__(
         self,
         api_key: str,
-        model_name: str = "claude-fable-5-2",
+        model_name: str = "claude-sonnet-4-6",
         max_calls: int = 3,
         workspace_id: str = "",
     ) -> None:
@@ -124,3 +124,48 @@ class ClaudeVisionLLM(VisionLLM):
             fb = self._fallback.verify_result(annotated_rgb, spec, proposal)
             fb.issue = f"claude_verify_fallback:{type(exc).__name__}"
             return fb
+
+    def parse_task(self, challenge_desc: dict[str, Any]) -> TaskSpec:
+        """Compile brief deterministically first; use Claude for novel generic briefs."""
+        spec = parse_task_deterministic(challenge_desc)
+        if spec.task_kind not in (TaskKind.GENERIC_MEASURE, TaskKind.GENERIC_LOCATE):
+            return spec
+        if not self.can_call():
+            return spec
+        allowed = ", ".join(k.value for k in TaskKind)
+        prompt = (
+            "Classify this SEM challenge brief into the closest TaskKind.\n"
+            f"Challenge: {challenge_desc}\n"
+            f"Allowed task_kind values: {allowed}\n"
+            'Respond ONLY with JSON: {"task_kind": str, "requires_bse_high_hv": bool, "requires_tilt": bool, "target_hint": str}.'
+        )
+        t0 = time.monotonic()
+        try:
+            msg = self._client.messages.create(
+                model=self.model_name,
+                max_tokens=512,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            self.total_latency_s += time.monotonic() - t0
+            self.calls_used += 1
+            usage = getattr(msg, "usage", None)
+            if usage is not None:
+                in_tok = int(getattr(usage, "input_tokens", 0) or 0)
+                out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+                self.input_tokens += in_tok
+                self.output_tokens += out_tok
+                self.estimated_cost_usd += (in_tok * 3.0 + out_tok * 15.0) / 1_000_000.0
+            parts = [getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text"]
+            data = extract_json_block("\n".join(parts))
+            updates: dict[str, Any] = {}
+            if "task_kind" in data:
+                updates["task_kind"] = TaskKind(str(data["task_kind"]))
+            if "requires_bse_high_hv" in data:
+                updates["requires_bse_high_hv"] = bool(data["requires_bse_high_hv"])
+            if "requires_tilt" in data:
+                updates["requires_tilt"] = bool(data["requires_tilt"])
+            if data.get("target_hint"):
+                updates["target_hint"] = str(data["target_hint"])
+            return spec.model_copy(update=updates)
+        except Exception:
+            return spec

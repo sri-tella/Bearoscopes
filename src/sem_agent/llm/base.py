@@ -43,7 +43,19 @@ class Verification(BaseModel):
 
 
 def build_verify_prompt(spec: TaskSpec, proposal: dict[str, Any]) -> str:
-    """Strict visual-QC prompt requiring genuine defect evidence before approval."""
+    """Strict visual-QC prompt tailored to metrology measurement vs defect localization."""
+    if spec.answer_type == "measure":
+        return (
+            "You are a strict SEM metrology quality-control verifier inspecting an annotated micrograph overlay.\n"
+            f"Specimen: {spec.specimen}. Task: {spec.task_kind.value} ({spec.target_hint}).\n"
+            f"Proposed measurement: {proposal}.\n"
+            "Inspect the visual overlay (caliper lines, edge markers, pitch ticks, or feature contours) and verify:\n"
+            "1. The annotated overlay aligns cleanly with the requested target structure rather than background noise or a wrong layer.\n"
+            "2. The proposed numerical value (in meters or dimensionless ratio) is physically plausible for this micrograph.\n"
+            "Set approved=true if the overlay correctly locks onto the target feature, or approved=false with an explanation and optional pixel shift.\n"
+            'Respond ONLY with JSON: {"approved": bool, "confidence": float, '
+            '"issue": "short string or empty", "shift_px": [dx_px, dy_px]}.'
+        )
     return (
         "You are a strict quality-control verifier inspecting an SEM micrograph overlay.\n"
         f"Task: {spec.task_kind.value} ({spec.target_hint}). Proposed: {proposal}.\n"

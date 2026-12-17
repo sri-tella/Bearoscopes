@@ -1,7 +1,7 @@
 # Challenge 3.3: Universal SEM Metrology - Project Summary
 
-**Team:** Bearoscopes (Sri Tella [Team Leader], Nicholas, Liam, Joseph, Banny)  
-**Repository:** [https://github.com/sri-tella/Bearoscopes/tree/sem-agent](https://github.com/sri-tella/Bearoscopes/tree/sem-agent)  
+**Team:** Bearoscopes — Baylor University (Waco, TX, USA — Student Team): Sri Tella [Team Leader], Nicholas, Liam, Joseph, Banny  
+**Repository:** [https://github.com/sri-tella/Bearoscopes](https://github.com/sri-tella/Bearoscopes)  
 **Project Page:** [https://sri-tella.github.io/Bearoscopes/challenge-3-3.html](https://sri-tella.github.io/Bearoscopes/challenge-3-3.html)
 
 ---
@@ -61,13 +61,17 @@ All 16 routines in `src/sem_agent/perception/metrology.py` operate on 16-bit raw
 | `um-asic-m3-width` | `asic` | M3 track width (band 3) | 25 kV BSE | 2.5% | 0.02% | 34 |
 | `um-asic-m4-width` | `asic` | M4 track width (band 4) | 25 kV BSE | 2.0% | 0.43% | 28 |
 | `um-lens-diameter` | `metalens` | Circular metalens outer diameter | ETD Surface | 1.0% | 0.04% | 28 |
-| `um-lens-period` | `metalens` | Square test lattice period | ETD Surface | 1.5% | 0.04% | 32 |
+| `um-lens-period` | `metalens` | Square test lattice period | ETD Surface | 1.5% | 0.01% | 32 |
 | `um-lens-pillar-diameter` | `metalens` | Pillar top diameter | ETD High-Mag | 3.0% | 0.14% | 32 |
 
 ### Key Verification Results
-- **20-Task Offline Physics Twin Benchmark (`benchmark-local --llm rule --no-dino`):** **20/20 PASS** (`18,174.7 / 20,000` total score). All 16 Challenge 3.3 tasks pass within `0.02%` to `2.78%` relative error in `27` to `55` actions (`0.57s` to `1.25s` per task).
-- **Diffractive Optics Validation (`INLnano/pyMOE`):** **4/4 PASS** (`fresnel_lens_diameter` `0.298%`, `grating_pitch` `0.018%`, `grating_duty` `2.011%`, `lattice_period` `0.146%`).
-- **Automated Test Suite (`pytest -q`):** **59 passed, 2 skipped** covering column alignment, all 16 metrology tasks, 4 defect hunt tasks, real-SEM metrology edge cases, controller safety guards, and 18 scored archive replays.
+- **20-Task Offline Physics Twin Benchmark (`benchmark-local --llm rule --no-dino`):** **20/20 PASS** (`18,180.9 / 20,000` total score). All 16 Challenge 3.3 tasks pass within `0.01%` to `2.78%` relative error in `27` to `55` actions (`0.58s` to `1.27s` per task).
+- **Anthropic Claude (`claude-sonnet-4-6`) Tool-Use, Visual QA & MCP:**
+  - Native `tool_use` closed-loop control (`sem-agent claude-demo`): **4/4 PASS** (`0` touch alarms, `26` tool calls, `86.51s`, `$0.2438`) across `um-mems-width` (`0.32%`), `um-asic-pad` (`0.05%` buried 25 kV BSE), `um-tilt-height` (`0.05%` eucentric tilt), and `hunt-broken-wire` (`0.05 µm`).
+  - Visual QA overlay verification (`--llm claude --verify-vlm --limit 4 --no-dino`): **4/4 PASS** (`3,622.3` score, `4` Claude verification calls, `$0.0080`, `4.71s` LLM latency).
+  - Stdio MCP server (`sem-agent mcp-serve`): exposes `sem_list_tasks`, `sem_compile_brief`, `sem_run_offline_task`, and `sem_check_safety_bounds`.
+- **Diffractive Optics Validation (`INLnano/pyMOE`):** **4/4 PASS** (`fresnel_lens_diameter` `0.298%`, `grating_pitch` `0.018%`, `grating_duty` `2.011%`, `lattice_period` `0.011%`).
+- **Automated Test Suite (`pytest -q`):** **64 passed, 2 skipped** covering column alignment, all 16 metrology tasks, 4 defect hunt tasks, real-SEM metrology edge cases, controller safety guards, MCP/Claude tool-use, and 18 scored archive replays.
 - **Unscored Locked-`auto*` Remote Sandbox Probe:** Validated live remote microscope acquisition with all `auto*` actions blocked (`0` touch alarms across verified `soimems`, `photonic`, `asic`, and `metalens` runs in `23` to `62` actions).
 
 ---
@@ -78,5 +82,6 @@ All 16 routines in `src/sem_agent/perception/metrology.py` operate on 16-bit raw
 uv sync
 uv run --no-sync pytest -q
 uv run --no-sync sem-agent benchmark-local --llm rule --no-dino
+uv run --no-sync sem-agent claude-demo
 uv run --no-sync python scripts/validate_pymoe_geometry.py
 ```

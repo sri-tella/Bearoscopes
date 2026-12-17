@@ -305,6 +305,8 @@ class StreamFrameBuffer:
 class SEMEnvWrapper:
     """Deterministic safety, clamping, retry, and telemetry wrapper for a SEM session."""
 
+    _REMOTE_SCHEMA_CACHE: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+
     def __init__(
         self,
         session: Any,
@@ -312,12 +314,16 @@ class SEMEnvWrapper:
         budget_time_s: float = 600.0,
         safety_fraction: float = 0.85,
         timing: str = "wall",
+        cached_schema: dict[str, Any] | None = None,
+        blocked_actions: set[str] | None = None,
+        challenge_desc: dict[str, Any] | None = None,
     ) -> None:
         self.session = session
         self.budget_actions = int(budget_actions)
         self.budget_time_s = float(budget_time_s)
         self.safety_fraction = float(safety_fraction)
         self.timing = timing
+        self._blocked_actions: set[str] = set(blocked_actions or ())
         self.telemetry = TelemetryRecord()
         self.last_stream_box: tuple[int, int, int, int] = (0, 0, 1024, 768)
         self._stream: StreamFrameBuffer | None = None
@@ -330,12 +336,15 @@ class SEMEnvWrapper:
             self._stream.start()
 
         t_init = time.monotonic()
-        self._schema: dict[str, Any] = patient_call(self.session.schema)
-        self.telemetry.http_calls += 1
+        if cached_schema is not None:
+            self._schema = cached_schema
+        else:
+            self._schema = patient_call(self.session.schema)
+            self.telemetry.http_calls += 1
         self._controls_meta: dict[str, dict[str, Any]] = {
             c["key"]: c for c in self._schema.get("controls", [])
         }
-        self._allowed_actions: set[str] = set(self._schema.get("actions", []))
+        self._allowed_actions: set[str] = set(self._schema.get("actions", [])) - self._blocked_actions
         self._frame_time_cache: dict[tuple[Any, ...], float] = {}
         self.optical_cal: dict[str, Any] = {
             "stig_calibrated": False,
@@ -358,6 +367,11 @@ class SEMEnvWrapper:
         self._start_sim_t: float = float(self._last_readouts.get("t", 0.0))
         if "frameTime" in self._last_readouts:
             self._frame_time_cache[self._frame_time_key()] = float(self._last_readouts["frameTime"])
+
+    @property
+    def is_remote(self) -> bool:
+        """True when wrapping a remote semtwin.Session rather than LocalSEMSession."""
+        return bool(hasattr(self.session, "client") and hasattr(self.session.client, "url"))
 
     def _frame_time_key(self) -> tuple[Any, ...]:
         c = self._last_controls

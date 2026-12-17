@@ -1,7 +1,7 @@
 # Challenge 3.2: SEM Defect Hunt - Project Summary
 
-**Team:** Bearoscopes (Sri Tella [Team Leader], Nicholas, Liam, Joseph, Banny)  
-**Repository:** [https://github.com/sri-tella/Bearoscopes/tree/sem-agent](https://github.com/sri-tella/Bearoscopes/tree/sem-agent)  
+**Team:** Bearoscopes — Baylor University (Waco, TX, USA — Student Team): Sri Tella [Team Leader], Nicholas, Liam, Joseph, Banny  
+**Repository:** [https://github.com/sri-tella/Bearoscopes](https://github.com/sri-tella/Bearoscopes)  
 **Project Page:** [https://sri-tella.github.io/Bearoscopes/challenge-3-2.html](https://sri-tella.github.io/Bearoscopes/challenge-3-2.html)
 
 ---
@@ -10,7 +10,7 @@
 
 Challenge 3.2 (`sem-defect-hunt`) evaluates autonomous scanning electron microscope (SEM) agents across 9 physical defect localization and quantitative measurement tasks (`hunt-patch-unetched`, `hunt-patch-etched`, `hunt-pad-crack`, `hunt-particle-find`, `hunt-particle-size`, `hunt-track-short`, `hunt-track-crack`, `hunt-gap-particle`, and `hunt-cone-angle`). Each scored challenge starts far from the target with severe column misalignment, defocus, astigmatism, stage tilt, and scan rotation, while locking all built-in microscope `auto*` routines (`autoFocus`, `autoStig`, `autoCB`, `autoSource`, `autoLens`, `autoStigCentre`). Every operator receives **one attempt per task** with no restarts under a strict budget of **150 actions** and **600 simulated seconds**, including the final submission action.
 
-Team Bearoscopes built a unified hybrid computer-vision and multi-tier vision-language agent (`UniversalSEMAgent`) that solved **9/9 tasks on scored one-attempt evaluation** with a **Team Best score of 8,528.85 / 9,000 (Rank #2 overall)**, **0 touch alarms**, and **0 charging artifacts** on the scored runs.
+Team Bearoscopes built a unified hybrid neuro-symbolic computer-vision and vision-language agent (`UniversalSEMAgent`) that solved **9/9 tasks on scored one-attempt evaluation** with a **Team Best score of 8,528.85 / 9,000 (Rank #2 overall)**, **0 touch alarms**, and **0 charging artifacts**. High-confidence detections execute deterministically (`0` wasted LLM calls on scored runs), while ambiguous detections and closed-loop instrument sessions escalate to Anthropic Claude (`claude-sonnet-4-6`), local Apple Silicon `Qwen2.5-VL-7B`, or MiniMax VLM.
 
 ![Challenge 3.2 Pipeline Overview](../docs/assets/pipeline_3_2_defect_hunt.png)
 
@@ -67,5 +67,7 @@ Each task compiles deterministically in under 1 ms (`src/sem_agent/task_spec.py`
 uv sync
 uv run --no-sync pytest -q
 uv run --no-sync sem-agent benchmark-local --llm rule --no-dino
+uv run --no-sync sem-agent claude-demo --tasks um-mems-width,um-asic-pad,um-tilt-height,hunt-broken-wire --seed 101
+# Evaluates local runs/scored_* 16-bit archives (exits cleanly with instructions on fresh clones)
 uv run --no-sync python scripts/evaluate_archives.py
 ```

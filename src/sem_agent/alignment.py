@@ -636,6 +636,138 @@ class MicroscopeAligner:
             _parse_px_metric(str(panel_final.get("scMeta", ""))),
         )
 
+    def align_column_analytic(
+        self,
+        env: SEMEnvWrapper,
+        final_mag: float | None = None,
+    ) -> tuple[float, float, float]:
+        """Fast 1-pass closed-form analytic column solver (gun + aperture + stig-centre)."""
+        w0 = env.wait(0.15)
+        ro0 = (w0.get("readouts") if isinstance(w0, dict) else None) or env._last_readouts or env.readouts()
+        T0 = float(ro0.get("gunTransmission", 1.0))
+        panel0 = ro0.get("panel", {}) or {}
+        ap0 = _parse_px_metric(str(panel0.get("apMeta", "")))
+        sc0 = _parse_px_metric(str(panel0.get("scMeta", "")))
+
+        if T0 >= 0.985 and ap0 <= 0.5 and sc0 <= 0.5:
+            if final_mag is not None and float(env._last_controls.get("mag", 0.0)) != final_mag:
+                env.set(mag=final_mag)
+            return T0, ap0, sc0
+
+        mux_keys = ("gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY")
+        if T0 <= 1e-5 or not all(env.has_control(k) for k in mux_keys) or env.budget_exhausted():
+            return self._align_column_readouts(env, final_mag=final_mag)
+
+        if not all(k in env._last_controls for k in mux_keys):
+            env.get()
+        ctrl = env._last_controls
+        base = {k: float(ctrl.get(k, 0.0)) for k in mux_keys}
+
+        def _ro_vals(w_reply: Any) -> tuple[float, float, float]:
+            r = (w_reply.get("readouts") if isinstance(w_reply, dict) else None) or env._last_readouts or env.readouts()
+            p = r.get("panel", {}) or {}
+            return (
+                float(r.get("gunTransmission", 1.0)),
+                _parse_px_metric(str(p.get("apMeta", ""))),
+                _parse_px_metric(str(p.get("scMeta", ""))),
+            )
+
+        T_cur, ap_cur, sc_cur = T0, ap0, sc0
+        for d_nom in (0.20, 0.10):
+            if env.budget_exhausted():
+                break
+            d_map: dict[str, float] = {}
+            for k in ("gtX", "gtY", "gsX", "gsY"):
+                bnds = env.control_bounds(k)
+                lo_b, hi_b = (float(bnds[0]), float(bnds[1])) if bnds else (-1.0, 1.0)
+                if base[k] + d_nom <= hi_b:
+                    d_map[k] = d_nom
+                elif base[k] - d_nom >= lo_b:
+                    d_map[k] = -d_nom
+                else:
+                    return self._align_column_readouts(env, final_mag=final_mag)
+            for k in ("apX", "apY", "scX", "scY"):
+                bnds = env.control_bounds(k)
+                lo_b, hi_b = (float(bnds[0]), float(bnds[1])) if bnds else (-1.0, 1.0)
+                d_sym = min(d_nom, hi_b - base[k], base[k] - lo_b)
+                if d_sym < 0.04:
+                    return self._align_column_readouts(env, final_mag=final_mag)
+                d_map[k] = float(d_sym)
+
+            env.set(gtX=base["gtX"] + d_map["gtX"], apX=base["apX"] + d_map["apX"], scX=base["scX"] + d_map["scX"])
+            T1, ap1, sc1 = _ro_vals(env.wait(0.15))
+
+            env.set(
+                gtX=base["gtX"],
+                gtY=base["gtY"] + d_map["gtY"],
+                apX=base["apX"],
+                apY=base["apY"] + d_map["apY"],
+                scX=base["scX"],
+                scY=base["scY"] + d_map["scY"],
+            )
+            T2, ap2, sc2 = _ro_vals(env.wait(0.15))
+
+            env.set(
+                gtY=base["gtY"],
+                gsX=base["gsX"] + d_map["gsX"],
+                apY=base["apY"],
+                apX=base["apX"] - d_map["apX"],
+                scY=base["scY"],
+                scX=base["scX"] - d_map["scX"],
+            )
+            T3, ap3, sc3 = _ro_vals(env.wait(0.15))
+
+            env.set(
+                gsX=base["gsX"],
+                gsY=base["gsY"] + d_map["gsY"],
+                apX=base["apX"],
+                apY=base["apY"] - d_map["apY"],
+                scX=base["scX"],
+                scY=base["scY"] - d_map["scY"],
+            )
+            T4, ap4, sc4 = _ro_vals(env.wait(0.15))
+
+            sol: dict[str, float] = {k: base[k] for k in mux_keys}
+            if T_cur > 1e-5 and T1 > 1e-5:
+                sol["gtX"] = base["gtX"] + 0.5 * d_map["gtX"] + (0.06 / (2.0 * d_map["gtX"])) * math.log(T1 / T_cur)
+            if T_cur > 1e-5 and T2 > 1e-5:
+                sol["gtY"] = base["gtY"] + 0.5 * d_map["gtY"] + (0.06 / (2.0 * d_map["gtY"])) * math.log(T2 / T_cur)
+            if T_cur > 1e-5 and T3 > 1e-5:
+                sol["gsX"] = base["gsX"] + 0.5 * d_map["gsX"] + (0.10 / (2.0 * d_map["gsX"])) * math.log(T3 / T_cur)
+            if T_cur > 1e-5 and T4 > 1e-5:
+                sol["gsY"] = base["gsY"] + 0.5 * d_map["gsY"] + (0.10 / (2.0 * d_map["gsY"])) * math.log(T4 / T_cur)
+
+            k2_apx = (ap1 * ap1 + ap3 * ap3 - 2.0 * ap_cur * ap_cur) / (2.0 * d_map["apX"] * d_map["apX"])
+            k2_apy = (ap2 * ap2 + ap4 * ap4 - 2.0 * ap_cur * ap_cur) / (2.0 * d_map["apY"] * d_map["apY"])
+            ks_ap = [v for v in (k2_apx, k2_apy) if v > 1.0]
+            if ks_ap:
+                k2_ap = sum(ks_ap) / len(ks_ap)
+                sol["apX"] = base["apX"] - (ap1 * ap1 - ap3 * ap3) / (4.0 * d_map["apX"] * k2_ap)
+                sol["apY"] = base["apY"] - (ap2 * ap2 - ap4 * ap4) / (4.0 * d_map["apY"] * k2_ap)
+
+            k2_scx = (sc1 * sc1 + sc3 * sc3 - 2.0 * sc_cur * sc_cur) / (2.0 * d_map["scX"] * d_map["scX"])
+            k2_scy = (sc2 * sc2 + sc4 * sc4 - 2.0 * sc_cur * sc_cur) / (2.0 * d_map["scY"] * d_map["scY"])
+            ks_sc = [v for v in (k2_scx, k2_scy) if v > 0.25]
+            if ks_sc:
+                k2_sc = sum(ks_sc) / len(ks_sc)
+                sol["scX"] = base["scX"] - (sc1 * sc1 - sc3 * sc3) / (4.0 * d_map["scX"] * k2_sc)
+                sol["scY"] = base["scY"] - (sc2 * sc2 - sc4 * sc4) / (4.0 * d_map["scY"] * k2_sc)
+
+            for k in mux_keys:
+                bnds = env.control_bounds(k)
+                if bnds:
+                    sol[k] = float(np.clip(sol[k], bnds[0], bnds[1]))
+
+            env.set(**sol)
+            T_cur, ap_cur, sc_cur = _ro_vals(env.wait(0.15))
+            base = dict(sol)
+            if T_cur >= 0.985 and ap_cur <= 0.6 and sc_cur <= 0.6:
+                if final_mag is not None and float(env._last_controls.get("mag", 0.0)) != final_mag:
+                    env.set(mag=final_mag)
+                return T_cur, ap_cur, sc_cur
+
+        return self._align_column_readouts(env, final_mag=final_mag)
+
     def auto_brightness_contrast(
         self,
         env: SEMEnvWrapper,
@@ -1147,6 +1279,7 @@ class MicroscopeAligner:
         reuse_stig: bool = True,
         recovery_thresh: float = 0.0,
         reduced_rsize: int = 0,
+        coarse_stig_grid: tuple[float, ...] = (-0.8, -0.4, 0.0, 0.4, 0.8),
     ) -> float:
         """Low-dose WD-prior adaptive focus & stigmation calibration with session caching."""
         prev_rsize = int(getattr(self, "_active_reduced_rsize", 0) or 0)
@@ -1163,6 +1296,7 @@ class MicroscopeAligner:
                 fine_stig=fine_stig,
                 reuse_stig=reuse_stig,
                 recovery_thresh=recovery_thresh,
+                coarse_stig_grid=coarse_stig_grid,
             )
         finally:
             self._active_reduced_rsize = prev_rsize
@@ -1182,6 +1316,7 @@ class MicroscopeAligner:
         fine_stig: bool,
         reuse_stig: bool,
         recovery_thresh: float,
+        coarse_stig_grid: tuple[float, ...] = (-0.8, -0.4, 0.0, 0.4, 0.8),
     ) -> float:
         ro = env._last_readouts or env.readouts()
         wd = float(((ro.get("stage") or {}).get("wd")) or 0.01)
@@ -1266,6 +1401,7 @@ class MicroscopeAligner:
             mag_v: float | None = None,
             extra_set: dict[str, Any] | None = None,
             apply_final: bool = True,
+            allow_expand: bool = False,
         ) -> tuple[float, float]:
             lo_b, hi_b = _bounds(key) if key != "focus" else (max(0.0015, wd - 1e-3), min(0.04, wd + 1e-3))
             vals = sorted({float(np.clip(v, lo_b, hi_b)) for v in grid_vals})
@@ -1285,6 +1421,14 @@ class MicroscopeAligner:
                 return float(env._last_controls.get(key, 0.0)), 0.0
             pts.sort(key=lambda p: p[0])
             bi = int(np.argmax([p[1] for p in pts]))
+            if allow_expand and len(pts) == 3 and bi in (0, 2) and not env.budget_exhausted():
+                step_g = max(abs(pts[1][0] - pts[0][0]), abs(pts[2][0] - pts[1][0]), 0.1)
+                fv_ex = float(np.clip(pts[0][0] - step_g if bi == 0 else pts[-1][0] + step_g, lo_b, hi_b))
+                if abs(fv_ex - pts[bi][0]) > 1e-6:
+                    sc_ex, _ = self._measure_sharpness_at(env, metric=metric, dwell=sw_dwell, **{key: fv_ex})
+                    pts.append((fv_ex, sc_ex))
+                    pts.sort(key=lambda p: p[0])
+                    bi = int(np.argmax([p[1] for p in pts]))
             bv, bs_loc = pts[bi]
             if 0 < bi < len(pts) - 1:
                 xp = quadratic_peak(
@@ -1338,7 +1482,8 @@ class MicroscopeAligner:
         f1 = f0
         sx1, sy1 = 0.0, 0.0
         bs = 0.0
-        coarse_stig_grid = (-0.8, -0.4, 0.0, 0.4, 0.8)
+        coarse_stig_grid_eff = tuple(coarse_stig_grid) if coarse_stig_grid else (-0.8, -0.4, 0.0, 0.4, 0.8)
+        expand_grid = len(coarse_stig_grid_eff) == 3
         if refine_stig and (has_sx or has_sy):
             init_ctx: dict[str, Any] = {}
             if has_fx:
@@ -1349,21 +1494,23 @@ class MicroscopeAligner:
                     ctx_sx["stigY"] = 0.0
                 sx1, bs = _grid_1d(
                     "stigX",
-                    coarse_stig_grid,
+                    coarse_stig_grid_eff,
                     coarse_dwell,
                     mag_v=coarse_mag,
                     extra_set=ctx_sx,
                     apply_final=not (has_sy or has_fx),
+                    allow_expand=expand_grid,
                 )
             if has_sy and not env.budget_exhausted():
                 ctx_sy = dict(init_ctx) if not has_sx else {"stigX": sx1}
                 sy1, bs = _grid_1d(
                     "stigY",
-                    coarse_stig_grid,
+                    coarse_stig_grid_eff,
                     coarse_dwell,
                     mag_v=(None if has_sx else coarse_mag),
                     extra_set=ctx_sy,
                     apply_final=not has_fx,
+                    allow_expand=expand_grid,
                 )
             if has_fx and not env.budget_exhausted():
                 fx_extra = {"stigY": sy1} if has_sy else ({"stigX": sx1} if has_sx else None)
@@ -1427,7 +1574,10 @@ class MicroscopeAligner:
 
         # Bounded recovery only if quality score is poor or focus trapped far off-prior AND plenty of actions remain
         if recovery_thresh > 0.0 and (bs < recovery_thresh or abs(f_final - f0) > 2.8e-5) and env.remaining_actions() >= 45 and not env.budget_exhausted():
-            f_rec = wd + prior_df
+            if env.budget_exhausted():
+                f_rec = wd + prior_df
+            else:
+                f_rec = wd + prior_df
             rec_ctx: dict[str, Any] = {}
             if has_fx:
                 rec_ctx["focus"] = f_rec
@@ -1435,10 +1585,10 @@ class MicroscopeAligner:
                 ctx_rec_sx = dict(rec_ctx)
                 if has_sy:
                     ctx_rec_sx["stigY"] = 0.0
-                sx2, bs = _grid_1d("stigX", coarse_stig_grid, dwell, mag_v=coarse_mag, extra_set=ctx_rec_sx, apply_final=not (has_sy or has_fx))
+                sx2, bs = _grid_1d("stigX", coarse_stig_grid_eff, dwell, mag_v=coarse_mag, extra_set=ctx_rec_sx, apply_final=not (has_sy or has_fx), allow_expand=expand_grid)
             if has_sy and not env.budget_exhausted():
                 ctx_rec_sy = dict(rec_ctx) if not has_sx else {"stigX": sx2}
-                sy2, bs = _grid_1d("stigY", coarse_stig_grid, dwell, mag_v=(None if has_sx else coarse_mag), extra_set=ctx_rec_sy, apply_final=not has_fx)
+                sy2, bs = _grid_1d("stigY", coarse_stig_grid_eff, dwell, mag_v=(None if has_sx else coarse_mag), extra_set=ctx_rec_sy, apply_final=not has_fx, allow_expand=expand_grid)
             if has_fx and not env.budget_exhausted():
                 fx_rec_extra = {"stigY": sy2} if has_sy else ({"stigX": sx2} if has_sx else None)
                 f_rec, bs = _bracket_3pt("focus", f_rec, 3.0e-5, dwell, extra_set=fx_rec_extra, expand=True, max_expand=2, apply_final=False)
@@ -1453,6 +1603,146 @@ class MicroscopeAligner:
         cal["stigY"] = float(env._last_controls.get("stigY", sy2))
         cal.setdefault("focus_by_mode", {})[mode_k] = float(env._last_controls.get("focus", f_final))
         return bs
+
+    def fast_stig_at_prior_focus(
+        self,
+        env: SEMEnvWrapper,
+        target_mag: float,
+        *,
+        metric: str = "fft_tot",
+        do_stig: bool = True,
+        focus_polish: bool = False,
+        focus_span: float = 4.0e-6,
+        stig_mag_cap: float = 5000.0,
+        prior_df: float = -8.3e-5,
+        dwell: float = 4e-7,
+        reduced_rsize: int = 50,
+        extra_set: dict[str, Any] | None = None,
+    ) -> tuple[float, float, float, np.ndarray | None]:
+        """Optimize stigX/stigY at fixed WD+prior_df circle of least confusion; optional 3-pt focus polish."""
+        ro = env._last_readouts or env.readouts()
+        wd = float(((ro.get("stage") or {}).get("wd")) or 0.01)
+        lo_f, hi_f = max(0.0015, wd - 1e-3), min(0.04, wd + 1e-3)
+        f0 = float(np.clip(wd + prior_df, lo_f, hi_f))
+        cal = env.optical_cal
+
+        need_stig = bool(do_stig and target_mag > 1200.0 and not cal.get("stig_calibrated"))
+        if not need_stig and not focus_polish:
+            sx_c = float(cal.get("stigX", env._last_controls.get("stigX", 0.0)))
+            sy_c = float(cal.get("stigY", env._last_controls.get("stigY", 0.0)))
+            return f0, sx_c, sy_c, None
+
+        has_fx = env.has_control("focus")
+        has_sx = env.has_control("stigX")
+        has_sy = env.has_control("stigY")
+
+        def _bounds(key: str) -> tuple[float, float]:
+            if key == "focus":
+                return lo_f, hi_f
+            b = env.control_bounds(key)
+            return (float(b[0]), float(b[1])) if b else (-1.0, 1.0)
+
+        last_img: np.ndarray | None = None
+        prev_rsize = int(getattr(self, "_active_reduced_rsize", 0) or 0)
+        self._active_reduced_rsize = int(reduced_rsize)
+        try:
+            def _probe_axis(
+                key: str,
+                vals: list[float],
+                init_kw: dict[str, Any],
+                exp_lo: float | None = None,
+                exp_hi: float | None = None,
+            ) -> float:
+                nonlocal last_img
+                lo_b, hi_b = _bounds(key)
+                pts: list[tuple[float, float]] = []
+                for idx_v, raw_v in enumerate(vals):
+                    if env.budget_exhausted():
+                        break
+                    kw = dict(init_kw) if idx_v == 0 else {}
+                    v_c = float(np.clip(raw_v, lo_b, hi_b))
+                    kw[key] = v_c
+                    sc, im_p = self._measure_sharpness_at(env, metric=metric, dwell=dwell, **kw)
+                    last_img = im_p
+                    pts.append((v_c, sc))
+                if not pts:
+                    return float(env._last_controls.get(key, 0.0))
+                pts.sort(key=lambda p: p[0])
+                bi = int(np.argmax([p[1] for p in pts]))
+                if len(pts) == 3 and bi in (0, 2) and not env.budget_exhausted():
+                    mid_s = max(pts[1][1], 1e-12)
+                    if pts[bi][1] > 1.05 * mid_s:
+                        v_ex = exp_lo if (bi == 0 and exp_lo is not None) else (exp_hi if (bi == 2 and exp_hi is not None) else pts[bi][0])
+                        v_ex = float(np.clip(v_ex, lo_b, hi_b))
+                        if abs(v_ex - pts[bi][0]) > (1e-9 if key == "focus" else 1e-5):
+                            sc_ex, im_ex = self._measure_sharpness_at(env, metric=metric, dwell=dwell, **{key: v_ex})
+                            last_img = im_ex
+                            pts.append((v_ex, sc_ex))
+                            pts.sort(key=lambda p: p[0])
+                            bi = int(np.argmax([p[1] for p in pts]))
+                bv = pts[bi][0]
+                if 0 < bi < len(pts) - 1:
+                    xp = quadratic_peak(
+                        pts[bi - 1][0], pts[bi - 1][1],
+                        pts[bi][0], pts[bi][1],
+                        pts[bi + 1][0], pts[bi + 1][1],
+                    )
+                    if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
+                        bv = float(xp)
+                return float(np.clip(bv, lo_b, hi_b))
+
+            stig_mag = min(float(target_mag), float(stig_mag_cap)) if need_stig else float(target_mag)
+            first_kw = dict(extra_set or {})
+            first_kw["mag"] = stig_mag
+            if has_fx:
+                first_kw["focus"] = f0
+
+            if need_stig and (has_sx or has_sy):
+                if has_sx:
+                    if has_sy:
+                        first_kw["stigY"] = 0.0
+                    sx_opt = _probe_axis("stigX", [0.0, -0.35, 0.35], first_kw, exp_lo=-0.65, exp_hi=0.65)
+                    kw_y: dict[str, Any] = {"stigX": sx_opt}
+                else:
+                    sx_opt = float(cal.get("stigX", 0.0))
+                    kw_y = first_kw
+
+                if has_sy and not env.budget_exhausted():
+                    sy_opt = _probe_axis("stigY", [0.0, -0.35, 0.35], kw_y, exp_lo=-0.65, exp_hi=0.65)
+                    kw_f: dict[str, Any] = {"stigY": sy_opt}
+                else:
+                    sy_opt = float(cal.get("stigY", 0.0))
+                    kw_f = {"stigX": sx_opt} if has_sx else {}
+
+                if focus_polish and float(target_mag) != stig_mag:
+                    kw_f["mag"] = target_mag
+                cal["stigX"] = sx_opt
+                cal["stigY"] = sy_opt
+                cal["stig_calibrated"] = True
+            else:
+                sx_opt = float(cal.get("stigX", env._last_controls.get("stigX", 0.0)))
+                sy_opt = float(cal.get("stigY", env._last_controls.get("stigY", 0.0)))
+                kw_f = dict(extra_set or {})
+                kw_f["mag"] = target_mag
+                if has_sx:
+                    kw_f["stigX"] = sx_opt
+                if has_sy:
+                    kw_f["stigY"] = sy_opt
+
+            if focus_polish and has_fx and not env.budget_exhausted():
+                f_opt = _probe_axis(
+                    "focus",
+                    [f0, f0 - focus_span, f0 + focus_span],
+                    kw_f,
+                    exp_lo=f0 - 2.0 * focus_span,
+                    exp_hi=f0 + 2.0 * focus_span,
+                )
+            else:
+                f_opt = f0
+
+            return f_opt, sx_opt, sy_opt, last_img
+        finally:
+            self._active_reduced_rsize = prev_rsize
 
     def align(
         self,
@@ -1520,6 +1810,80 @@ class MicroscopeAligner:
             and ("px" in sc_txt0 and sc0 <= 0.5)
             and (abs(cur_sx0) > 0.05 or abs(cur_sy0) > 0.05)
         )
+        # Fast remote Challenge 3.3 metrology path: optimal imaging mode + column alignment,
+        # skipping slow (0, 0) blank-escape / Auto-BC / Phase 3a+3b sweeps.
+        fast_metrology = (spec.track == "metrology" and env.is_remote)
+        if fast_metrology:
+            tk = spec.task_kind
+            if tk in (
+                TaskKind.MEMS_ELECTRODE_WIDTH,
+                TaskKind.MEMS_ELECTRODE_PITCH,
+                TaskKind.MEMS_ELECTRODE_GAP,
+                TaskKind.MEMS_ELECTRODE_HEIGHT,
+            ):
+                # ETD 5 kV overview gives clean edge contrast for find_mems_comb_banks_checked;
+                # comb measurements then switch to BSE 10 kV!
+                m_det, m_hv, m_spot, m_sx, m_sy = "etd", 5000, 3, 0.0, 0.0
+            elif tk in (
+                TaskKind.PIC_GRATING_PITCH,
+                TaskKind.PIC_GRATING_DUTY,
+                TaskKind.PIC_SPIRAL_PITCH,
+                TaskKind.PIC_CLADDING_RATIO,
+            ):
+                m_det, m_hv, m_spot, m_sx, m_sy = "bse", 25000, 4, 0.0, 0.0
+            elif tk == TaskKind.ASIC_BOND_PAD:
+                m_det, m_hv, m_spot, m_sx, m_sy = "bse", 20000, 4, 0.0, 480e-6
+            elif tk in (
+                TaskKind.ASIC_M1_WIDTH,
+                TaskKind.ASIC_M2_WIDTH,
+                TaskKind.ASIC_M3_WIDTH,
+                TaskKind.ASIC_M4_WIDTH,
+            ):
+                m_det, m_hv, m_spot, m_sx, m_sy = "etd", 4000, 2, 0.0, 0.0
+            else:
+                # metalens and generic metrology
+                m_det, m_hv, m_spot, m_sx, m_sy = "etd", 5000, 2, 0.0, 0.0
+
+            baseline_m: dict[str, Any] = {
+                "rot": 0.0,
+                "srot": 0.0,
+                "tilt": 0.0,
+                "bsX": 0.0,
+                "bsY": 0.0,
+                "stigX": cur_sx0 if resumed_calibrated else 0.0,
+                "stigY": cur_sy0 if resumed_calibrated else 0.0,
+                "focus": cur_f0 if resumed_calibrated else (wd - 8.3e-5),
+                "mag": overview_mag if resumed_calibrated else 10000.0,
+                "spot": m_spot,
+                "hv": m_hv,
+                "detector": m_det,
+                "brightness": -4.0 if m_det == "bse" else 0.0,
+                "contrast": 45.0 if m_det == "bse" else 50.0,
+                "res": "512x384",
+                "dwell": 4e-7,
+                "reduced": False,
+                "fastMove": False,
+            }
+            if not preserve_stage:
+                baseline_m["stageX"] = m_sx
+                baseline_m["stageY"] = m_sy
+            env.set(**baseline_m)
+            gun_t, ap_px, sc_px = self.align_column_analytic(env, final_mag=None)
+            ctrl_m = env._last_controls
+            return AlignmentReport(
+                actions_spent=env.telemetry.actions_used - start_actions,
+                initial_sharpness=0.0,
+                final_sharpness=0.0,
+                gun_transmission=gun_t,
+                ap_wobble_px=ap_px,
+                sc_shift_px=sc_px,
+                final_focus=float(ctrl_m.get("focus", wd - 8.3e-5)),
+                final_stig_x=float(ctrl_m.get("stigX", 0.0)),
+                final_stig_y=float(ctrl_m.get("stigY", 0.0)),
+                blank_escapes=0,
+                focus_curve=[],
+            )
+
         baseline: dict[str, Any] = {
             "rot": 0.0,
             "srot": 0.0,

@@ -1660,7 +1660,10 @@ def locate_asic_layer_band_with_margin(
     a_h = cv2.GaussianBlur(a, (11, 3), 0)
     gx = np.abs(cv2.Sobel(a_v, cv2.CV_32F, 1, 0, ksize=3))
     gy = np.abs(cv2.Sobel(a_h, cv2.CV_32F, 0, 1, ksize=3))
-    is_m3 = target_layer.upper() == "M3"
+    layer_norm = target_layer.upper()
+    layer_idx = {"M1": 0, "M2": 1, "M3": 2, "M4": 3}.get(layer_norm, 3)
+    is_horiz_layer = layer_norm in ("M1", "M3")
+    is_m3 = layer_norm == "M3"
 
     # 5-column stepped-window matched filter (step walls + active wire texture + alternating H/V orientation)
     y_mf_a, y_mf_b = int(0.18 * h), int(0.82 * h)
@@ -1726,7 +1729,7 @@ def locate_asic_layer_band_with_margin(
 
     if best_mf is not None and best_mf_score >= 3.5:
         bx0, b_s = best_mf
-        x0, x1 = (bx0 + 2 * b_s, bx0 + 3 * b_s) if is_m3 else (bx0 + 3 * b_s, bx0 + 4 * b_s)
+        x0, x1 = bx0 + layer_idx * b_s, bx0 + (layer_idx + 1) * b_s
         x0 = max(0, min(w - 20, x0))
         x1 = max(x0 + 10, min(w, x1))
     else:
@@ -1759,8 +1762,12 @@ def locate_asic_layer_band_with_margin(
             if m3_cands and (m4_x0 - m3_cands[-1][1]) > 20:
                 m4_x0 = max(m3_cands[-1][1] + 4, m4_x1 - 105)
             m4_w = max(60, m4_x1 - m4_x0)
-            if not is_m3:
+            if layer_idx == 3:
                 x0, x1 = m4_x0, m4_x1
+            elif layer_idx in (0, 1):
+                step_back = 3 - layer_idx
+                x0 = max(0, m4_x0 - step_back * m4_w)
+                x1 = max(x0 + 20, m4_x0 - (step_back - 1) * m4_w)
             else:
                 q0, q1 = max(0, m4_x0 - int(1.35 * m4_w)), max(10, m4_x0 - 4)
                 sub_mask = np.zeros(w, dtype=bool)
@@ -1775,20 +1782,20 @@ def locate_asic_layer_band_with_margin(
                 core_runs = [r for r in _true_runs_1d(core_mask) if (r[1] - r[0]) >= 40]
                 m3_x0, m3_x1 = max(core_runs, key=lambda r: r[1] - r[0]) if core_runs else (r0, r1)
                 col_w = max(80, min(105, m3_x1 - m3_x0))
-                if is_m3:
+                if layer_idx == 2:
                     x0, x1 = m3_x0, m3_x1
+                elif layer_idx in (0, 1):
+                    step_back = 2 - layer_idx
+                    x0 = max(0, m3_x0 - step_back * col_w)
+                    x1 = max(x0 + 20, m3_x0 - (step_back - 1) * col_w)
                 else:
                     x0 = min(w - 20, m3_x1 + 4)
                     x1 = min(w - 1, x0 + col_w)
             else:
                 m1_x0, m1_x1 = gy_runs[0]
                 col_w = max(88, min(100, int(round(1.12 * (m1_x1 - m1_x0)))))
-                if is_m3:
-                    x0 = min(w - 20, m1_x0 + 2 * col_w)
-                    x1 = min(w - 1, x0 + col_w)
-                else:
-                    x0 = min(w - 20, m1_x0 + 3 * col_w)
-                    x1 = min(w - 1, x0 + col_w)
+                x0 = min(w - 20, m1_x0 + layer_idx * col_w)
+                x1 = min(w - 1, x0 + col_w)
         else:
             tot = prof_gx + prof_gy
             base = float(np.percentile(tot, 25.0))
@@ -1799,21 +1806,21 @@ def locate_asic_layer_band_with_margin(
             thr_y = max(0.35 * float(np.max(prof_gy[mx0:mx1])), 1e-6)
             thr_x = max(0.35 * float(np.max(prof_gx[mx0:mx1])), 1e-6)
             mask = np.zeros(w, dtype=bool)
-            if is_m3:
+            if is_horiz_layer:
                 mask[mx0:mx1] = prof_gy[mx0:mx1] > np.maximum(thr_y, 1.5 * prof_gx[mx0:mx1])
                 sig_p = prof_gy
             else:
                 mask[mx0:mx1] = prof_gx[mx0:mx1] > np.maximum(thr_x, 1.3 * prof_gy[mx0:mx1])
                 sig_p = prof_gx
             runs = [r for r in _true_runs_1d(mask) if (r[1] - r[0]) >= 35]
-            if runs:
+            if runs and layer_idx in (2, 3):
                 x0, x1 = max(runs, key=lambda r: float(np.max(sig_p[r[0] : r[1]])))
-            elif is_m3:
-                x0, x1 = int(mx0 + 0.50 * (mx1 - mx0)), int(mx0 + 0.75 * (mx1 - mx0))
             else:
-                x0, x1 = int(mx0 + 0.75 * (mx1 - mx0)), mx1
+                band_w = max(1, (mx1 - mx0) // 4)
+                x0 = int(mx0 + layer_idx * band_w)
+                x1 = int(min(mx1, x0 + band_w))
 
-    g_slice = gy[:, x0:x1] if is_m3 else gx[:, x0:x1]
+    g_slice = gy[:, x0:x1] if is_horiz_layer else gx[:, x0:x1]
     ry = np.median(g_slice, axis=1)
     r_thr = 0.45 * float(np.percentile(ry, 95.0))
     rows = np.where(ry > r_thr)[0]
