@@ -381,7 +381,13 @@ class UniversalSEMAgent:
         cv2.imwrite(str(out_dir / "result_overlay.png"), bgr)
         (out_dir / "telemetry.json").write_text(json.dumps(summary, indent=2))
         if env is not None:
-            env.flush_trace(out_dir / "trace.jsonl")
+            trace_p = out_dir / "trace.jsonl"
+            if trace_p.exists() and trace_p.stat().st_size > 0:
+                prev_idx = 1
+                while (out_dir / f"trace_prev_{prev_idx}.jsonl").exists():
+                    prev_idx += 1
+                trace_p.replace(out_dir / f"trace_prev_{prev_idx}.jsonl")
+            env.flush_trace(trace_p)
         if raw_u16 is not None:
             cv2.imwrite(str(out_dir / "hq_raw_u16.png"), raw_u16)
             curve = align_rep.focus_curve if align_rep is not None else []
@@ -418,14 +424,17 @@ class UniversalSEMAgent:
             timing=str(challenge_desc.get("timing", "wall")),
         )
 
-        # Step 1: Deterministic 4-phase microscope alignment
-        overview_mag = 300.0
-        align_rep = self.aligner.align(env, spec, preserve_stage=False, overview_mag=overview_mag)
-        stage_map = StageMap()
+        try:
+            # Step 1: Deterministic 4-phase microscope alignment
+            overview_mag = 300.0
+            align_rep = self.aligner.align(env, spec, preserve_stage=False, overview_mag=overview_mag)
+            stage_map = StageMap()
 
-        if spec.track == "defect_hunt":
-            return self._solve_defect_hunt(env, spec, align_rep, stage_map, dry_run=dry_run)
-        return self._solve_metrology(env, spec, align_rep, stage_map, dry_run=dry_run)
+            if spec.track == "defect_hunt":
+                return self._solve_defect_hunt(env, spec, align_rep, stage_map, dry_run=dry_run)
+            return self._solve_metrology(env, spec, align_rep, stage_map, dry_run=dry_run)
+        finally:
+            env.close()
 
     def _solve_metrology(
         self,
@@ -606,7 +615,7 @@ class UniversalSEMAgent:
             or is_gap_particle
             or is_large_particle
         )
-        ov_mag = 220.0
+        ov_mag = 110.0 if is_pad_crack else 220.0
         skip_ov_acq = (
             is_metalens_patch
             or is_cone_angle
@@ -616,7 +625,7 @@ class UniversalSEMAgent:
         )
         ov_extra: dict[str, Any] = {}
         if not skip_ov_acq and (self.config.llm_backend != "rule" or has_specialized_pipeline):
-            ov_mag = 220.0
+            ov_mag = 110.0 if is_pad_crack else 220.0
             ov_extra["mag"] = ov_mag
             if is_pad_crack:
                 ov_extra["detector"] = "bse"
@@ -770,14 +779,27 @@ class UniversalSEMAgent:
                     center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=hq_mag, res="1024x768", dwell=hq_dwell)
                     if not env.budget_exhausted():
                         wd_cur = float((ro_c.get("stage") or {}).get("wd", 0.01))
-                        self.aligner.coarse_focus_around_wd(
-                            env,
-                            offsets=(-2.5e-5, 0.0, 2.5e-5),
-                            dwell=(6e-7 if patch_mode == "etched" else 8e-7),
-                            metric="fft_tot",
-                            center_focus=wd_cur - 8.5e-5,
-                            expand_steps=0,
-                        )
+                        if patch_mode == "unetched":
+                            self.aligner.fast_focus_stig_from_prior(
+                                env,
+                                coarse_mag=hq_mag,
+                                fine_mag=hq_mag,
+                                dwell=5e-7,
+                                prior_df=-8.5e-5,
+                                metric="fft_geo4",
+                                fine_stig=False,
+                                reuse_stig=False,
+                                reduced_rsize=50,
+                            )
+                        else:
+                            self.aligner.coarse_focus_around_wd(
+                                env,
+                                offsets=(-2.5e-5, 0.0, 2.5e-5),
+                                dwell=6e-7,
+                                metric="fft_tot",
+                                center_focus=wd_cur - 8.5e-5,
+                                expand_steps=0,
+                            )
                     im_1, ro_1 = env.acquire_hq(res="1024x768", dwell=hq_dwell)
                     det_1 = detect_metalens_patch(im_1, float(ro_1["pixel"]), mode=patch_mode)
                     obs_cand = _make_obs(det_1, im_1, ro_1, env)
@@ -858,7 +880,7 @@ class UniversalSEMAgent:
                     env,
                     coarse_mag=8000.0,
                     fine_mag=20000.0,
-                    dwell=1.0e-6,
+                    dwell=6e-7,
                     prior_df=-8.2e-5,
                     fine_stig=True,
                     recovery_thresh=3.0,
@@ -974,7 +996,7 @@ class UniversalSEMAgent:
                         env,
                         coarse_mag=6000.0,
                         fine_mag=12000.0,
-                        dwell=1.0e-6,
+                        dwell=1e-6,
                         prior_df=-8.5e-5,
                         fine_stig=True,
                         recovery_thresh=1.2,
@@ -983,16 +1005,16 @@ class UniversalSEMAgent:
                     f_etd = float(env._last_controls.get("focus", f_etd))
                 env.set(detector="bse", hv=20000, spot=2, mag=6000.0, stageX=band_x, stageY=float(ys[len(ys) // 2]))
                 if not env.budget_exhausted():
-                    self.aligner.auto_brightness_contrast(env, max_iters=2)
+                    self.aligner.auto_brightness_contrast(env, max_iters=1)
                 if not env.budget_exhausted():
                     f_m4_center = f_etd + 8.0e-6 if abs(f_etd - (wd_trk - 8.5e-5)) <= 3.5e-5 else (wd_trk - 8.5e-5)
                     self.aligner.coarse_focus_around_wd(
                         env,
                         offsets=(-2.0e-5, -1.0e-5, 0.0, 1.0e-5, 2.0e-5),
-                        dwell=1.0e-6,
+                        dwell=1e-6,
                         metric="fft_tot",
                         center_focus=f_m4_center,
-                        expand_steps=1,
+                        expand_steps=2,
                     )
                 env.set(mag=strip_mag)
             else:
@@ -1001,7 +1023,7 @@ class UniversalSEMAgent:
                     self.aligner.coarse_focus_around_wd(
                         env,
                         offsets=(-4.0e-5, 0.0, 4.0e-5),
-                        dwell=1.0e-6,
+                        dwell=8e-7,
                         metric="fft_geo4",
                         center_focus=wd_trk - 8.5e-5,
                     )
@@ -1028,7 +1050,8 @@ class UniversalSEMAgent:
                 })
                 if det_s.found:
                     trk_hits.append((det_s, ro_s, sc_s, im_s))
-                    if ((not is_m4) and sc_s >= 25.0) or (is_m4 and sc_s >= 90.0):
+                    in_interior = 80.0 <= float(det_s.u_px) <= 944.0 and 80.0 <= float(det_s.v_px) <= 688.0
+                    if in_interior and (((not is_m4) and sc_s >= 25.0) or (is_m4 and sc_s >= 90.0)):
                         break
             deferred_jsons.append((out_dir / "strip_scores.json", json.dumps(strip_scores, indent=2)))
             if trk_hits:
@@ -1114,7 +1137,7 @@ class UniversalSEMAgent:
                             env,
                             coarse_mag=6000.0,
                             fine_mag=12000.0,
-                            dwell=(1.0e-6 if is_m4 else 1.2e-6),
+                            dwell=1e-6,
                             prior_df=-8.5e-5,
                             fine_stig=True,
                             reuse_stig=True,
@@ -1132,7 +1155,7 @@ class UniversalSEMAgent:
                         self.aligner.coarse_focus_around_wd(
                             env,
                             offsets=(-8.0e-6, 0.0, 8.0e-6),
-                            dwell=1.0e-6,
+                            dwell=1e-6,
                             metric="fft_tot",
                             center_focus=cur_f_m4,
                             expand_steps=2,
@@ -1223,7 +1246,7 @@ class UniversalSEMAgent:
             px220 = float(ro220["pixel"])
             st220 = ro220.get("stage", {})
             stx0, sty0 = float(st220.get("x", 0.0)), float(st220.get("y", 0.0))
-            scan_mag = 1150.0
+            scan_mag = 1400.0
             vfw_scan = float(ro220["hfw"]) * (float(ro220["mag"]) / scan_mag) * 0.75
             comb_tiles: list[tuple[float, float]] = []
             for bx0, by0, bx1, by1 in banks:
@@ -1237,16 +1260,21 @@ class UniversalSEMAgent:
                 for yv in np.linspace(y_a + margin_y, y_b - margin_y, n_per_bank):
                     comb_tiles.append((bx_m, float(yv)))
 
-            if comb_tiles and not env.optical_cal.get("stig_calibrated") and not env.budget_exhausted():
-                wd_g = float(st220.get("wd", 0.01))
-                env.set(mag=scan_mag, stageX=comb_tiles[0][0], stageY=comb_tiles[0][1])
-                self.aligner.coarse_focus_around_wd(
+            if banks and not env.optical_cal.get("stig_verified") and not env.budget_exhausted():
+                # Calibrate coarse focus + stigmation on comb bank edge (2D features) before scanning 1400x tiles
+                bx0_e, by0_e, _, by1_e = banks[0]
+                dx_edge, dy_edge = pixel_to_stage_delta(float(bx0_e) - 512.0, 0.5 * float(by0_e + by1_e) - 384.0, px220)
+                env.set(mag=4000.0, stageX=stx0 + dx_edge, stageY=sty0 + dy_edge)
+                self.aligner.fast_focus_stig_from_prior(
                     env,
-                    offsets=(-4.0e-5, 0.0, 4.0e-5),
-                    dwell=6e-7,
-                    metric="comp",
-                    center_focus=wd_g - 8.0e-5,
+                    coarse_mag=4000.0,
+                    fine_mag=4000.0,
+                    dwell=8e-7,
+                    prior_df=-8.0e-5,
+                    fine_stig=False,
+                    reuse_stig=False,
                 )
+                env.set(mag=scan_mag)
 
             comb_frames: list[tuple[np.ndarray, dict[str, Any]]] = []
             gap_hits: list[tuple[DefectDetection, dict[str, Any], float, np.ndarray]] = []
@@ -1295,6 +1323,12 @@ class UniversalSEMAgent:
                         r_cells.append(cg_rgb)
                     g_rows.append(np.hstack(r_cells))
                 deferred_imgs.append((out_dir / "mems_comb_gallery.png", cv2.cvtColor(np.vstack(g_rows), cv2.COLOR_RGB2BGR)))
+
+            if not gap_hits and comb_frames:
+                for im_c, ro_c in comb_frames:
+                    det_r = detect_mems_gap_particle(im_c, float(ro_c["pixel"]), relaxed=True)
+                    if det_r.found:
+                        gap_hits.append((det_r, ro_c, float(det_r.diagnostics.get("score", 1.0)), im_c))
 
             used_gap_dino_fb = False
             if not gap_hits and comb_frames and self.config.use_dinov2:
@@ -1540,6 +1574,15 @@ class UniversalSEMAgent:
                     det_centered = run_defect_detector(
                         spec.task_kind, img_l2, float(ro_l2["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                     )
+                    if not det_centered.found and spec.answer_type == "measure" and not env.budget_exhausted():
+                        img_fb_lp, ro_fb_lp = env.acquire_hq(
+                            res="1024x768", dwell=1.0e-6, mag=2400.0, contrast=36.0, brightness=8.0
+                        )
+                        det_fb_lp = run_defect_detector(
+                            spec.task_kind, img_fb_lp, float(ro_fb_lp["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
+                        )
+                        if det_fb_lp.found:
+                            img_l2, ro_l2, det_centered = img_fb_lp, ro_fb_lp, det_fb_lp
                     if (
                         spec.answer_type == "measure"
                         and det_centered.found
@@ -1598,61 +1641,73 @@ class UniversalSEMAgent:
                 det, img_hq, ro_hq = fb_det, fb_img, fb_ro
         elif is_pad_crack:
             out_dir = self.config.save_telemetry_dir / (spec.challenge_id or "sandbox")
-            tiles = spiral_tiles((0.0, 0.0), float(ro_ov["hfw"]), rings=1, overlap=0.15)
             tile_records: list[tuple[np.ndarray, dict[str, Any]]] = [(img_ov, ro_ov)]
-            for tx_t, ty_t in tiles[1:9]:
-                if env.budget_exhausted() or env.remaining_actions() <= 30:
-                    break
-                im_t, ro_t = env.acquire_fast(res="512x384", dwell=4e-7, stageX=tx_t, stageY=ty_t)
-                tile_records.append((im_t, ro_t))
-                stage_map.record(ro_t, sharpness=compute_sharpness(im_t))
 
             def _pad_stage_xy(ro_c: dict[str, Any], u_px: float, v_px: float) -> tuple[float, float]:
                 st_c = ro_c.get("stage", {})
                 dx_s, dy_s = pixel_to_stage_delta(u_px - 512.0, v_px - 384.0, float(ro_c.get("pixel", 1e-7)))
                 return float(st_c.get("x", 0.0)) + dx_s, float(st_c.get("y", 0.0)) + dy_s
 
-            pad_cands: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
-            pad_cands_fb: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
-            for im_t, ro_t in tile_records:
-                u8_t = _to_u8(im_t)
-                f_t = u8_t.astype(np.float32) / 255.0
-                f_sm = cv2.GaussianBlur(f_t, (9, 9), 2.0)
-                bm_t = (f_sm > min(0.92, float(np.median(f_t)) + 0.16)).astype(np.uint8)
-                pad_bin = cv2.morphologyEx(bm_t, cv2.MORPH_OPEN, np.ones((35, 35), np.uint8))
-                n_pads, lbl_pads, st_pads, ct_pads = cv2.connectedComponentsWithStats(pad_bin)
-                d_pad = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), pad_only=True)
-                for plbl in range(1, n_pads):
-                    px0, py0, pbx, pby, parea = st_pads[plbl]
-                    if parea < 1200:
-                        continue
-                    paspect = min(pbx, pby) / max(pbx, pby, 1)
-                    if paspect < 0.55:
-                        continue
-                    comp_m = lbl_pads == plbl
-                    pad_med = float(np.median(f_t[comp_m]))
-                    pad_p5 = float(np.percentile(f_t[comp_m], 5.0))
-                    pcx, pcy = float(ct_pads[plbl][0]), float(ct_pads[plbl][1])
-                    d_pad_hit = d_pad.found and (px0 <= d_pad.u_px <= px0 + pbx) and (py0 <= d_pad.v_px <= py0 + pby)
-                    pick_u = d_pad.u_px if d_pad_hit else pcx
-                    pick_v = d_pad.v_px if d_pad_hit else pcy
-                    is_strict = parea >= 5000 and paspect >= 0.70
-                    sc_pad = 1.0 + (1.0 if d_pad_hit else 0.0) + max(0.0, pad_med - pad_p5) + (0.5 if is_strict else 0.0)
-                    entry = (im_t, ro_t, pick_u, pick_v, sc_pad)
-                    if is_strict:
-                        pad_cands.append(entry)
-                    else:
-                        pad_cands_fb.append(entry)
+            def _extract_pads(recs: list[tuple[np.ndarray, dict[str, Any]]]) -> list[tuple[np.ndarray, dict[str, Any], float, float, float]]:
+                p_cands: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+                p_fb: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+                for im_t, ro_t in recs:
+                    is_wide = float(ro_t.get("mag", 220.0)) < 160.0
+                    u8_t = _to_u8(im_t)
+                    f_t = u8_t.astype(np.float32) / 255.0
+                    f_sm = cv2.GaussianBlur(f_t, (7, 7) if is_wide else (9, 9), 1.5 if is_wide else 2.0)
+                    bm_t = (f_sm > min(0.92, float(np.median(f_t)) + 0.16)).astype(np.uint8)
+                    ok_sz = 17 if is_wide else 35
+                    pad_bin = cv2.morphologyEx(bm_t, cv2.MORPH_OPEN, np.ones((ok_sz, ok_sz), np.uint8))
+                    n_pads, lbl_pads, st_pads, ct_pads = cv2.connectedComponentsWithStats(pad_bin)
+                    d_pad = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), pad_only=True)
+                    min_pa = 350 if is_wide else 1200
+                    strict_pa = 1200 if is_wide else 5000
+                    for plbl in range(1, n_pads):
+                        px0, py0, pbx, pby, parea = st_pads[plbl]
+                        if parea < min_pa:
+                            continue
+                        paspect = min(pbx, pby) / max(pbx, pby, 1)
+                        if paspect < 0.55:
+                            continue
+                        comp_m = lbl_pads == plbl
+                        pad_med = float(np.median(f_t[comp_m]))
+                        pad_p5 = float(np.percentile(f_t[comp_m], 5.0))
+                        pcx, pcy = float(ct_pads[plbl][0]), float(ct_pads[plbl][1])
+                        d_pad_hit = d_pad.found and (px0 <= d_pad.u_px <= px0 + pbx) and (py0 <= d_pad.v_px <= py0 + pby)
+                        pick_u = d_pad.u_px if d_pad_hit else pcx
+                        pick_v = d_pad.v_px if d_pad_hit else pcy
+                        is_strict = parea >= strict_pa and paspect >= 0.72
+                        sc_pad = 1.0 + (1.0 if d_pad_hit else 0.0) + max(0.0, pad_med - pad_p5) + (0.5 if is_strict else 0.0)
+                        entry = (im_t, ro_t, pick_u, pick_v, sc_pad)
+                        if is_strict:
+                            p_cands.append(entry)
+                        else:
+                            p_fb.append(entry)
+                act = p_cands if len(p_cands) >= 6 else (p_cands + p_fb)
+                act.sort(key=lambda item: item[4], reverse=True)
+                dedup: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
+                for item in act:
+                    sx_p, sy_p = _pad_stage_xy(item[1], item[2], item[3])
+                    if all(math.hypot(sx_p - _pad_stage_xy(er, eu, ev)[0], sy_p - _pad_stage_xy(er, eu, ev)[1]) >= 50e-6 for _, er, eu, ev, _ in dedup):
+                        dedup.append(item)
+                    if len(dedup) >= 16:
+                        break
+                return dedup
 
-            active_pads = pad_cands + pad_cands_fb
-            active_pads.sort(key=lambda item: item[4], reverse=True)
-            candidates_pad: list[tuple[np.ndarray, dict[str, Any], float, float, float]] = []
-            for item in active_pads:
-                sx_p, sy_p = _pad_stage_xy(item[1], item[2], item[3])
-                if all(math.hypot(sx_p - _pad_stage_xy(er, eu, ev)[0], sy_p - _pad_stage_xy(er, eu, ev)[1]) >= 50e-6 for _, er, eu, ev, _ in candidates_pad):
-                    candidates_pad.append(item)
-                if len(candidates_pad) >= 16:
-                    break
+            candidates_pad = _extract_pads(tile_records)
+            if len(candidates_pad) < 4 and not env.budget_exhausted():
+                # Fallback to 220x 3x3 spiral if 110x overview saw fewer than 4 distinct pads
+                hfw_220 = float(ro_ov["hfw"]) * (float(ro_ov["mag"]) / 220.0)
+                tiles = spiral_tiles((0.0, 0.0), hfw_220, rings=1, overlap=0.15)
+                tile_records = []
+                for tx_t, ty_t in tiles[:9]:
+                    if env.budget_exhausted() or env.remaining_actions() <= 30:
+                        break
+                    im_t, ro_t = env.acquire_fast(res="512x384", dwell=4e-7, mag=220.0, stageX=tx_t, stageY=ty_t)
+                    tile_records.append((im_t, ro_t))
+                    stage_map.record(ro_t, sharpness=compute_sharpness(im_t))
+                candidates_pad = _extract_pads(tile_records)
 
             if tile_records:
                 w_cells = [341, 341, 342]
@@ -1685,8 +1740,9 @@ class UniversalSEMAgent:
                         dwell=5e-7,
                         metric="comp",
                         center_focus=wd_p - 8.5e-5,
+                        reduced_rsize=50,
                     )
-                im_p, ro_p = env.acquire_hq(res="1024x768", dwell=6e-7, mag=1500.0, stageX=sx_p, stageY=sy_p)
+                im_p, ro_p = env.acquire_fast(res="512x384", dwell=4e-7, mag=1500.0, stageX=sx_p, stageY=sy_p)
                 pad_frames.append((im_p, ro_p))
                 if len(pad_frames) >= 5:
                     ranked_pre = rank_pads_by_template_residual(pad_frames)
@@ -1944,6 +2000,39 @@ class UniversalSEMAgent:
                     back_ctrl["stigX"] = float(env.optical_cal["stigX"])
                     back_ctrl["stigY"] = float(env.optical_cal["stigY"])
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7, **back_ctrl)
+            # Pre-submit sharpness gate for high-magnification locate challenges (excluding flat BSE gold pads)
+            if (is_gap_particle or is_track_defect or is_large_particle) and env.remaining_actions() >= 14 and not env.budget_exhausted():
+                hq_geo4_gate = fft_sharpness(img_hq, mode="geo4")
+                is_m4_gate = is_track_defect and ("track-crack" in cid_low or "m4" in brief_low)
+                gate_thresh = 1.05 if is_m4_gate else (0.9 if is_track_defect else 1.5)
+                if hq_geo4_gate < gate_thresh:
+                    env.optical_cal["stig_calibrated"] = False
+                    env.optical_cal["stig_verified"] = False
+                    env.set(stageX=tx, stageY=ty, mag=t_mag)
+                    self.aligner.fast_focus_stig_from_prior(
+                        env,
+                        coarse_mag=min(5000.0, max(1500.0, t_mag)),
+                        fine_mag=max(8000.0, t_mag),
+                        dwell=1e-6,
+                        prior_df=-8.0e-5,
+                        fine_stig=True,
+                        reuse_stig=False,
+                    )
+                    env.set(mag=t_mag, stageX=tx, stageY=ty)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                    if is_gap_particle:
+                        det_gate = detect_mems_gap_particle(img_hq, float(ro_hq["pixel"]))
+                    elif is_track_defect:
+                        gate_mode = "m4_crack" if ("track-crack" in cid_low or "m4" in brief_low) else "m3_short"
+                        det_gate = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=gate_mode)
+                    else:
+                        det_gate = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=min_diam_m)
+                    if det_gate.found:
+                        det = det_gate
+                        winning_obs = _make_obs(det, img_hq, ro_hq, env)
+                        tx, ty = winning_obs.stage_xy_m
+                    det.diagnostics["pre_submit_sharpness_rescue"] = True
+                    det.diagnostics["pre_submit_geo4_before"] = round(hq_geo4_gate, 4)
             answer: dict[str, Any] = {"x": tx, "y": ty}
             answer_valid = bool(det.found and math.isfinite(tx) and math.isfinite(ty))
         else:

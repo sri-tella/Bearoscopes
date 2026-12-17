@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import httpx
 import numpy as np
@@ -278,23 +280,29 @@ def test_fast_focus_stig_fine_polish_refines_interior_peak(monkeypatch) -> None:
 
 
 def test_large_sphere_unclipped_remap_deconvolution() -> None:
-    """Large-sphere outer-limb deconvolution must recover radius cleanly without rim saturation."""
+    """Large-sphere 360-deg moat-foot + 18-gon estimator must recover radius tightly without rim saturation."""
     h, w = 768, 1024
-    pixel_m = 5.0e-8
+    pixel_m = 3.2e-8
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
-    r = np.hypot(xx - 512.0, yy - 384.0)
-    r_true = 80.0
-    sigma = 1.2
-    core = 18000.0 + 14000.0 * (1.0 / (1.0 + np.exp((r - r_true) / 1.1)))
-    rim = 24000.0 * np.exp(-0.5 * ((r - (r_true - 2.2)) / sigma) ** 2)
-    img_f = cv2.GaussianBlur(np.clip(core + rim, 0.0, 62000.0).astype(np.float32), (3, 3), 0.7)
+    dx = xx - 512.0
+    dy = yy - 384.0
+    r = np.hypot(dx, dy)
+    th = np.arctan2(dy, dx)
+    r_true = 150.0
+    # 18-gon polygonal cross-section matching physical 3D mesh facets
+    dth = (th % (2.0 * math.pi / 18.0)) - (math.pi / 18.0)
+    r_poly = r_true * math.cos(math.pi / 18.0) / np.cos(dth)
+    core = 20000.0 + 16000.0 * (1.0 / (1.0 + np.exp(np.clip((r - (r_poly - 2.0)) / 1.1, -50.0, 50.0))))
+    rim = 30000.0 * np.exp(-0.5 * ((r - (r_poly - 3.5)) / 1.4) ** 2)
+    moat = -3200.0 * np.exp(-0.5 * ((r - (r_poly + 1.0)) / 2.2) ** 2)
+    img_f = cv2.GaussianBlur(np.clip(core + rim + moat, 0.0, 62000.0).astype(np.float32), (3, 3), 0.5)
     img_u16 = np.round(img_f).astype(np.uint16)
 
-    det = detect_particles(img_u16, pixel_m, min_diam_m=1.5e-6)
+    det = detect_particles(img_u16, pixel_m, min_diam_m=2.5e-6)
     assert det.found is True
     assert float(det.diagnostics.get("sat_hi_frac", 1.0)) == 0.0
-    assert int(det.diagnostics.get("unclipped_rays", 0)) >= 60
-    assert abs((det.equiv_diameter_m / pixel_m) - (2.0 * r_true)) <= 1.5
+    assert int(det.diagnostics.get("unclipped_rays", 0)) >= 300
+    assert abs((det.equiv_diameter_m / pixel_m) - (2.0 * r_true)) / (2.0 * r_true) <= 0.005
 
 
 def test_subpixel_edge_pos_signed_ignores_adjacent_opposite_trench() -> None:

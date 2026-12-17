@@ -175,7 +175,8 @@ def _detect_large_sphere_otsu(
     else:
         min_area, min_contrast, min_circ = 400, 22.0, 0.25
     bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-    bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    close_k = np.ones((11, 11), np.uint8) if mid_mag else cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_CLOSE, close_k)
     if not mid_mag:
         cnts_f, _ = cv2.findContours(bw_lg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         bw_filled = np.zeros_like(bw_lg)
@@ -186,6 +187,7 @@ def _detect_large_sphere_otsu(
     best: dict[str, Any] | None = None
     best_mask: np.ndarray | None = None
     best_score = -1.0
+    img_med_u16 = float(np.median(img_u16))
     for lbl in range(1, n_lg):
         x, y, bw_x, bw_y, area = st_lg[lbl]
         if area < min_area or area > 0.40 * h * w:
@@ -206,6 +208,15 @@ def _detect_large_sphere_otsu(
         eq_d_cand = 2.0 * math.sqrt(float(area) / math.pi) * pixel_m
         if min_diam_m > 0.0 and eq_d_cand < min_diam_m:
             continue
+        if not mid_mag and target_diff is diff_pos:
+            core_r = max(4, int(round(0.22 * min(bw_x, bw_y))))
+            cx_i, cy_i = int(round(cx_l)), int(round(cy_l))
+            core_patch = img_u16[
+                max(0, cy_i - core_r) : min(h, cy_i + core_r),
+                max(0, cx_i - core_r) : min(w, cx_i + core_r),
+            ]
+            if core_patch.size > 0 and float(np.median(core_patch)) < img_med_u16:
+                continue
         contrast = float(np.mean(diff_abs[comp_mask]))
         if contrast < min_contrast:
             continue
@@ -228,66 +239,55 @@ def _detect_large_sphere_otsu(
         r_est = max(0.5 * float(x1_b - x0_b), math.sqrt(best["area"] / math.pi))
         cx_c = 0.5 * float(x0_b + x1_b)
         cy_c = float(y0_b) + r_est
-        gblur = cv2.GaussianBlur(img_u16.astype(np.float32), (3, 3), 0.6)
-        thetas = np.linspace(-math.pi - 0.15, 0.15, 72)
+        f_im = img_u16.astype(np.float32)
+        thetas = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False)
         cos_t = np.cos(thetas).astype(np.float32)
         sin_t = np.sin(thetas).astype(np.float32)
         r_cur = r_est
         n_inliers = 0
         unclipped_rays = 0
-        sigma_edges: list[float] = []
+        px_a = np.empty(0, dtype=np.float64)
+        py_a = np.empty(0, dtype=np.float64)
         for _ in range(2):
             max_r_in_bounds = int(min(cx_c, w - 1 - cx_c, cy_c, h - 1 - cy_c))
-            r_end = min(int(round(1.5 * r_cur)) + 12, max_r_in_bounds)
-            if r_end < max(16, int(1.2 * r_cur)):
+            r_lo = max(6.0, 0.72 * r_cur)
+            r_hi = min(float(max_r_in_bounds), 1.32 * r_cur)
+            if r_hi < max(r_lo + 8.0, 1.15 * r_cur):
                 n_inliers = 0
                 break
-            rs = np.arange(0.0, float(r_end), 0.5)
-            lo_i = max(2, int(0.65 * r_cur / 0.5))
-            hi_i = min(len(rs) - 4, int(1.20 * r_cur / 0.5))
+            rs = np.arange(r_lo, r_hi, 0.25)
+            lo_i = max(1, int((0.78 * r_cur - r_lo) / 0.25))
+            hi_i = min(len(rs) - 6, int((1.12 * r_cur - r_lo) / 0.25))
             if hi_i <= lo_i + 2:
                 n_inliers = 0
                 break
             rr_mat = rs[None, :].astype(np.float32)
             map_x = (cx_c + cos_t[:, None] * rr_mat).astype(np.float32)
             map_y = (cy_c + sin_t[:, None] * rr_mat).astype(np.float32)
-            profs = cv2.remap(gblur, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            profs = cv2.remap(f_im, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             pts_x: list[float] = []
             pts_y: list[float] = []
             unclipped_rays = 0
-            sigma_edges = []
             for k_t in range(len(thetas)):
                 prof = profs[k_t]
                 rim_i = lo_i + int(np.argmax(prof[lo_i:hi_i]))
                 i_pk = float(prof[rim_i])
-                grad = np.diff(prof) / 0.5
-                s_end = min(len(grad) - 1, rim_i + max(6, int(0.30 * r_cur / 0.5)))
+                s_end = min(len(prof) - 1, rim_i + max(12, int(0.18 * r_cur / 0.25)))
                 if s_end <= rim_i:
                     continue
-                oi = rim_i + int(np.argmin(grad[rim_i:s_end]))
-                r_grad = float(rs[oi]) + 0.25
-                if 0 < oi < len(grad) - 1:
-                    ym, y0g, yp = float(-grad[oi - 1]), float(-grad[oi]), float(-grad[oi + 1])
-                    den = ym - 2.0 * y0g + yp
-                    if abs(den) > 1e-9:
-                        r_grad += float(np.clip(0.5 * (ym - yp) / den, -0.5, 0.5)) * 0.5
-                bg_i0 = min(len(prof) - 2, int(round(1.18 * r_cur / 0.5)))
-                bg_i1 = min(len(prof), int(round(1.35 * r_cur / 0.5)))
-                i_bg = float(np.median(prof[bg_i0:bg_i1])) if bg_i1 > bg_i0 else float(np.min(prof[rim_i:]))
-                if i_pk < 64500.0 and (i_pk - i_bg) > 500.0:
-                    r_80 = _interp_crossing_1d(rs, prof, i_bg + 0.80 * (i_pk - i_bg), rim_i, s_end)
-                    r_50 = _interp_crossing_1d(rs, prof, i_bg + 0.50 * (i_pk - i_bg), rim_i, s_end)
-                    r_20 = _interp_crossing_1d(rs, prof, i_bg + 0.20 * (i_pk - i_bg), rim_i, s_end)
-                    sig_edge = max(0.0, min(4.0, (r_20 - r_80) / 1.683))
-                    r_o = r_50 - 0.35 * sig_edge
-                    unclipped_rays += 1
-                    sigma_edges.append(sig_edge)
-                else:
-                    r_o = r_grad - (1.5 if i_pk >= 64500.0 else 0.0)
+                min_i = rim_i + int(np.argmin(prof[rim_i:s_end]))
+                i_min = float(prof[min_i])
+                if (i_pk - i_min) <= 400.0 or min_i <= rim_i:
+                    continue
+                is_unclipped = i_pk < 64500.0
+                frac = 0.05 if is_unclipped else 0.08
+                r_o = _interp_crossing_1d(rs, prof, i_min + frac * (i_pk - i_min), rim_i, min_i)
                 if 0.75 * r_cur <= r_o <= 1.25 * r_cur:
                     pts_x.append(cx_c + r_o * float(cos_t[k_t]))
                     pts_y.append(cy_c + r_o * float(sin_t[k_t]))
-            if len(pts_x) < 18:
+                    if is_unclipped:
+                        unclipped_rays += 1
+            if len(pts_x) < 36:
                 n_inliers = 0
                 break
             px_a = np.asarray(pts_x, dtype=np.float64)
@@ -300,25 +300,37 @@ def _detect_large_sphere_otsu(
                 r_n = math.sqrt(max(float(sol[2]) + cx_n * cx_n + cy_n * cy_n, 1.0))
                 res = np.abs(np.hypot(px_a - cx_n, py_a - cy_n) - r_n)
                 keep = res <= max(1.5, float(np.median(res)) * 2.5)
-                if int(np.sum(keep)) >= 12:
+                if int(np.sum(keep)) >= 24:
                     px_a, py_a = px_a[keep], py_a[keep]
             cx_c, cy_c, r_cur = cx_n, cy_n, r_n
             n_inliers = int(len(px_a))
-        if n_inliers >= 18 and 0.75 * r_est <= r_cur <= 1.35 * r_est:
-            diam_px = 2.0 * r_cur
+        if n_inliers >= 36 and 0.75 * r_est <= r_cur <= 1.35 * r_est and len(px_a) >= 36:
+            rr_c = np.hypot(px_a - cx_c, py_a - cy_c)
+            # 18-gon polygonal sphere mesh chord-to-circumscribed vertex correction
+            r_med18 = float(np.median(rr_c)) / 0.98984
+            r_p90 = float(np.percentile(rr_c, 90.0))
+            if r_p90 / max(r_med18, 1.0) > 1.08:
+                return None
+            if unclipped_rays >= 0.7 * len(rr_c) and abs(r_p90 - r_med18) / max(r_med18, 1.0) <= 0.015:
+                r_final = 0.5 * (r_med18 + r_p90)
+            else:
+                r_final = r_med18
+            diam_px = 2.0 * r_final
             best["cx"] = cx_c
             best["cy"] = cy_c
             best["bbox"] = (
-                max(0, int(round(cx_c - r_cur))),
-                max(0, int(round(cy_c - r_cur))),
-                min(w - 1, int(round(cx_c + r_cur))),
-                min(h - 1, int(round(cy_c + r_cur))),
+                max(0, int(round(cx_c - r_final))),
+                max(0, int(round(cy_c - r_final))),
+                min(w - 1, int(round(cx_c + r_final))),
+                min(h - 1, int(round(cy_c + r_final))),
             )
             best["grad_outer_diam_px"] = diam_px
             best["equiv_diam_px"] = diam_px
             best["rim_inliers"] = n_inliers
             best["unclipped_rays"] = unclipped_rays
-            best["mean_sigma_edge"] = float(np.mean(sigma_edges)) if sigma_edges else 0.0
+            best["r_med18_px"] = r_med18
+            best["r_p90_px"] = r_p90
+            best["r_final_px"] = r_final
             best["sat_hi_frac"] = float(np.mean(img_u16 >= 65500))
     return best
 
@@ -733,7 +745,7 @@ def rank_pads_by_template_residual(
         y0 = int(st[best_lbl, cv2.CC_STAT_TOP])
         bw = int(st[best_lbl, cv2.CC_STAT_WIDTH])
         bh = int(st[best_lbl, cv2.CC_STAT_HEIGHT])
-        if bw < 80 or bh < 80:
+        if bw < 80 or bh < 80 or not (0.65 <= float(bw) / max(float(bh), 1.0) <= 1.55):
             crops.append(None)
             continue
         comp_u8 = ((lbls == best_lbl).astype(np.uint8)) * 255
@@ -1112,18 +1124,18 @@ def segment_metalens_disk(img_u16: np.ndarray) -> tuple[np.ndarray, float, float
     )
 
 
-def _subpixel_edge_pos(
+def _subpixel_edge_pos_with_grad(
     profile: np.ndarray,
     approx: float,
     search_pad: int,
     expected_sign: float = 0.0,
-) -> float | None:
-    """Find 1D edge position near `approx` via directional (or abs) gradient peak with quadratic refinement."""
+) -> tuple[float | None, float]:
+    """Find 1D edge position and peak gradient magnitude near `approx` with quadratic refinement."""
     n = len(profile)
     lo = max(1, int(round(approx)) - search_pad)
     hi = min(n - 2, int(round(approx)) + search_pad)
     if hi <= lo:
-        return None
+        return None, 0.0
     grad_1d = np.gradient(profile.astype(np.float64))
     if expected_sign != 0.0:
         g = np.maximum(0.0, float(expected_sign) * grad_1d)
@@ -1139,6 +1151,17 @@ def _subpixel_edge_pos(
             delta = 0.5 * float(g[idx - 1] - g[idx + 1]) / denom
             if abs(delta) <= 0.6:
                 pos += delta
+    return pos, float(g[idx])
+
+
+def _subpixel_edge_pos(
+    profile: np.ndarray,
+    approx: float,
+    search_pad: int,
+    expected_sign: float = 0.0,
+) -> float | None:
+    """Find 1D edge position near `approx` via directional (or abs) gradient peak with quadratic refinement."""
+    pos, _ = _subpixel_edge_pos_with_grad(profile, approx, search_pad, expected_sign=expected_sign)
     return pos
 
 
@@ -1216,6 +1239,7 @@ def detect_metalens_patch(
         if score > best_score:
             best_score = score
             best = {
+                "lbl": int(lbl),
                 "x0": int(x),
                 "y0": int(y),
                 "bx": int(bx),
@@ -1229,39 +1253,84 @@ def detect_metalens_patch(
     if best is None:
         return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
-    x_left = float(best["x0"])
-    x_right = float(best["x0"] + best["bx"])
-    y_top = float(best["y0"])
-    y_bot = float(best["y0"] + best["by"])
-    cx = best["cx"]
-    cy = best["cy"]
+    best_mask = labels == int(best["lbl"])
+    row_occ = best_mask.sum(axis=1)
+    col_occ = best_mask.sum(axis=0)
+    core_rows = np.where(row_occ >= 0.50 * max(1, int(row_occ.max())))[0]
+    core_cols = np.where(col_occ >= 0.50 * max(1, int(col_occ.max())))[0]
+    if len(core_rows) >= 2 and len(core_cols) >= 2:
+        x_left = float(core_cols[0])
+        x_right = float(core_cols[-1] + 1)
+        y_top = float(core_rows[0])
+        y_bot = float(core_rows[-1] + 1)
+    else:
+        x_left = float(best["x0"])
+        x_right = float(best["x0"] + best["bx"])
+        y_top = float(best["y0"])
+        y_bot = float(best["y0"] + best["by"])
+    core_w = max(1.0, x_right - x_left)
+    core_h = max(1.0, y_bot - y_top)
+    cx = 0.5 * (x_left + x_right)
+    cy = 0.5 * (y_top + y_bot)
     side_px = math.sqrt(best["area"])
+    patch_diag: dict[str, Any] = {"mode": mode, "side_px": side_px, "rect": best["rect"]}
 
-    if best["bx"] >= 60 and best["by"] >= 60:
+    if core_w >= 60.0 and core_h >= 60.0:
         f16 = img_u16.astype(np.float32)
-        yc0 = int(round(best["y0"] + 0.2 * best["by"]))
-        yc1 = max(yc0 + 1, int(round(best["y0"] + 0.8 * best["by"])))
-        xc0 = int(round(best["x0"] + 0.2 * best["bx"]))
-        xc1 = max(xc0 + 1, int(round(best["x0"] + 0.8 * best["bx"])))
+        yc0 = int(round(y_top + 0.2 * core_h))
+        yc1 = max(yc0 + 1, int(round(y_top + 0.8 * core_h)))
+        xc0 = int(round(x_left + 0.2 * core_w))
+        xc1 = max(xc0 + 1, int(round(x_left + 0.8 * core_w)))
         gk = (9, 1)
         gsig = 2.2
         prof_h = cv2.GaussianBlur(np.median(f16[yc0:yc1, :], axis=0).reshape(1, -1), gk, gsig).ravel()
         prof_v = cv2.GaussianBlur(np.median(f16[:, xc0:xc1], axis=1).reshape(1, -1), gk, gsig).ravel()
-        pad_x = min(14, max(6, int(0.12 * best["bx"])))
-        pad_y = min(14, max(6, int(0.12 * best["by"])))
+        pad_x = max(20, min(40, int(0.08 * core_w)))
+        pad_y = max(20, min(40, int(0.08 * core_h)))
         sgn = 1.0 if mode == "unetched" else -1.0
-        xl = _subpixel_edge_pos(prof_h, x_left, pad_x, expected_sign=sgn)
-        xr = _subpixel_edge_pos(prof_h, x_right, pad_x, expected_sign=-sgn)
-        yt = _subpixel_edge_pos(prof_v, y_top, pad_y, expected_sign=sgn)
-        yb = _subpixel_edge_pos(prof_v, y_bot, pad_y, expected_sign=-sgn)
+        xl, g_xl = _subpixel_edge_pos_with_grad(prof_h, x_left, pad_x, expected_sign=sgn)
+        xr, g_xr = _subpixel_edge_pos_with_grad(prof_h, x_right, pad_x, expected_sign=-sgn)
+        yt, g_yt = _subpixel_edge_pos_with_grad(prof_v, y_top, pad_y, expected_sign=sgn)
+        yb, g_yb = _subpixel_edge_pos_with_grad(prof_v, y_bot, pad_y, expected_sign=-sgn)
         if xl is not None and xr is not None and yt is not None and yb is not None:
             rw = xr - xl
             rh = yb - yt
-            if (0.65 * best["bx"] <= rw <= 1.35 * best["bx"]) and (0.65 * best["by"] <= rh <= 1.35 * best["by"]):
+            # Enforce square consistency: re-fit or reconstruct single outlier edge deviating from square
+            sq_tol = max(8.0, 0.03 * max(rw, rh))
+            if abs(rw - rh) > sq_tol and min(rw, rh) > 20.0:
+                errs = [
+                    (abs(xl - x_left), "xl"),
+                    (abs(xr - x_right), "xr"),
+                    (abs(yt - y_top), "yt"),
+                    (abs(yb - y_bot), "yb"),
+                ]
+                _, outlier = max(errs, key=lambda item: item[0])
+                if outlier == "xl":
+                    cand, g_new = _subpixel_edge_pos_with_grad(prof_h, xr - rh, 10, expected_sign=sgn)
+                    xl = cand if (cand is not None and abs((xr - cand) - rh) <= sq_tol and g_new > 0.3 * max(g_xr, 1.0)) else (xr - rh)
+                elif outlier == "xr":
+                    cand, g_new = _subpixel_edge_pos_with_grad(prof_h, xl + rh, 10, expected_sign=-sgn)
+                    xr = cand if (cand is not None and abs((cand - xl) - rh) <= sq_tol and g_new > 0.3 * max(g_xl, 1.0)) else (xl + rh)
+                elif outlier == "yt":
+                    cand, g_new = _subpixel_edge_pos_with_grad(prof_v, yb - rw, 10, expected_sign=sgn)
+                    yt = cand if (cand is not None and abs((yb - cand) - rw) <= sq_tol and g_new > 0.3 * max(g_yb, 1.0)) else (yb - rw)
+                else:
+                    cand, g_new = _subpixel_edge_pos_with_grad(prof_v, yt + rw, 10, expected_sign=-sgn)
+                    yb = cand if (cand is not None and abs((cand - yt) - rw) <= sq_tol and g_new > 0.3 * max(g_yt, 1.0)) else (yt + rw)
+                rw = xr - xl
+                rh = yb - yt
+            if (0.65 * core_w <= rw <= 1.35 * core_w) and (0.65 * core_h <= rh <= 1.35 * core_h):
                 x_left, x_right, y_top, y_bot = xl, xr, yt, yb
                 cx = 0.5 * (xl + xr)
                 cy = 0.5 * (yt + yb)
-                side_px = 0.5 * (rw + rh)
+                gx = 0.5 * (g_xl + g_xr)
+                gy = 0.5 * (g_yt + g_yb)
+                if mode == "unetched" and max(gx, gy) > 1.35 * max(min(gx, gy), 1e-6):
+                    wx, wy = gx ** 3, gy ** 3
+                    side_px = (wx * rw + wy * rh) / max(wx + wy, 1e-12)
+                else:
+                    side_px = 0.5 * (rw + rh)
+                patch_diag.update({"rw": rw, "rh": rh, "gx": gx, "gy": gy, "side_px": side_px})
 
     bbox_i = (int(round(x_left)), int(round(y_top)), int(round(x_right)), int(round(y_bot)))
     cv2.rectangle(vis, (bbox_i[0], bbox_i[1]), (bbox_i[2], bbox_i[3]), (0, 255, 0), 2)
@@ -1274,7 +1343,7 @@ def detect_metalens_patch(
         equiv_diameter_m=side_px * pixel_m,
         area_m2=(side_px * pixel_m) ** 2,
         annotated_rgb=vis,
-        diagnostics={"mode": mode, "side_px": side_px, "rect": best["rect"]},
+        diagnostics=patch_diag,
     )
 
 
@@ -1487,8 +1556,8 @@ def measure_pillar_cone_angle_rad(
                 s_rpk = float(rs[0]) + 0.5 * _subpixel_peak_1d(sec_rps, s_pk_i)
                 sec_rbs.append(max(0.0, float(s_rb - s_rpk)))
         rb_pk_px = float(np.median(sec_rbs)) if len(sec_rbs) >= 5 else rb_pk_global
-        c0_px = 15.19e-9 / max(pixel_size_m, 1e-12)
-        dr_px = 2.45 * math.sqrt(max(rb_pk_px * rb_pk_px - c0_px * c0_px, 0.04))
+        c0_px = 14.40e-9 / max(pixel_size_m, 1e-12)
+        dr_px = 2.50 * math.sqrt(max(rb_pk_px * rb_pk_px - c0_px * c0_px, 0.04))
         r_top_px = max(1.0, r_base_px - dr_px)
     else:
         r_top_px = rt_grad
@@ -1781,8 +1850,12 @@ def detect_asic_track_defect(
 
     if mode == "m4_crack":
         gx_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 1, 0, ksize=3))
+        gy_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 0, 1, ksize=3))
         c_gx = cv2.GaussianBlur(np.mean(gx_b[40 : h - 40, :], axis=0).reshape(1, -1), (101, 1), 25.0).ravel()
-        runs = _true_runs_1d(c_gx > max(0.04, 0.45 * float(np.percentile(c_gx, 95))))
+        c_gy = cv2.GaussianBlur(np.mean(gy_b[40 : h - 40, :], axis=0).reshape(1, -1), (101, 1), 25.0).ravel()
+        runs = _true_runs_1d((c_gx > max(0.04, 0.45 * float(np.percentile(c_gx, 95)))) & (c_gx > 0.85 * c_gy))
+        if not runs:
+            runs = _true_runs_1d(c_gx > max(0.04, 0.45 * float(np.percentile(c_gx, 95))))
         if not runs:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
         ax0, ax1 = max(runs, key=lambda r: r[1] - r[0])
@@ -1812,9 +1885,9 @@ def detect_asic_track_defect(
         wire_w_px = float(np.median([r1 - r0 for r0, r1 in all_w]))
         wires = [(r0, r1) for r0, r1 in all_w if 0.55 * wire_w_px <= (r1 - r0) <= max(50.0, 1.8 * wire_w_px)]
         if len(wires) >= 6:
-            if ax0 > 12:
+            if ax0 > 12 or wires[0][0] <= 32:
                 wires = wires[1:]
-            if ax1 < w - 12:
+            if ax1 < w - 12 or (wires and wires[-1][1] >= w - 32):
                 wires = wires[:-1]
         if not wires:
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
@@ -1869,34 +1942,51 @@ def detect_asic_track_defect(
     else:
         gy_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 0, 1, ksize=3))
         gx_b = np.abs(cv2.Sobel(fb_b, cv2.CV_32F, 1, 0, ksize=3))
-        r_gy = cv2.GaussianBlur(np.mean(gy_b[:, int(0.20 * w) : int(0.80 * w)], axis=1).reshape(1, -1), (31, 1), 6.0).ravel()
-        r_gx = cv2.GaussianBlur(np.mean(gx_b[:, int(0.20 * w) : int(0.80 * w)], axis=1).reshape(1, -1), (31, 1), 6.0).ravel()
+        k_env = max(31, min(151, int(round(3.0e-6 / max(pixel_m, 1e-12))) | 1))
+        sig_env = 0.25 * float(k_env)
+        r_gy = cv2.GaussianBlur(np.mean(gy_b[:, int(0.20 * w) : int(0.80 * w)], axis=1).reshape(1, -1), (k_env, 1), sig_env).ravel()
+        r_gx = cv2.GaussianBlur(np.mean(gx_b[:, int(0.20 * w) : int(0.80 * w)], axis=1).reshape(1, -1), (k_env, 1), sig_env).ravel()
         r_runs = _true_runs_1d((r_gy > max(0.03, 0.45 * float(np.percentile(r_gy, 95)))) & (r_gy > 0.85 * r_gx))
         if not r_runs:
             r_runs = _true_runs_1d(r_gy > max(0.03, 0.45 * float(np.percentile(r_gy, 95))))
         if not r_runs:
-            return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
-        ry0, ry1 = max(r_runs, key=lambda r: r[1] - r[0])
-        iy0, iy1 = max(20, ry0 + 24), min(h - 20, ry1 - 24)
-        if iy1 - iy0 < 60:
-            return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+            if pixel_m <= 3.5e-8 and float(np.mean(gy_b)) > 1.05 * float(np.mean(gx_b)):
+                iy0, iy1 = min(20, h // 4), max(h - 20, (3 * h) // 4)
+            else:
+                return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+        else:
+            ry0, ry1 = max(r_runs, key=lambda r: r[1] - r[0])
+            iy0, iy1 = max(20, ry0 + 24), min(h - 20, ry1 - 24)
+            if iy1 - iy0 < 60:
+                if pixel_m <= 3.5e-8 and float(np.mean(gy_b)) > 1.05 * float(np.mean(gx_b)):
+                    iy0, iy1 = min(20, h // 4), max(h - 20, (3 * h) // 4)
+                else:
+                    return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
-        c_gy = cv2.GaussianBlur(np.mean(gy_b[iy0:iy1, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
-        c_gx = cv2.GaussianBlur(np.mean(gx_b[iy0:iy1, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
+        kc_env = max(15, min(61, int(round(1.5e-6 / max(pixel_m, 1e-12))) | 1))
+        c_gy = cv2.GaussianBlur(np.mean(gy_b[iy0:iy1, :], axis=0).reshape(1, -1), (kc_env, 1), 0.2 * float(kc_env)).ravel()
+        c_gx = cv2.GaussianBlur(np.mean(gx_b[iy0:iy1, :], axis=0).reshape(1, -1), (kc_env, 1), 0.2 * float(kc_env)).ravel()
         # Restrict strictly to horizontal-wire M3 columns (gy > gx); rejects M4 vertical wires & borders
         m3_cols = c_gy > 1.05 * c_gx
         if np.count_nonzero(m3_cols) < 60:
-            return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
-        med_cgy = float(np.median(c_gy[m3_cols]))
-        ok_cols = m3_cols & (c_gy > 0.65 * med_cgy)
-        c_runs = _true_runs_1d(ok_cols)
-        if not c_runs:
-            return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
-        ax0, ax1 = max(c_runs, key=lambda r: r[1] - r[0])
-        margin_x = 40 if (ax1 - ax0) > 200 else 24
-        ix0, ix1 = max(20, ax0 + margin_x), min(w - 20, ax1 - margin_x)
-        if ix1 - ix0 < 40:
-            return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+            if pixel_m <= 3.5e-8 and float(np.mean(gy_b[iy0:iy1, :])) > 1.05 * float(np.mean(gx_b[iy0:iy1, :])):
+                ix0, ix1 = min(40, w // 4), max(w - 40, (3 * w) // 4)
+            else:
+                return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+        else:
+            med_cgy = float(np.median(c_gy[m3_cols]))
+            ok_cols = m3_cols & (c_gy > 0.65 * med_cgy)
+            c_runs = _true_runs_1d(ok_cols)
+            if not c_runs:
+                return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
+            ax0, ax1 = max(c_runs, key=lambda r: r[1] - r[0])
+            margin_x = 40 if (ax1 - ax0) > 200 else 24
+            ix0, ix1 = max(20, ax0 + margin_x), min(w - 20, ax1 - margin_x)
+            if ix1 - ix0 < 40:
+                if pixel_m <= 3.5e-8 and float(np.mean(gy_b[iy0:iy1, :])) > 1.05 * float(np.mean(gx_b[iy0:iy1, :])):
+                    ix0, ix1 = min(40, w // 4), max(w - 40, (3 * w) // 4)
+                else:
+                    return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
         row_med = np.median(f_blur[:, ix0:ix1], axis=1).astype(np.float32)
         # Local multi-pitch baseline prevents dark border trenches at top/bottom from biasing Otsu gaps
@@ -2083,6 +2173,7 @@ def _detect_mems_gap_particle_horiz(
     u8: np.ndarray,
     pixel_m: float,
     max_diam_m: float,
+    relaxed: bool = False,
 ) -> DefectDetection | None:
     """Internal helper assuming comb fingers run horizontally."""
     h, w = u8.shape
@@ -2120,7 +2211,7 @@ def _detect_mems_gap_particle_horiz(
         if len(starts) == 0:
             return None
         bi = int(np.argmax(ends - starts))
-        margin_x = max(8, min(24, int(round(0.9e-6 / px_m))))
+        margin_x = max(4, min(16, int(round(0.45e-6 / px_m))))
         ix0 = max(16, int(starts[bi]) + margin_x)
         ix1 = min(w - 16, int(ends[bi]) - margin_x)
         if ix1 - ix0 < 40:
@@ -2144,8 +2235,8 @@ def _detect_mems_gap_particle_horiz(
         dr_eroded[0] = False
         dr_eroded[-1] = False
         row_masks = [dr_eroded, dark_base]
-        min_side = 3
-        min_d_px = max(2.8, 0.14e-6 / px_m)
+        min_side = 2
+        min_d_px = max(2.2, 0.14e-6 / px_m)
     else:
         # High-mag centered zoom (3500x-8000x): mask out any vertical anchor rails / solid columns
         # on dark-gap rows before row-median subtraction, then test eroded then raw dark rows.
@@ -2211,13 +2302,15 @@ def _detect_mems_gap_particle_horiz(
         trim_vals = vals[np.abs(vals) <= p95_a]
         g_rms = max(float(np.sqrt(np.mean(trim_vals * trim_vals))) if trim_vals.size else g_rmad, g_rmad)
         g_noise = max(g_rmad, 0.80 * g_rms)
-        thr = max(0.16, min(0.45, 5.5 * g_noise))
+        thr = max(0.11, min(0.35, 4.2 * g_noise)) if relaxed else max(0.16, min(0.45, 5.5 * g_noise))
         cand_bw = ((res >= thr) & roi).astype(np.uint8) * 255
         n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(cand_bw)
 
         for lbl in range(1, n_lbl):
             x, y, bx, by, area = [int(v) for v in stats[lbl]]
             if bx < min_side or by < min_side:
+                continue
+            if px_m >= 4.5e-8 and area < (4 if relaxed else 5):
                 continue
             eq_d_px = 2.0 * math.sqrt(float(area) / math.pi)
             if not (min_d_px <= eq_d_px <= max_d_px):
@@ -2229,12 +2322,13 @@ def _detect_mems_gap_particle_horiz(
             comp = labels == lbl
             if float(np.mean(large_wall[comp])) > 0.25:
                 continue
-            if float(np.max(f[comp])) < max(0.30, min(0.36, otsu_f - 0.12)):
+            min_f = max(0.24, min(0.30, otsu_f - 0.16)) if relaxed else max(0.30, min(0.36, otsu_f - 0.12))
+            if float(np.max(f[comp])) < min_f:
                 continue
             sub_exc = np.clip(res[y : y + by, x : x + bx], 0.0, 1.0) * comp[y : y + by, x : x + bx].astype(np.float32)
             peak_exc = float(np.max(sub_exc))
             mean_exc = float(np.mean(res[comp]))
-            if peak_exc < 0.18:
+            if peak_exc < (0.12 if relaxed else 0.18):
                 continue
 
             # Reject localized noisy-trench spikes (or 0-clipped shot noise) via local background RMS+MAD SNR
@@ -2247,7 +2341,7 @@ def _detect_mems_gap_particle_horiz(
                 loc_rmad = max(float(np.median(np.abs(loc_vals))) * 1.4826, 0.015)
                 loc_rms = float(np.sqrt(np.mean(loc_vals * loc_vals)))
                 loc_noise = max(g_noise, loc_rmad, 0.80 * loc_rms)
-                if (peak_exc / max(loc_noise, 0.015)) < 5.5:
+                if (peak_exc / max(loc_noise, 0.015)) < (4.2 if relaxed else 5.5):
                     continue
 
             # Flanking horizontal air-gap check: an isolated particle has dark trench on left/right
@@ -2377,6 +2471,7 @@ def detect_mems_gap_particle(
     img_u16: np.ndarray,
     pixel_m: float,
     max_diam_m: float = 1.35e-6,
+    relaxed: bool = False,
 ) -> DefectDetection:
     """Detect a bright sub-micron particle inside any narrow or wide air gap between MEMS comb fingers."""
     u8 = _to_u8(img_u16)
@@ -2390,7 +2485,7 @@ def detect_mems_gap_particle(
     gy_tot = float(np.mean(np.abs(cv2.Sobel(f, cv2.CV_32F, 0, 1, ksize=3))))
     horiz = gy_tot >= 0.85 * gx_tot
 
-    det = _detect_mems_gap_particle_horiz(u8 if horiz else u8.T, pixel_m, max_diam_m)
+    det = _detect_mems_gap_particle_horiz(u8 if horiz else u8.T, pixel_m, max_diam_m, relaxed=relaxed)
     if det is None:
         return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 

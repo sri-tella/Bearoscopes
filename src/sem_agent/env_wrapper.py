@@ -6,14 +6,17 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import struct
 import sys
+import threading
 import time
 from typing import Any, Callable, TypeVar
 
 import cv2
 import httpx
 import numpy as np
-from semtwin import TwinError
+from semtwin import MAGIC, TwinError
+from websockets.sync.client import connect
 
 T = TypeVar("T")
 
@@ -124,6 +127,181 @@ def pixel_to_stage_delta(
     return dx_img * c - dy_img * s, dx_img * s + dy_img * c
 
 
+class StreamFrameBuffer:
+    """Persistent binary WebSocket /stream frame receiver eliminating GET /image HTTP round-trips."""
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self._work_buf = np.zeros((768, 1024), dtype=np.uint16)
+        self._work_covered = np.zeros(768, dtype=bool)
+        self._work_min_r0 = 768
+        self._work_max_r1 = 0
+        self._work_min_c0 = 1024
+        self._work_max_c1 = 0
+        self._cond = threading.Condition()
+        self._t_threshold = -1.0
+        self._exp_reduced = False
+        self._exp_rsize = 25
+        self._exp_stage: tuple[float, float, float] | None = None
+        self._exp_focus: float | None = None
+        self._ready: tuple[np.ndarray, tuple[int, int, int, int], dict[str, Any], float] | None = None
+        self._last_hdr: dict[str, Any] = {}
+        self._connected = threading.Event()
+        self._closed = False
+        self._ws: Any = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None or self._closed:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True, name="sem-ws-stream")
+        self._thread.start()
+        self._connected.wait(timeout=4.0)
+
+    def _chunk_matches(self, hdr: dict[str, Any], c0: int, width: int) -> bool:
+        st = hdr.get("settings") or {}
+        if self._exp_stage is not None:
+            exp_x, exp_y, exp_mag = self._exp_stage
+            if abs(float(st.get("mag", 0.0)) - exp_mag) > max(1.0, 0.02 * exp_mag):
+                return False
+            if abs(float(st.get("stageX", 0.0)) - exp_x) > 5e-7:
+                return False
+            if abs(float(st.get("stageY", 0.0)) - exp_y) > 5e-7:
+                return False
+        if self._exp_focus is not None and abs(float(st.get("focus", 0.0)) - self._exp_focus) > 2e-7:
+            return False
+        if not self._exp_reduced:
+            return c0 == 0 and width == 1024
+        min_red_w = max(48, int(round(1024 * (max(self._exp_rsize, 10) / 100.0) * 0.90)))
+        return width < 1024 and width >= min_red_w
+
+    def _ingest_chunk(self, hdr: dict[str, Any], px: np.ndarray) -> None:
+        r0 = int(hdr["row0"])
+        rows = int(hdr["rows"])
+        c0 = int(hdr["col0"])
+        width = int(hdr["width"])
+        t_msg = float(hdr.get("t", 0.0))
+        with self._cond:
+            self._last_hdr = hdr
+            if t_msg <= self._t_threshold + 1e-9 or not self._chunk_matches(hdr, c0, width):
+                return
+            self._work_buf[r0 : r0 + rows, c0 : c0 + width] = px
+            self._work_covered[r0 : r0 + rows] = True
+            if r0 < self._work_min_r0:
+                self._work_min_r0 = r0
+            if r0 + rows > self._work_max_r1:
+                self._work_max_r1 = r0 + rows
+            if c0 < self._work_min_c0:
+                self._work_min_c0 = c0
+            if c0 + width > self._work_max_c1:
+                self._work_max_c1 = c0 + width
+            if not self._exp_reduced:
+                complete = bool(np.all(self._work_covered))
+                box = (0, 0, 1024, 768)
+            else:
+                exp_rh = int(round(768 * max(self._exp_rsize, 10) / 100.0))
+                span_r = self._work_max_r1 - self._work_min_r0
+                complete = (
+                    span_r >= exp_rh - 2
+                    and bool(np.all(self._work_covered[self._work_min_r0 : self._work_max_r1]))
+                )
+                box = (
+                    self._work_min_c0,
+                    self._work_min_r0,
+                    self._work_max_c1 - self._work_min_c0,
+                    span_r,
+                )
+            if complete:
+                self._ready = (self._work_buf.copy(), box, hdr, t_msg)
+                self._cond.notify_all()
+
+    def _run(self) -> None:
+        url = self._session.client.url.replace("http", "ws", 1) + self._session.base + "/stream"
+        try:
+            with connect(url, open_timeout=6.0, max_size=8 * (2**20)) as ws:
+                self._ws = ws
+                ws.send(json.dumps({"key": self._session.client.key}))
+                self._connected.set()
+                for msg in ws:
+                    if self._closed:
+                        break
+                    if not isinstance(msg, bytes) or len(msg) < 8 or msg[:4] != MAGIC:
+                        continue
+                    n = struct.unpack("<I", msg[4:8])[0]
+                    hdr = json.loads(msg[8 : 8 + n])
+                    step = int(hdr.get("step", 1) or 1)
+                    rows = int(hdr["rows"])
+                    width = int(hdr["width"])
+                    px = np.frombuffer(msg[8 + n :], "<u2").reshape(rows // step, width // step)
+                    if step > 1:
+                        px = np.repeat(np.repeat(px, step, 0), step, 1)
+                    self._ingest_chunk(hdr, px)
+        except Exception:
+            self._connected.set()
+            with self._cond:
+                self._cond.notify_all()
+
+    def begin_frame(
+        self,
+        t_before: float,
+        expected_reduced: bool = False,
+        rsize: int = 25,
+        expected_stage: tuple[float, float, float] | None = None,
+        expected_focus: float | None = None,
+    ) -> None:
+        with self._cond:
+            self._t_threshold = float(t_before)
+            self._exp_reduced = bool(expected_reduced)
+            self._exp_rsize = int(rsize)
+            self._exp_stage = expected_stage
+            self._exp_focus = expected_focus
+            self._ready = None
+            self._work_covered.fill(False)
+            self._work_min_r0 = 768
+            self._work_max_r1 = 0
+            self._work_min_c0 = 1024
+            self._work_max_c1 = 0
+
+    def wait_frame(
+        self,
+        timeout: float = 0.85,
+        min_t: float | None = None,
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._closed:
+                if self._ready is not None and (min_t is None or self._ready[3] >= min_t - 0.0501):
+                    if min_t is not None:
+                        drain = min(0.025, max(0.0, deadline - time.monotonic()))
+                        drain_end = time.monotonic() + drain
+                        while not self._closed:
+                            d = drain_end - time.monotonic()
+                            if d <= 0.0:
+                                break
+                            self._cond.wait(timeout=d)
+                    buf_copy, box, _, _ = self._ready
+                    return buf_copy, box
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    if self._ready is not None:
+                        buf_copy, box, _, _ = self._ready
+                        return buf_copy, box
+                    return None
+                self._cond.wait(timeout=rem)
+        return None
+
+    def close(self) -> None:
+        self._closed = True
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+
 class SEMEnvWrapper:
     """Deterministic safety, clamping, retry, and telemetry wrapper for a SEM session."""
 
@@ -141,6 +319,15 @@ class SEMEnvWrapper:
         self.safety_fraction = float(safety_fraction)
         self.timing = timing
         self.telemetry = TelemetryRecord()
+        self.last_stream_box: tuple[int, int, int, int] = (0, 0, 1024, 768)
+        self._stream: StreamFrameBuffer | None = None
+        if (
+            hasattr(self.session, "client")
+            and hasattr(self.session.client, "url")
+            and getattr(self.session, "clock", {}).get("mode") == "simulated"
+        ):
+            self._stream = StreamFrameBuffer(self.session)
+            self._stream.start()
 
         t_init = time.monotonic()
         self._schema: dict[str, Any] = patient_call(self.session.schema)
@@ -149,9 +336,10 @@ class SEMEnvWrapper:
             c["key"]: c for c in self._schema.get("controls", [])
         }
         self._allowed_actions: set[str] = set(self._schema.get("actions", []))
-        self._frame_time_cache: dict[tuple[str, float, str], float] = {}
+        self._frame_time_cache: dict[tuple[Any, ...], float] = {}
         self.optical_cal: dict[str, Any] = {
             "stig_calibrated": False,
+            "stig_verified": False,
             "stigX": 0.0,
             "stigY": 0.0,
             "focus_by_mode": {},
@@ -169,12 +357,19 @@ class SEMEnvWrapper:
         self.telemetry.other_http_wall_s += time.monotonic() - t_init
         self._start_sim_t: float = float(self._last_readouts.get("t", 0.0))
         if "frameTime" in self._last_readouts:
-            ft_k = (
-                str(self._last_controls.get("res", "")),
-                round(float(self._last_controls.get("dwell", 0.0)), 10),
-                str(self._last_controls.get("scanMode", "")),
-            )
-            self._frame_time_cache[ft_k] = float(self._last_readouts["frameTime"])
+            self._frame_time_cache[self._frame_time_key()] = float(self._last_readouts["frameTime"])
+
+    def _frame_time_key(self) -> tuple[Any, ...]:
+        c = self._last_controls
+        return (
+            str(c.get("res", "512x384")),
+            round(float(c.get("dwell", 1e-6)), 10),
+            str(c.get("scanMode", "")),
+            bool(c.get("reduced", False)),
+            int(c.get("rsize", 0) or 0),
+            bool(c.get("tvScan", False)),
+            str(c.get("tvres", "")),
+        )
 
     def _sync_run_state(self, st: dict[str, Any]) -> None:
         """Synchronize authoritative server run counters when returned by session.state()."""
@@ -359,19 +554,44 @@ class SEMEnvWrapper:
         )
         return res
 
+    def close(self) -> None:
+        """Close persistent WebSocket stream if active."""
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+
     def acquire(self, margin: float = 0.05) -> tuple[np.ndarray, dict[str, Any]]:
         """Wait for one full frame and return (uint16 (768, 1024), readouts)."""
         if hasattr(self.session, "client") and getattr(self.session, "clock", {}).get("mode") == "simulated":
-            ft_key = (
-                str(self._last_controls.get("res", "512x384")),
-                round(float(self._last_controls.get("dwell", 1e-6)), 10),
-                str(self._last_controls.get("scanMode", "")),
-            )
+            ft_key = self._frame_time_key()
             ft = self._frame_time_cache.get(ft_key)
             if ft is None:
                 ft = float(self.readouts().get("frameTime", 1.0))
                 self._frame_time_cache[ft_key] = ft
-            dt = min(ft + margin, 60.0)
+            is_red = bool(self._last_controls.get("reduced", False))
+            rsize = int(self._last_controls.get("rsize", 25) or 25)
+            # Ensure >= 100% raster coverage during wait() ticks (50ms WS ticks, >=100ms for reduced)
+            eff_margin = max(float(margin), 0.06)
+            dt = min(max(ft + eff_margin, 0.10 if is_red else ft + eff_margin), 60.0)
+            exp_stage = (
+                float(self._last_controls.get("stageX", 0.0) or 0.0),
+                float(self._last_controls.get("stageY", 0.0) or 0.0),
+                float(self._last_controls.get("mag", 0.0) or 0.0),
+            )
+            stream = self._stream
+            exp_focus = (
+                float(self._last_controls["focus"])
+                if self.has_control("focus") and "focus" in self._last_controls
+                else None
+            )
+            if stream is not None:
+                stream.begin_frame(
+                    float(self._last_readouts.get("t", 0.0)),
+                    expected_reduced=is_red,
+                    rsize=rsize,
+                    expected_stage=exp_stage,
+                    expected_focus=exp_focus,
+                )
             wait_res = self.wait(dt)
             ro = wait_res.get("readouts") if isinstance(wait_res, dict) else None
             if not isinstance(ro, dict):
@@ -379,15 +599,24 @@ class SEMEnvWrapper:
             if "frameTime" in ro:
                 self._frame_time_cache[ft_key] = float(ro["frameTime"])
             t_img = time.monotonic()
-            r = patient_call(lambda: self.session.client.request("GET", self.session.base + "/image"))
-            self.telemetry.http_calls += 1
-            decoded = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_UNCHANGED)
-            if decoded is None:
-                img = patient_call(self.session.image)
-                self.telemetry.http_calls += 1
+            stream_timeout = 1.0 if not is_red else 0.55
+            min_t = float(ro.get("t", 0.0)) if isinstance(ro, dict) and "t" in ro else None
+            got_stream = stream.wait_frame(timeout=stream_timeout, min_t=min_t) if stream is not None else None
+            if got_stream is not None:
+                img, box = got_stream
+                self.last_stream_box = box
+                self.telemetry.img_wall_s += time.monotonic() - t_img
             else:
-                img = decoded
-            self.telemetry.img_wall_s += time.monotonic() - t_img
+                r = patient_call(lambda: self.session.client.request("GET", self.session.base + "/image"))
+                self.telemetry.http_calls += 1
+                decoded = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_UNCHANGED)
+                if decoded is None:
+                    img = patient_call(self.session.image)
+                    self.telemetry.http_calls += 1
+                else:
+                    img = decoded
+                self.last_stream_box = (0, 0, 1024, 768)
+                self.telemetry.img_wall_s += time.monotonic() - t_img
         else:
             t_acq = time.monotonic()
             img, ro = patient_call(lambda: self.session.acquire(margin=margin))
@@ -418,7 +647,7 @@ class SEMEnvWrapper:
         **extra_controls: Any,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Batch fast scan settings (if changed) and acquire one frame."""
-        desired: dict[str, Any] = {"res": res, "dwell": dwell, **extra_controls}
+        desired: dict[str, Any] = {"res": res, "dwell": dwell, "reduced": False, **extra_controls}
         to_set = {
             k: v
             for k, v in desired.items()
@@ -434,8 +663,8 @@ class SEMEnvWrapper:
         dwell: float = 1.5e-6,
         **extra_controls: Any,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Batch high-quality scan settings (if changed) and acquire one frame."""
-        desired: dict[str, Any] = {"res": res, "dwell": dwell, **extra_controls}
+        """Batch high-quality full-frame scan settings (ensuring reduced=False) and acquire one frame."""
+        desired: dict[str, Any] = {"res": res, "dwell": dwell, "reduced": False, **extra_controls}
         to_set = {
             k: v
             for k, v in desired.items()
@@ -525,8 +754,15 @@ class SEMEnvWrapper:
                 self.state()
             except Exception:
                 pass
-        if isinstance(res, dict) and "score" in res:
-            self.telemetry.last_score = float(res["score"])
+        if isinstance(res, dict):
+            if "score" in res:
+                self.telemetry.last_score = float(res["score"])
+            if "time_used" in res:
+                self.telemetry.server_time_used = float(res["time_used"] or self.telemetry.server_time_used)
+            if "wall_used" in res:
+                self.telemetry.server_wall_used = float(res["wall_used"] or self.telemetry.server_wall_used)
+            if isinstance(res.get("run"), dict):
+                self._sync_run_state({"run": res["run"]})
         self.telemetry.events.append({
             "op": "submit",
             "action": self.telemetry.actions_used,
