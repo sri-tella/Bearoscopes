@@ -1302,7 +1302,7 @@ class UniversalSEMAgent:
                         env,
                         coarse_mag=3000.0,
                         fine_mag=6000.0,
-                        dwell=8e-7,
+                        dwell=6e-7,
                         recovery_thresh=0.0,
                     )
                     env.set(mag=2400.0)
@@ -1342,11 +1342,11 @@ class UniversalSEMAgent:
             if (
                 spec.answer_type == "measure"
                 and det.found
-                and 0.0 < det.equiv_diameter_m < 14e-6
+                and 0.0 < det.equiv_diameter_m < 5.5e-6
                 and not env.budget_exhausted()
             ):
                 center_pixel(env, det.u_px, det.v_px, ro=ro_hq, mag=4000.0)
-                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.0e-6)
+                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=8.0e-7)
                 det_sz = run_defect_detector(
                     spec.task_kind, img_sz, float(ro_sz["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                 )

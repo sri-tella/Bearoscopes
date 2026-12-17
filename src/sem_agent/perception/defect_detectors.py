@@ -203,47 +203,80 @@ def _detect_large_sphere_otsu(
                 "mode": "otsu_large_sphere",
             }
 
-    if best is not None and best_mask is not None:
-        r_area = math.sqrt(best["area"] / math.pi)
-        cx_l, cy_l = best["cx"], best["cy"]
-        # Use unclipped linear 16-bit frame (sigma=0.6) & upper+horizontal semicircle to avoid rim clipping & bottom shadow
+    if best is not None and best_mask is not None and not mid_mag:
+        x0_b, y0_b, x1_b, y1_b = best["bbox"]
+        r_est = max(0.5 * float(x1_b - x0_b), math.sqrt(best["area"] / math.pi))
+        cx_c = 0.5 * float(x0_b + x1_b)
+        cy_c = float(y0_b) + r_est
         gblur = cv2.GaussianBlur(img_u16.astype(np.float32), (3, 3), 0.6)
-        max_r_in_bounds = int(min(cx_l, w - 1 - cx_l, cy_l, h - 1 - cy_l))
-        r_end = min(int(round(1.6 * r_area)) + 10, max_r_in_bounds)
-        rs = np.arange(0.0, float(max(r_end, 1)), 0.5)
-        if len(rs) >= max(20, int(1.3 * r_area / 0.5)):
-            # Sample horizontal-band cones (+-0.30 rad around 0 and pi) to avoid bottom shadow & top-lit vertical shift
-            thetas = np.concatenate([
-                np.linspace(-0.30, 0.30, 18),
-                np.linspace(math.pi - 0.30, math.pi + 0.30, 18),
-            ])
-            cos_t = np.cos(thetas)
-            sin_t = np.sin(thetas)
-            prof = np.empty(len(rs), dtype=np.float32)
-            for k_r, r_val in enumerate(rs):
-                xs = np.clip(np.round(cx_l + r_val * cos_t).astype(int), 0, w - 1)
-                ys = np.clip(np.round(cy_l + r_val * sin_t).astype(int), 0, h - 1)
-                prof[k_r] = float(np.median(gblur[ys, xs]))
-            lo_i = max(2, int(0.45 * r_area / 0.5))
-            hi_i = min(len(prof) - 4, int(1.15 * r_area / 0.5))
-            if hi_i > lo_i + 1:
-                band = prof[lo_i:hi_i]
-                rim_hits = np.where(band >= 0.99 * float(np.max(band)))[0]
-                rim_i = lo_i + int(rim_hits[-1]) if len(rim_hits) else lo_i + int(np.argmax(band))
+        thetas = np.linspace(-math.pi - 0.20, 0.20, 72)
+        cos_t = np.cos(thetas)
+        sin_t = np.sin(thetas)
+        r_cur = r_est
+        n_inliers = 0
+        for _ in range(2):
+            max_r_in_bounds = int(min(cx_c, w - 1 - cx_c, cy_c, h - 1 - cy_c))
+            r_end = min(int(round(1.5 * r_cur)) + 12, max_r_in_bounds)
+            if r_end < max(16, int(1.2 * r_cur)):
+                n_inliers = 0
+                break
+            rs = np.arange(0.0, float(r_end), 0.5)
+            lo_i = max(2, int(0.65 * r_cur / 0.5))
+            hi_i = min(len(rs) - 4, int(1.20 * r_cur / 0.5))
+            if hi_i <= lo_i + 2:
+                n_inliers = 0
+                break
+            pts_x: list[float] = []
+            pts_y: list[float] = []
+            for k_t in range(len(thetas)):
+                xs = np.clip(np.round(cx_c + rs * cos_t[k_t]).astype(int), 0, w - 1)
+                ys = np.clip(np.round(cy_c + rs * sin_t[k_t]).astype(int), 0, h - 1)
+                prof = gblur[ys, xs]
+                rim_i = lo_i + int(np.argmax(prof[lo_i:hi_i]))
                 grad = np.diff(prof) / 0.5
-                search_end = min(len(grad) - 1, rim_i + max(6, int(0.45 * r_area / 0.5)))
-                if search_end > rim_i:
-                    outer_i = rim_i + int(np.argmin(grad[rim_i:search_end]))
-                    r_outer = float(rs[outer_i]) + 0.25
-                    if 0 < outer_i < len(grad) - 1:
-                        y0, y1, y2 = float(-grad[outer_i - 1]), float(-grad[outer_i]), float(-grad[outer_i + 1])
-                        den = y0 - 2.0 * y1 + y2
-                        if abs(den) > 1e-9:
-                            r_outer += float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5)) * 0.5
-                    diam_px = 0.985 * 2.0 * r_outer
-                    if 0.75 * r_area <= (0.5 * diam_px) <= 1.30 * r_area:
-                        best["grad_outer_diam_px"] = diam_px
-                        best["equiv_diam_px"] = diam_px
+                s_end = min(len(grad) - 1, rim_i + max(6, int(0.30 * r_cur / 0.5)))
+                if s_end <= rim_i:
+                    continue
+                oi = rim_i + int(np.argmin(grad[rim_i:s_end]))
+                r_o = float(rs[oi]) + 0.25
+                if 0 < oi < len(grad) - 1:
+                    ym, y0g, yp = float(-grad[oi - 1]), float(-grad[oi]), float(-grad[oi + 1])
+                    den = ym - 2.0 * y0g + yp
+                    if abs(den) > 1e-9:
+                        r_o += float(np.clip(0.5 * (ym - yp) / den, -0.5, 0.5)) * 0.5
+                if 0.75 * r_cur <= r_o <= 1.25 * r_cur:
+                    pts_x.append(cx_c + r_o * float(cos_t[k_t]))
+                    pts_y.append(cy_c + r_o * float(sin_t[k_t]))
+            if len(pts_x) < 18:
+                n_inliers = 0
+                break
+            px_a = np.asarray(pts_x, dtype=np.float64)
+            py_a = np.asarray(pts_y, dtype=np.float64)
+            for _ in range(2):
+                A = np.column_stack([2.0 * px_a, 2.0 * py_a, np.ones_like(px_a)])
+                b = px_a * px_a + py_a * py_a
+                sol, *_ = np.linalg.lstsq(A, b, rcond=None)
+                cx_n, cy_n = float(sol[0]), float(sol[1])
+                r_n = math.sqrt(max(float(sol[2]) + cx_n * cx_n + cy_n * cy_n, 1.0))
+                res = np.abs(np.hypot(px_a - cx_n, py_a - cy_n) - r_n)
+                keep = res <= max(1.5, float(np.median(res)) * 2.5)
+                if int(np.sum(keep)) >= 12:
+                    px_a, py_a = px_a[keep], py_a[keep]
+            cx_c, cy_c, r_cur = cx_n, cy_n, r_n
+            n_inliers = int(len(px_a))
+        if n_inliers >= 18 and 0.75 * r_est <= r_cur <= 1.35 * r_est:
+            diam_px = 2.0 * r_cur
+            best["cx"] = cx_c
+            best["cy"] = cy_c
+            best["bbox"] = (
+                max(0, int(round(cx_c - r_cur))),
+                max(0, int(round(cy_c - r_cur))),
+                min(w - 1, int(round(cx_c + r_cur))),
+                min(h - 1, int(round(cy_c + r_cur))),
+            )
+            best["grad_outer_diam_px"] = diam_px
+            best["equiv_diam_px"] = diam_px
+            best["rim_inliers"] = n_inliers
     return best
 
 
