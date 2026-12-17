@@ -864,7 +864,7 @@ class UniversalSEMAgent:
                 })
                 if det_s.found:
                     trk_hits.append((det_s, ro_s, sc_s, im_s))
-                    if sc_s >= (10.0 if is_m4 else 25.0):
+                    if (not is_m4) and sc_s >= 25.0:
                         break
             deferred_jsons.append((out_dir / "strip_scores.json", json.dumps(strip_scores, indent=2)))
             if trk_hits:
@@ -974,7 +974,8 @@ class UniversalSEMAgent:
 
                 approved = False
                 should_break = False
-                if self._should_vlm_verify(det.found, det.confidence, n_cands=len(trk_hits), used_fallback=used_dino_fb):
+                m4_low_score = is_m4 and float(det.diagnostics.get("score", 0.0)) < 60.0
+                if self._should_vlm_verify(det.found, det.confidence, n_cands=len(trk_hits), used_fallback=(used_dino_fb or m4_low_score)):
                     ver = self.vlm.verify_result(
                         det.annotated_rgb,
                         spec,

@@ -839,8 +839,12 @@ class MicroscopeAligner:
             cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell, verify_quad=True)
 
         # Recovery pass if 8000x fft_geo4 trapped on diagonal/astigmatic plateau
-        if bs < recovery_thresh and not env.budget_exhausted():
-            rec_f = wd - 8.0e-5
+        if (
+            recovery_thresh > 0.0
+            and (bs < recovery_thresh or abs(cur_f - (wd - 8.5e-5)) > 4.0e-5)
+            and not env.budget_exhausted()
+        ):
+            rec_f = wd - 8.5e-5
             if env.has_control("focus"):
                 env.set(focus=rec_f, stigX=0.0, stigY=0.0)
             for sk in ("stigX", "stigY"):
