@@ -7,6 +7,7 @@ import httpx
 import numpy as np
 
 from sem_agent.agent import UniversalSEMAgent, _make_obs
+from sem_agent.alignment import MicroscopeAligner
 from sem_agent.config import AgentConfig
 from sem_agent.env_wrapper import SEMEnvWrapper
 from sem_agent.perception.defect_detectors import (
@@ -123,3 +124,69 @@ def test_rank_pads_by_template_residual_picks_cracked_pad() -> None:
     ranked = rank_pads_by_template_residual(pad_frames)
     assert ranked[0][0] == 3
     assert ranked[0][1] > ranked[1][1]
+
+
+def test_fast_focus_stig_calibrates_stig_before_focus(monkeypatch) -> None:
+    """When refine_stig=True, stigX/stigY must be calibrated at wd+prior_df before sweeping focus."""
+    sess = LocalSEMSession(specimen="asic", seed=3)
+    env = SEMEnvWrapper(sess, budget_actions=150)
+    aligner = MicroscopeAligner()
+    wd = float((env._last_readouts.get("stage") or {}).get("wd", 0.01))
+    prior_df = -8.5e-5
+    f0 = wd + prior_df
+
+    set_history: list[dict[str, float]] = []
+    orig_measure = aligner._measure_sharpness_at
+
+    def _fake_measure(env_arg, metric="comp", dwell=1e-6, **set_kw):
+        if set_kw:
+            env_arg.set(**{k: v for k, v in set_kw.items() if k != "dwell"})
+        set_history.append({k: float(v) for k, v in set_kw.items() if isinstance(v, (int, float))})
+        cur_f = float(env_arg._last_controls.get("focus", f0))
+        cur_sx = float(env_arg._last_controls.get("stigX", 0.0))
+        cur_sy = float(env_arg._last_controls.get("stigY", 0.0))
+        # Plant a sagittal trap + isotropic peak around f0
+        score = 10.0 - ((cur_sx - 0.35) ** 2 + (cur_sy + 0.45) ** 2) * 8.0 - ((cur_f - f0) * 1e5) ** 2
+        return float(score), np.zeros((384, 512), dtype=np.uint16)
+
+    monkeypatch.setattr(aligner, "_measure_sharpness_at", _fake_measure)
+    _ = orig_measure
+    aligner.fast_focus_stig_from_prior(
+        env,
+        coarse_mag=6000.0,
+        fine_mag=12000.0,
+        prior_df=prior_df,
+        refine_stig=True,
+        reuse_stig=False,
+    )
+    first_sx_idx = next(i for i, kw in enumerate(set_history) if "stigX" in kw)
+    first_focus_sweep_idx = next(
+        i for i, kw in enumerate(set_history) if "focus" in kw and abs(kw["focus"] - f0) > 1e-9
+    )
+    assert first_sx_idx < first_focus_sweep_idx
+    assert abs(float(env.optical_cal["stigX"]) - 0.35) <= 0.1
+    assert abs(float(env.optical_cal["stigY"]) + 0.45) <= 0.1
+
+
+def test_coarse_focus_around_wd_expands_endpoint(monkeypatch) -> None:
+    """coarse_focus_around_wd must expand past an endpoint when sharpness peaks outside initial offsets."""
+    sess = LocalSEMSession(specimen="asic", seed=5)
+    env = SEMEnvWrapper(sess, budget_actions=150)
+    aligner = MicroscopeAligner()
+    center_f = 0.009250
+    true_peak_f = 0.009282  # outside (-20, -10, 0, +10, +20) um around 0.009250
+
+    def _fake_measure(env_arg, metric="comp", dwell=1e-6, **set_kw):
+        f_val = float(set_kw.get("focus", env_arg._last_controls.get("focus", center_f)))
+        env_arg.set(focus=f_val)
+        sc = 50.0 - ((f_val - true_peak_f) * 1e6) ** 2
+        return float(sc), np.zeros((384, 512), dtype=np.uint16)
+
+    monkeypatch.setattr(aligner, "_measure_sharpness_at", _fake_measure)
+    bv = aligner.coarse_focus_around_wd(
+        env,
+        offsets=(-2.0e-5, -1.0e-5, 0.0, 1.0e-5, 2.0e-5),
+        center_focus=center_f,
+        expand_steps=2,
+    )
+    assert abs(bv - true_peak_f) < 3.0e-6

@@ -952,12 +952,14 @@ class UniversalSEMAgent:
                 if not env.budget_exhausted():
                     self.aligner.auto_brightness_contrast(env, max_iters=2)
                 if not env.budget_exhausted():
+                    f_m4_center = f_etd + 8.0e-6 if abs(f_etd - (wd_trk - 8.5e-5)) <= 3.5e-5 else (wd_trk - 8.5e-5)
                     self.aligner.coarse_focus_around_wd(
                         env,
                         offsets=(-2.0e-5, -1.0e-5, 0.0, 1.0e-5, 2.0e-5),
                         dwell=1.0e-6,
                         metric="fft_tot",
-                        center_focus=f_etd + 8.0e-6,
+                        center_focus=f_m4_center,
+                        expand_steps=2,
                     )
                 env.set(mag=strip_mag)
             else:
@@ -1093,9 +1095,10 @@ class UniversalSEMAgent:
                         self.aligner.coarse_focus_around_wd(
                             env,
                             offsets=(-8.0e-6, 0.0, 8.0e-6),
-                            dwell=8e-7,
+                            dwell=1.0e-6,
                             metric="fft_tot",
                             center_focus=cur_f_m4,
+                            expand_steps=2,
                         )
                     img_c1, ro_c1 = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                     det_centered = detect_asic_track_defect(img_c1, float(ro_c1["pixel"]), mode=trk_mode)

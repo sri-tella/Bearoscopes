@@ -741,6 +741,7 @@ class MicroscopeAligner:
         dwell: float = 8e-7,
         metric: str | None = None,
         center_focus: float | None = None,
+        expand_steps: int = 2,
     ) -> float:
         """Sweep focus across offsets around working distance (or center_focus) to lock onto a stepped surface."""
         ro = env._last_readouts or env.readouts()
@@ -749,10 +750,12 @@ class MicroscopeAligner:
         use_metric = metric or ("fft_tot" if getattr(self, "_use_nlag1", False) else "comp")
         pts: list[tuple[float, float]] = []
         last_set = float(env._last_controls.get("focus", base_f))
+        lo_f = max(0.0015, wd - 1e-3)
+        hi_f = min(0.04, wd + 1e-3)
         for df in offsets:
             if env.budget_exhausted():
                 break
-            f_val = base_f + float(df)
+            f_val = float(np.clip(base_f + float(df), lo_f, hi_f))
             sc, _ = self._measure_sharpness_at(env, metric=use_metric, dwell=dwell, focus=f_val)
             pts.append((f_val, sc))
             last_set = f_val
@@ -760,6 +763,22 @@ class MicroscopeAligner:
             return last_set
         pts.sort(key=lambda p: p[0])
         bi = int(np.argmax([p[1] for p in pts]))
+        rem_exp = int(max(0, expand_steps))
+        while rem_exp > 0 and len(pts) >= 2 and (bi == 0 or bi == len(pts) - 1) and not env.budget_exhausted():
+            if bi == 0:
+                step = max(pts[1][0] - pts[0][0], 1e-6)
+                f_ex = max(lo_f, pts[0][0] - step)
+            else:
+                step = max(pts[-1][0] - pts[-2][0], 1e-6)
+                f_ex = min(hi_f, pts[-1][0] + step)
+            if abs(f_ex - pts[bi][0]) <= 1e-9:
+                break
+            sc_ex, _ = self._measure_sharpness_at(env, metric=use_metric, dwell=dwell, focus=f_ex)
+            last_set = f_ex
+            pts.append((f_ex, sc_ex))
+            pts.sort(key=lambda p: p[0])
+            bi = int(np.argmax([p[1] for p in pts]))
+            rem_exp -= 1
         bv, bs = pts[bi]
         if 0 < bi < len(pts) - 1 and not env.budget_exhausted():
             xp = quadratic_peak(
@@ -1074,6 +1093,7 @@ class MicroscopeAligner:
             mag_v: float | None = None,
             extra_set: dict[str, Any] | None = None,
             expand: bool = True,
+            max_expand: int = 1,
             hyst: float = 1.0,
         ) -> tuple[float, float]:
             lo_b, hi_b = _bounds(key) if key != "focus" else (max(0.0015, wd - 1e-3), min(0.04, wd + 1e-3))
@@ -1098,21 +1118,19 @@ class MicroscopeAligner:
                 return center_v, 0.0
             pts.sort(key=lambda p: p[0])
             bi = int(np.argmax([p[1] for p in pts]))
-            if expand and len(pts) >= 3 and not env.budget_exhausted():
-                if bi == 0 and pts[0][0] > lo_b + 1e-9:
+            rem_exp = int(max(0, max_expand))
+            while expand and rem_exp > 0 and len(pts) >= 3 and (bi == 0 or bi == len(pts) - 1) and not env.budget_exhausted():
+                if bi == 0:
                     fv_ex = float(np.clip(pts[0][0] - step_v, lo_b, hi_b))
-                    if abs(fv_ex - pts[0][0]) > 1e-9:
-                        sc_ex, _ = self._measure_sharpness_at(env, metric=metric, dwell=sw_dwell, **{key: fv_ex})
-                        pts.append((fv_ex, sc_ex))
-                        pts.sort(key=lambda p: p[0])
-                        bi = int(np.argmax([p[1] for p in pts]))
-                elif bi == len(pts) - 1 and pts[-1][0] < hi_b - 1e-9:
+                else:
                     fv_ex = float(np.clip(pts[-1][0] + step_v, lo_b, hi_b))
-                    if abs(fv_ex - pts[-1][0]) > 1e-9:
-                        sc_ex, _ = self._measure_sharpness_at(env, metric=metric, dwell=sw_dwell, **{key: fv_ex})
-                        pts.append((fv_ex, sc_ex))
-                        pts.sort(key=lambda p: p[0])
-                        bi = int(np.argmax([p[1] for p in pts]))
+                if abs(fv_ex - pts[bi][0]) <= 1e-9:
+                    break
+                sc_ex, _ = self._measure_sharpness_at(env, metric=metric, dwell=sw_dwell, **{key: fv_ex})
+                pts.append((fv_ex, sc_ex))
+                pts.sort(key=lambda p: p[0])
+                bi = int(np.argmax([p[1] for p in pts]))
+                rem_exp -= 1
             bv, bs_loc = pts[bi]
             if 0 < bi < len(pts) - 1:
                 xp = quadratic_peak(
@@ -1142,52 +1160,85 @@ class MicroscopeAligner:
                 mag_v=fine_mag,
                 extra_set={"stigX": sx_cal, "stigY": sy_cal},
                 expand=True,
+                max_expand=2,
             )
             cal.setdefault("focus_by_mode", {})[mode_k] = f_opt
             return bs
 
-        # First-time calibration starting directly at WD + prior_df (batches mag + zero stig with 1st frame)
+        # First-time calibration: place focus at WD + prior_df (circle of least confusion),
+        # calibrate stigX/stigY FIRST to avoid sagittal/tangential line-focus trapping, then sweep focus.
         f0 = wd + prior_df
         coarse_dwell = min(1.0e-6, dwell)
-        init_extra: dict[str, Any] = {}
-        if env.has_control("stigX"):
-            init_extra["stigX"] = 0.0
-        if env.has_control("stigY"):
-            init_extra["stigY"] = 0.0
-        f1, bs = _bracket_3pt("focus", f0, 2.5e-5, coarse_dwell, mag_v=coarse_mag, extra_set=init_extra, expand=True)
-
+        has_fx = env.has_control("focus")
+        has_sx = env.has_control("stigX")
+        has_sy = env.has_control("stigY")
+        f1 = f0
         sx1, sy1 = 0.0, 0.0
-        if refine_stig:
-            if env.has_control("stigX") and not env.budget_exhausted():
-                sx1, bs = _bracket_3pt("stigX", 0.0, 0.45, dwell, expand=True)
-            if env.has_control("stigY") and not env.budget_exhausted():
-                sy1, bs = _bracket_3pt("stigY", 0.0, 0.45, dwell, expand=True)
-            if env.has_control("focus") and not env.budget_exhausted():
-                f1, bs = _bracket_3pt("focus", f1, 1.5e-5, dwell, expand=True)
+        bs = 0.0
+        if refine_stig and (has_sx or has_sy):
+            init_ctx: dict[str, Any] = {}
+            if has_fx:
+                init_ctx["focus"] = f0
+            if has_sx and not env.budget_exhausted():
+                ctx_sx = dict(init_ctx)
+                if has_sy:
+                    ctx_sx["stigY"] = 0.0
+                sx1, bs = _bracket_3pt("stigX", 0.0, 0.45, coarse_dwell, mag_v=coarse_mag, extra_set=ctx_sx, expand=True, max_expand=1)
+            if has_sy and not env.budget_exhausted():
+                if has_sx:
+                    sy1, bs = _bracket_3pt("stigY", 0.0, 0.45, coarse_dwell, expand=True, max_expand=1)
+                else:
+                    sy1, bs = _bracket_3pt("stigY", 0.0, 0.45, coarse_dwell, mag_v=coarse_mag, extra_set=init_ctx, expand=True, max_expand=1)
+            if has_fx and not env.budget_exhausted():
+                f1, bs = _bracket_3pt("focus", f0, 2.5e-5, coarse_dwell, expand=True, max_expand=2)
+            # Off-prior safety fallback if true focus was far from prior_df
+            if abs(f1 - f0) > 2.2e-5 and not env.budget_exhausted():
+                if has_sx and not env.budget_exhausted():
+                    sx1, bs = _bracket_3pt("stigX", sx1, 0.35, coarse_dwell, expand=True, max_expand=1)
+                if has_sy and not env.budget_exhausted():
+                    sy1, bs = _bracket_3pt("stigY", sy1, 0.35, coarse_dwell, expand=True, max_expand=1)
+                if has_fx and not env.budget_exhausted():
+                    f1, bs = _bracket_3pt("focus", f1, 1.5e-5, dwell, expand=True, max_expand=1)
+        elif has_fx:
+            init_extra: dict[str, Any] = {}
+            if has_sx:
+                init_extra["stigX"] = 0.0
+            if has_sy:
+                init_extra["stigY"] = 0.0
+            f1, bs = _bracket_3pt("focus", f0, 2.5e-5, coarse_dwell, mag_v=coarse_mag, extra_set=init_extra, expand=True, max_expand=2)
 
         # Fine polish at fine_mag
         f_final = f1
         sx2, sy2 = sx1, sy1
         if fine_mag != coarse_mag and not env.budget_exhausted():
             if refine_stig and fine_stig:
-                if env.has_control("stigX") and not env.budget_exhausted():
-                    sx2, bs = _bracket_3pt("stigX", sx1, 0.14, dwell, mag_v=fine_mag, expand=False, hyst=1.02)
-                if env.has_control("stigY") and not env.budget_exhausted():
-                    sy2, bs = _bracket_3pt("stigY", sy1, 0.14, dwell, mag_v=fine_mag, expand=False, hyst=1.02)
-            if env.has_control("focus") and not env.budget_exhausted():
-                f_final, bs = _bracket_3pt("focus", f1, 6.0e-6, dwell, mag_v=fine_mag, expand=True)
+                if has_sx and not env.budget_exhausted():
+                    sx2, bs = _bracket_3pt("stigX", sx1, 0.16, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.02)
+                if has_sy and not env.budget_exhausted():
+                    sy2, bs = _bracket_3pt("stigY", sy1, 0.16, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.02)
+            if has_fx and not env.budget_exhausted():
+                f_final, bs = _bracket_3pt("focus", f1, 6.0e-6, dwell, mag_v=fine_mag, expand=True, max_expand=1)
 
         # Bounded recovery only if quality score is poor AND plenty of actions remain
         if recovery_thresh > 0.0 and bs < recovery_thresh and env.remaining_actions() >= 45 and not env.budget_exhausted():
             f_rec = wd + prior_df
-            rec_extra = {"stigX": 0.0, "stigY": 0.0}
-            f_rec, bs = _bracket_3pt("focus", f_rec, 3.0e-5, dwell, mag_v=coarse_mag, extra_set=rec_extra, expand=True)
-            if env.has_control("stigX") and not env.budget_exhausted():
-                sx2, bs = _bracket_3pt("stigX", 0.0, 0.35, dwell, expand=True)
-            if env.has_control("stigY") and not env.budget_exhausted():
-                sy2, bs = _bracket_3pt("stigY", 0.0, 0.35, dwell, expand=True)
-            if env.has_control("focus") and not env.budget_exhausted():
-                f_final, bs = _bracket_3pt("focus", f_rec, 1.0e-5, dwell, mag_v=fine_mag, expand=True)
+            rec_ctx: dict[str, Any] = {}
+            if has_fx:
+                rec_ctx["focus"] = f_rec
+            if has_sx and not env.budget_exhausted():
+                ctx_rec_sx = dict(rec_ctx)
+                if has_sy:
+                    ctx_rec_sx["stigY"] = 0.0
+                sx2, bs = _bracket_3pt("stigX", 0.0, 0.35, dwell, mag_v=coarse_mag, extra_set=ctx_rec_sx, expand=True, max_expand=1)
+            if has_sy and not env.budget_exhausted():
+                if has_sx:
+                    sy2, bs = _bracket_3pt("stigY", 0.0, 0.35, dwell, expand=True, max_expand=1)
+                else:
+                    sy2, bs = _bracket_3pt("stigY", 0.0, 0.35, dwell, mag_v=coarse_mag, extra_set=rec_ctx, expand=True, max_expand=1)
+            if has_fx and not env.budget_exhausted():
+                f_rec, bs = _bracket_3pt("focus", f_rec, 3.0e-5, dwell, expand=True, max_expand=2)
+            if has_fx and not env.budget_exhausted():
+                f_final, bs = _bracket_3pt("focus", f_rec, 1.0e-5, dwell, mag_v=fine_mag, expand=True, max_expand=1)
 
         cal["stig_calibrated"] = True
         cal["stigX"] = float(env._last_controls.get("stigX", sx2))
