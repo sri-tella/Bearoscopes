@@ -1286,9 +1286,9 @@ class UniversalSEMAgent:
                     if det_mid.found:
                         self.aligner.coarse_focus_around_wd(
                             env,
-                            offsets=(-1.6e-4, -1.2e-4, -8.0e-5, -4.0e-5, 0.0, 4.0e-5),
-                            dwell=5e-7,
-                            metric="comp",
+                            offsets=(-1.5e-4, -1.0e-4, -5.0e-5, 0.0, 5.0e-5),
+                            dwell=6e-7,
+                            metric="fft_geo4",
                         )
                     else:
                         self.aligner.micro_autofocus(env, span_m=3.0e-4, refine_stig=False)
@@ -1298,6 +1298,14 @@ class UniversalSEMAgent:
                 )
                 if det_hq.found and not env.budget_exhausted():
                     center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                    self.aligner.align_focus_stig_on_target(
+                        env,
+                        coarse_mag=3000.0,
+                        fine_mag=6000.0,
+                        dwell=8e-7,
+                        recovery_thresh=0.0,
+                    )
+                    env.set(mag=2400.0)
                     img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7)
                     det_centered = run_defect_detector(
                         spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
@@ -1337,10 +1345,8 @@ class UniversalSEMAgent:
                 and 0.0 < det.equiv_diameter_m < 14e-6
                 and not env.budget_exhausted()
             ):
-                env.set(mag=4000.0)
-                self.aligner.micro_autofocus(env, span_m=4.0e-5, refine_stig=False)
-                self.aligner.micro_autofocus(env, span_m=1.2e-5, refine_stig=False)
-                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=8.0e-7)
+                center_pixel(env, det.u_px, det.v_px, ro=ro_hq, mag=4000.0)
+                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.0e-6)
                 det_sz = run_defect_detector(
                     spec.task_kind, img_sz, float(ro_sz["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                 )
