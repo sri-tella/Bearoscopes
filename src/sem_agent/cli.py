@@ -183,7 +183,11 @@ def _cmd_run_challenge(args: argparse.Namespace) -> int:
         return 1
     c = Client(sec.semtwin_url, key, timeout=90.0)
     _enable_http2(c, timeout=35.0)
-    cfg = AgentConfig(llm_backend=args.llm, use_dinov2=not getattr(args, "no_dino", False))
+    cfg = AgentConfig(
+        llm_backend=args.llm,
+        use_dinov2=not getattr(args, "no_dino", False),
+        enforce_scored_budget=getattr(args, "scored_budget", False),
+    )
     agent = UniversalSEMAgent(config=cfg, secrets=sec)
     sess = None
     is_practice = False
@@ -283,6 +287,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--dry-run", action="store_true")
     p_rc.add_argument("--practice", action="store_true")
     p_rc.add_argument("--restart", action="store_true", help="Restart a restartable 0-pt Practice challenge before starting")
+    p_rc.add_argument("--scored-budget", action="store_true", help="Clamp budget to scored limits (150 actions, 600s) during practice")
     p_rc.add_argument("--i-understand-one-attempt", action="store_true")
     p_rc.set_defaults(func=_cmd_run_challenge)
 

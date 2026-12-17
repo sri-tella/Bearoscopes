@@ -592,6 +592,97 @@ def _detect_pad_crack(img_u16: np.ndarray, pixel_m: float) -> DefectDetection:
     )
 
 
+def rank_pads_by_template_residual(
+    pad_frames: list[tuple[np.ndarray, dict[str, Any]]],
+) -> list[tuple[int, float, tuple[float, float], DefectDetection]]:
+    """Rank 1500x gold bond-pad frames using leave-one-out canonical healthy-pad subtraction + crack detector."""
+    if not pad_frames:
+        return []
+
+    norm_size = 192
+    crops: list[tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]] | None] = []
+    dets: list[DefectDetection] = []
+    for im_p, ro_p in pad_frames:
+        px_m = float(ro_p.get("pixel", 1e-7))
+        dets.append(_detect_pad_crack(im_p, px_m))
+        u8 = _to_u8(im_p)
+        h, w = u8.shape
+        f = u8.astype(np.float32) / 255.0
+        f_sm = cv2.GaussianBlur(f, (15, 15), 3.0)
+        p05, p90 = np.percentile(f_sm, (5.0, 90.0))
+        if float(p90 - p05) < 0.18:
+            crops.append(None)
+            continue
+        u8_sm = np.clip(f_sm * 255.0, 0, 255).astype(np.uint8)
+        _, otsu = cv2.threshold(u8_sm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        closed = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, np.ones((45, 45), np.uint8))
+        filled = (binary_fill_holes(closed > 0).astype(np.uint8)) * 255
+        n_lbl, lbls, st, _ = cv2.connectedComponentsWithStats(filled)
+        best_lbl = -1
+        best_area = 0
+        for lbl in range(1, n_lbl):
+            ar = int(st[lbl, cv2.CC_STAT_AREA])
+            if ar > best_area:
+                best_area = ar
+                best_lbl = lbl
+        if best_lbl < 0 or best_area < 12000:
+            crops.append(None)
+            continue
+        x0 = int(st[best_lbl, cv2.CC_STAT_LEFT])
+        y0 = int(st[best_lbl, cv2.CC_STAT_TOP])
+        bw = int(st[best_lbl, cv2.CC_STAT_WIDTH])
+        bh = int(st[best_lbl, cv2.CC_STAT_HEIGHT])
+        if bw < 80 or bh < 80:
+            crops.append(None)
+            continue
+        comp_u8 = ((lbls == best_lbl).astype(np.uint8)) * 255
+        eroded = cv2.erode(comp_u8, np.ones((29, 29), np.uint8)) > 0
+        if int(np.count_nonzero(eroded)) < 4000:
+            crops.append(None)
+            continue
+        med_pad = max(float(np.median(f[eroded])), 0.25)
+        f_crop = cv2.resize(f[y0 : y0 + bh, x0 : x0 + bw] / med_pad, (norm_size, norm_size), interpolation=cv2.INTER_AREA)
+        m_crop = cv2.resize(eroded[y0 : y0 + bh, x0 : x0 + bw].astype(np.uint8), (norm_size, norm_size), interpolation=cv2.INTER_NEAREST) > 0
+        crops.append((f_crop.astype(np.float32), m_crop, (x0, y0, bw, bh)))
+
+    valid_idxs = [i for i, c in enumerate(crops) if c is not None]
+    results: list[tuple[int, float, tuple[float, float], DefectDetection]] = []
+    for idx_i, (im_p, _) in enumerate(pad_frames):
+        det_i = dets[idx_i]
+        t_score = 0.0
+        pick_uv = (det_i.u_px, det_i.v_px)
+        if crops[idx_i] is not None and len(valid_idxs) >= 3:
+            f_i, m_i, (x0, y0, bw, bh) = crops[idx_i]  # type: ignore[misc]
+            peers = np.stack([crops[j][0] for j in valid_idxs if j != idx_i], axis=0)  # type: ignore[index]
+            t_med = np.median(peers, axis=0)
+            mad_peers = np.median(np.abs(peers - t_med), axis=0) * 1.4826
+            valid_int = m_i & (mad_peers <= 0.075)
+            valid_int[:8, :] = False
+            valid_int[-8:, :] = False
+            valid_int[:, :8] = False
+            valid_int[:, -8:] = False
+            if int(np.count_nonzero(valid_int)) >= 400:
+                res = cv2.GaussianBlur(np.clip(t_med - f_i, 0.0, 1.0), (5, 5), 1.2)
+                res[~valid_int] = 0.0
+                vals_v = res[valid_int]
+                med_r = float(np.median(vals_v))
+                mad_r = max(float(np.median(np.abs(vals_v - med_r))) * 1.4826, 0.015)
+                py_r, px_r = np.unravel_index(int(np.argmax(res)), res.shape)
+                pk_r = float(res[py_r, px_r])
+                z_r = (pk_r - med_r) / mad_r
+                t_score = max(0.0, z_r - 3.5) * pk_r
+                if not det_i.found:
+                    pick_uv = (
+                        float(x0) + (float(px_r) + 0.5) * float(bw) / float(norm_size),
+                        float(y0) + (float(py_r) + 0.5) * float(bh) / float(norm_size),
+                    )
+        total_score = t_score + (4.0 if det_i.found else 0.0)
+        results.append((idx_i, float(total_score), pick_uv, det_i))
+
+    results.sort(key=lambda item: item[1], reverse=True)
+    return results
+
+
 def detect_cracks(img_u16: np.ndarray, pixel_m: float, pad_only: bool = False) -> DefectDetection:
     """Detect dark microcracks via periodic/substrate suppression + Frangi ridge filter."""
     if pad_only:
@@ -1336,8 +1427,11 @@ def find_asic_stepped_window(img_u16: np.ndarray) -> tuple[int, int, int, int]:
     return (x, y, bx, by)
 
 
-def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tuple[int, int, int, int]:
-    """Locate the M3 (HORIZ) or M4 (VERT) wire band bbox (x0, y0, x1, y1) in a mag~250 stepped-window frame."""
+def locate_asic_layer_band_with_margin(
+    img_u16: np.ndarray,
+    target_layer: str = "M4",
+) -> tuple[tuple[int, int, int, int], float, float]:
+    """Locate M3/M4 wire band bbox plus matched-filter score and distinct-candidate margin."""
     a = _to_u8(img_u16).astype(np.float32)
     h, w = a.shape
     a_v = cv2.GaussianBlur(a, (3, 11), 0)
@@ -1374,6 +1468,7 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
     x0_pad = max(8, int(0.02 * w))
     best_mf_score = -1e9
     best_mf: tuple[int, int] | None = None
+    all_cands: list[tuple[float, int, int]] = []
     for s_val in range(s_min, s_max + 1, s_step):
         x0_end = max(x0_start + 1, w - 5 * s_val - x0_pad)
         for cand_x0 in range(x0_start, x0_end, s_step):
@@ -1395,9 +1490,17 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
             d_m4 = _mean_rng(csum_diff, cand_x0 + 3 * s_val + 8, cand_x0 + 4 * s_val - 8)
             alt = (d_m1 + d_m3 - d_m2 - d_m4) / mad_tot
             sc = 2.0 * (t_in - 0.5 * (t_left + t_step5)) + 0.6 * (t_in - t_right) + 0.5 * w_pts + 1.2 * alt
+            all_cands.append((sc, cand_x0, s_val))
             if sc > best_mf_score:
                 best_mf_score = sc
                 best_mf = (cand_x0, s_val)
+
+    mf_margin = 0.0
+    if best_mf is not None:
+        bx0_tmp, bs_tmp = best_mf
+        alt_scores = [sc for sc, cx, _ in all_cands if abs(cx - bx0_tmp) >= int(0.45 * bs_tmp)]
+        second_sc = max(alt_scores) if alt_scores else 0.0
+        mf_margin = float(best_mf_score - second_sc)
 
     if best_mf is not None and best_mf_score >= 3.5:
         bx0, b_s = best_mf
@@ -1496,7 +1599,13 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
         y0, y1 = int(rows[0]), int(rows[-1]) + 1
     else:
         y0, y1 = 0, h
-    return (int(x0), int(y0), int(x1), int(y1))
+    return (int(x0), int(y0), int(x1), int(y1)), float(best_mf_score), float(mf_margin)
+
+
+def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tuple[int, int, int, int]:
+    """Locate the M3 (HORIZ) or M4 (VERT) wire band bbox (x0, y0, x1, y1) in a mag~250 stepped-window frame."""
+    bbox, _, _ = locate_asic_layer_band_with_margin(img_u16, target_layer=target_layer)
+    return bbox
 
 
 def detect_asic_track_defect(
@@ -1717,8 +1826,8 @@ def detect_asic_track_defect(
     )
 
 
-def find_mems_comb_banks(img_u16: np.ndarray) -> list[tuple[int, int, int, int]]:
-    """Locate left and right comb-finger bank bboxes (x0, y0, x1, y1) around the central MEMS proof mass."""
+def find_mems_comb_banks_checked(img_u16: np.ndarray) -> tuple[list[tuple[int, int, int, int]], bool]:
+    """Locate left and right comb-finger bank bboxes and report whether comb structure was detected."""
     u8 = _to_u8(img_u16)
     h, w = u8.shape
     f_u8 = u8.astype(np.float32)
@@ -1777,12 +1886,18 @@ def find_mems_comb_banks(img_u16: np.ndarray) -> list[tuple[int, int, int, int]]
                             best_sc = sc
                             best_pair = [(ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1)]
             if best_pair is not None:
-                return _enforce_y_sym(best_pair)
+                return _enforce_y_sym(best_pair), True
 
     return [
         (int(0.14 * w), int(0.15 * h), int(0.32 * w), int(0.68 * h)),
         (int(0.60 * w), int(0.15 * h), int(0.78 * w), int(0.68 * h)),
-    ]
+    ], False
+
+
+def find_mems_comb_banks(img_u16: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Locate left and right comb-finger bank bboxes (x0, y0, x1, y1) around the central MEMS proof mass."""
+    banks, _ = find_mems_comb_banks_checked(img_u16)
+    return banks
 
 
 def _detect_mems_gap_particle_horiz(

@@ -77,4 +77,5 @@ class AgentConfig:
     save_telemetry_dir: Path = Path("runs")
     random_seed: int = 42
     use_dinov2: bool = True
+    enforce_scored_budget: bool = False
     verbose: bool = False

@@ -35,6 +35,11 @@ class TelemetryRecord:
     sim_elapsed_s: float = 0.0
     touch_alarms_seen: int = 0
     last_score: float | None = None
+    server_time_used: float = 0.0
+    server_wall_used: float = 0.0
+    server_sim_used: float = 0.0
+    server_actions_used: int = 0
+    server_attempts_used: int = 0
     events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -56,6 +61,10 @@ class TelemetryRecord:
             "llm_latency_s": round(llm_latency_s, 3),
             "client_compute_s": round(compute_s, 3),
             "non_wait_wall_s": round(non_wait_s, 3),
+            "server_time_used": round(self.server_time_used, 3),
+            "server_wall_used": round(self.server_wall_used, 3),
+            "server_sim_used": round(self.server_sim_used, 3),
+            "server_actions_used": self.server_actions_used,
         }
 
 
@@ -140,12 +149,19 @@ class SEMEnvWrapper:
             c["key"]: c for c in self._schema.get("controls", [])
         }
         self._allowed_actions: set[str] = set(self._schema.get("actions", []))
-        self._frame_time_cache: dict[tuple[str, float], float] = {}
+        self._frame_time_cache: dict[tuple[str, float, str], float] = {}
+        self.optical_cal: dict[str, Any] = {
+            "stig_calibrated": False,
+            "stigX": 0.0,
+            "stigY": 0.0,
+            "focus_by_mode": {},
+        }
         if hasattr(self.session, "state"):
             st = patient_call(self.session.state)
             self.telemetry.http_calls += 1
             self._last_controls = st.get("controls", {})
             self._last_readouts = st.get("readouts", {})
+            self._sync_run_state(st)
         else:
             self._last_controls = patient_call(self.session.get)
             self._last_readouts = patient_call(self.session.readouts)
@@ -156,8 +172,22 @@ class SEMEnvWrapper:
             ft_k = (
                 str(self._last_controls.get("res", "")),
                 round(float(self._last_controls.get("dwell", 0.0)), 10),
+                str(self._last_controls.get("scanMode", "")),
             )
             self._frame_time_cache[ft_k] = float(self._last_readouts["frameTime"])
+
+    def _sync_run_state(self, st: dict[str, Any]) -> None:
+        """Synchronize authoritative server run counters when returned by session.state()."""
+        run_st = st.get("run") if isinstance(st, dict) else None
+        if not isinstance(run_st, dict):
+            return
+        self.telemetry.server_time_used = float(run_st.get("time_used", self.telemetry.server_time_used) or 0.0)
+        self.telemetry.server_wall_used = float(run_st.get("wall_used", self.telemetry.server_wall_used) or 0.0)
+        self.telemetry.server_sim_used = float(run_st.get("sim_used", self.telemetry.server_sim_used) or 0.0)
+        srv_acts = int(run_st.get("actions_used", 0) or 0)
+        self.telemetry.server_actions_used = max(self.telemetry.server_actions_used, srv_acts)
+        self.telemetry.actions_used = max(self.telemetry.actions_used, srv_acts)
+        self.telemetry.server_attempts_used = int(run_st.get("attempts_used", self.telemetry.server_attempts_used) or 0)
 
     def fast_res(self) -> str:
         """Return fastest low-res option supported by schema ('256x192' if available, else '512x384')."""
@@ -259,6 +289,7 @@ class SEMEnvWrapper:
         self.telemetry.http_calls += 1
         self._last_controls = st.get("controls", self._last_controls)
         self._last_readouts = st.get("readouts", self._last_readouts)
+        self._sync_run_state(st)
         return st
 
     def set(self, **values: Any) -> dict[str, Any]:
@@ -334,6 +365,7 @@ class SEMEnvWrapper:
             ft_key = (
                 str(self._last_controls.get("res", "512x384")),
                 round(float(self._last_controls.get("dwell", 1e-6)), 10),
+                str(self._last_controls.get("scanMode", "")),
             )
             ft = self._frame_time_cache.get(ft_key)
             if ft is None:
@@ -431,12 +463,59 @@ class SEMEnvWrapper:
         return self.set(stageX=cur_x + dx, stageY=cur_y + dy, **extra_controls)
 
     def submit(self, **answer: Any) -> dict[str, Any]:
-        """Submit answer for a scored run."""
+        """Submit answer safely without blind timeout double-submission."""
         t0 = time.monotonic()
-        res = patient_call(lambda: self.session.submit(**answer))
+        pre_attempts = self.telemetry.server_attempts_used
+        res: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                res = self.session.submit(**answer)
+                break
+            except TwinError as exc:
+                last_exc = exc
+                if attempt < 2 and (exc.status in (500, 502, 503, 504) or (exc.status == 429 and exc.retry_after is not None)):
+                    # Check whether server already counted the attempt before retrying
+                    if hasattr(self.session, "state"):
+                        try:
+                            st = self.state()
+                            run_st = st.get("run") or {}
+                            if int(run_st.get("attempts_used", pre_attempts) or 0) > pre_attempts:
+                                res = {"status": "reconciled_after_error", "run": run_st}
+                                break
+                        except Exception:
+                            pass
+                    delay = max(min(float(exc.retry_after or (1.5 * (attempt + 1))), 15.0), 0.25)
+                    time.sleep(delay)
+                    continue
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if hasattr(self.session, "state"):
+                    try:
+                        st = self.state()
+                        run_st = st.get("run") or {}
+                        if int(run_st.get("attempts_used", pre_attempts) or 0) > pre_attempts:
+                            res = {"status": "reconciled_after_timeout", "run": run_st}
+                            break
+                    except Exception:
+                        pass
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+        if res is None:
+            if last_exc is not None:
+                raise last_exc
+            res = {}
         self.telemetry.other_http_wall_s += time.monotonic() - t0
         self.telemetry.http_calls += 1
         self.telemetry.actions_used += 1
+        if hasattr(self.session, "state"):
+            try:
+                self.state()
+            except Exception:
+                pass
         if isinstance(res, dict) and "score" in res:
             self.telemetry.last_score = float(res["score"])
         self.telemetry.events.append({
