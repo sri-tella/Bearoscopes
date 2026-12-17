@@ -832,7 +832,10 @@ class UniversalSEMAgent:
             aligned_on_target = False
             strip_mag = 2500.0 if is_m4 else 2000.0
             if is_m4:
-                env.set(detector="etd", hv=4000, spot=2, mag=6000.0, stageX=band_x, stageY=float(ys[len(ys) // 2]))
+                m3_x0, _, m3_x1, _ = locate_asic_layer_band(im250, target_layer="M3")
+                dx_m3, _ = pixel_to_stage_delta(0.5 * (m3_x0 + m3_x1) - 512.0, 0.0, px250)
+                m3_x = float(st250.get("x", 0.0)) + dx_m3
+                env.set(detector="etd", hv=4000, spot=2, mag=6000.0, stageX=m3_x, stageY=float(ys[len(ys) // 2]))
                 f_etd = float(ro250.get("stage", {}).get("wd", 0.01))
                 if not env.budget_exhausted():
                     self.aligner.align_focus_stig_on_target(
@@ -844,13 +847,13 @@ class UniversalSEMAgent:
                     )
                     aligned_on_target = True
                     f_etd = float(env._last_controls.get("focus", f_etd))
-                env.set(detector="bse", hv=20000, spot=2, mag=6000.0)
+                env.set(detector="bse", hv=20000, spot=2, mag=6000.0, stageX=band_x, stageY=float(ys[len(ys) // 2]))
                 if not env.budget_exhausted():
                     self.aligner.auto_brightness_contrast(env, max_iters=2)
                 if not env.budget_exhausted():
                     self.aligner.coarse_focus_around_wd(
                         env,
-                        offsets=(-2.0e-5, -1.0e-5, 0.0, 1.0e-5, 2.0e-5, 3.0e-5),
+                        offsets=(-2.5e-5, -1.5e-5, -5.0e-6, 5.0e-6, 1.5e-5, 2.5e-5),
                         dwell=1.0e-6,
                         metric="fft_tot",
                         center_focus=f_etd,
