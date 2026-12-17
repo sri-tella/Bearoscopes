@@ -773,7 +773,7 @@ class MicroscopeAligner:
         bf, bs = _sweep_1d_geo4(
             "focus",
             [wd + df for df in (-1.4e-4, -9.0e-5, -4.0e-5, 1.0e-5, 6.0e-5)],
-            sw_dwell=1.0e-6,
+            sw_dwell=min(1.0e-6, dwell),
             verify_quad=True,
         )
 
@@ -789,13 +789,31 @@ class MicroscopeAligner:
                     cached_pt=(0.0, bs) if idx_s == 0 else None,
                 )
         if env.has_control("focus") and not env.budget_exhausted():
-            cur_f = float(env._last_controls.get("focus", bf))
+            f_before_r0 = float(env._last_controls.get("focus", bf))
             cur_f, bs = _sweep_1d_geo4(
                 "focus",
-                [cur_f + df for df in (-6.0e-5, -2.0e-5, 2.0e-5, 6.0e-5)],
+                [f_before_r0 + df for df in (-6.0e-5, -2.0e-5, 2.0e-5, 6.0e-5)],
                 dwell,
                 verify_quad=True,
             )
+            if abs(cur_f - f_before_r0) >= 4.5e-5 and not env.budget_exhausted():
+                for sk in ("stigX", "stigY"):
+                    if env.has_control(sk) and not env.budget_exhausted():
+                        lo_b, hi_b = _axis_bounds(sk)
+                        _, bs = _sweep_1d_geo4(
+                            sk,
+                            [float(np.clip(v, lo_b, hi_b)) for v in (-0.8, -0.4, 0.0, 0.4, 0.8)],
+                            dwell,
+                            verify_quad=True,
+                        )
+                if env.has_control("focus") and not env.budget_exhausted():
+                    cur_f, bs = _sweep_1d_geo4(
+                        "focus",
+                        [cur_f - 2.5e-5, cur_f, cur_f + 2.5e-5],
+                        dwell,
+                        verify_quad=True,
+                        cached_pt=(cur_f, bs),
+                    )
 
         # 3. Round 1 (8000x): 3-pt stigX -> stigY (+-0.25) -> 3-pt focus
         for sk in ("stigX", "stigY"):
@@ -803,7 +821,10 @@ class MicroscopeAligner:
                 lo_b, hi_b = _axis_bounds(sk)
                 cur_s = float(env._last_controls.get(sk, 0.0))
                 vals = sorted({float(np.clip(cur_s + ds, lo_b, hi_b)) for ds in (-0.25, 0.0, 0.25)})
-                _, bs = _sweep_1d_geo4(sk, vals, dwell, verify_quad=True)
+                new_s, bs = _sweep_1d_geo4(sk, vals, dwell, verify_quad=True)
+                if abs(new_s - cur_s) >= 0.24 and lo_b + 0.01 < new_s < hi_b - 0.01 and not env.budget_exhausted():
+                    vals2 = sorted({float(np.clip(new_s + ds, lo_b, hi_b)) for ds in (-0.25, 0.0, 0.25)})
+                    _, bs = _sweep_1d_geo4(sk, vals2, dwell, verify_quad=True, cached_pt=(new_s, bs))
         if env.has_control("focus") and not env.budget_exhausted():
             cur_f = float(env._last_controls.get("focus", bf))
             cur_f, bs = _sweep_1d_geo4("focus", [cur_f - 1.5e-5, cur_f, cur_f + 1.5e-5], dwell, verify_quad=True)
@@ -824,13 +845,21 @@ class MicroscopeAligner:
         # 4. Fine polish at 20000x: 3-pt focus -> 3-pt +-0.06 stig (+2% hyst) -> 3-pt +-2.5um focus
         env.set(mag=fine_mag)
         if env.has_control("focus") and not env.budget_exhausted():
-            cur_f = float(env._last_controls.get("focus", cur_f))
+            f_start_20k = float(env._last_controls.get("focus", cur_f))
             cur_f, bs = _sweep_1d_geo4(
                 "focus",
-                [cur_f - 8.0e-6, cur_f, cur_f + 8.0e-6],
+                [f_start_20k - 8.0e-6, f_start_20k, f_start_20k + 8.0e-6],
                 dwell,
                 verify_quad=True,
             )
+            if abs(cur_f - f_start_20k) >= 7.5e-6 and not env.budget_exhausted():
+                cur_f, bs = _sweep_1d_geo4(
+                    "focus",
+                    [cur_f - 8.0e-6, cur_f, cur_f + 8.0e-6],
+                    dwell,
+                    verify_quad=True,
+                    cached_pt=(cur_f, bs),
+                )
         for sk in ("stigX", "stigY"):
             if env.has_control(sk) and not env.budget_exhausted():
                 lo_b, hi_b = _axis_bounds(sk)

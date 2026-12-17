@@ -776,7 +776,7 @@ class UniversalSEMAgent:
             cur_sy = float(env._last_controls.get("stageY", ro_c_mid.get("stage", {}).get("y", 0.0)))
             env.set(mag=8000.0, stageX=cur_sx - shift_x)
             if not env.budget_exhausted():
-                self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=8e-7)
+                self.aligner.align_focus_stig_on_target(env, coarse_mag=8000.0, fine_mag=20000.0, dwell=6e-7)
             # Step onto fresh unirradiated pillars with unclipped contrast/brightness before HQ scan
             if not env.budget_exhausted():
                 env.set(stageX=cur_sx + shift_x, contrast=14.0, brightness=-5.0)
