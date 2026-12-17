@@ -770,10 +770,11 @@ class MicroscopeAligner:
             return (float(b[0]), float(b[1])) if b else (-1.0, 1.0)
 
         # 1. Coarse 5-pt focus sweep around WD at coarse_mag (8000x)
+        coarse_dwell = min(1.0e-6, dwell)
         bf, bs = _sweep_1d_geo4(
             "focus",
             [wd + df for df in (-1.4e-4, -9.0e-5, -4.0e-5, 1.0e-5, 6.0e-5)],
-            sw_dwell=min(1.0e-6, dwell),
+            sw_dwell=coarse_dwell,
             verify_quad=True,
         )
 
@@ -786,7 +787,7 @@ class MicroscopeAligner:
                     [float(np.clip(v, lo_b, hi_b)) for v in (-0.8, -0.4, 0.0, 0.4, 0.8)],
                     dwell,
                     verify_quad=True,
-                    cached_pt=(0.0, bs) if idx_s == 0 else None,
+                    cached_pt=(0.0, bs) if (idx_s == 0 and abs(coarse_dwell - dwell) <= 1e-12) else None,
                 )
         if env.has_control("focus") and not env.budget_exhausted():
             f_before_r0 = float(env._last_controls.get("focus", bf))
@@ -796,6 +797,14 @@ class MicroscopeAligner:
                 dwell,
                 verify_quad=True,
             )
+            if cur_f <= f_before_r0 - 5.5e-5 and not env.budget_exhausted():
+                cur_f, bs = _sweep_1d_geo4(
+                    "focus",
+                    [cur_f - 4.0e-5, cur_f, cur_f + 4.0e-5],
+                    dwell,
+                    verify_quad=True,
+                    cached_pt=(cur_f, bs),
+                )
             if abs(cur_f - f_before_r0) >= 4.5e-5 and not env.budget_exhausted():
                 for sk in ("stigX", "stigY"):
                     if env.has_control(sk) and not env.budget_exhausted():
@@ -906,6 +915,10 @@ class MicroscopeAligner:
             or "track-crack" in cid_low
             or "stepped window" in brief_low
         )
+        is_gap_particle = (
+            "gap-particle" in cid_low
+            or "electrode gap" in brief_low
+        )
         is_low_hv_etd = (
             (not spec.requires_bse_high_hv)
             and (not is_cone)
@@ -951,7 +964,7 @@ class MicroscopeAligner:
         init_sharpness = compute_sharpness(img_bc)
         self._use_nlag1 = False
 
-        if is_cone or is_track_defect or is_metalens_patch or is_large_particle or is_pad_crack:
+        if is_cone or is_track_defect or is_metalens_patch or is_large_particle or is_pad_crack or is_gap_particle:
             self._use_nlag1 = is_cone
             ctrl_cone = env._last_controls
             return AlignmentReport(

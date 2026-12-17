@@ -146,9 +146,19 @@ def _detect_large_sphere_otsu(
 ) -> dict[str, Any] | None:
     """Detect high-mag isolated large sphere via smoothed Otsu + linear-16bit 48-angle upper-limb gradient."""
     h, w = raw_u8.shape
+    mid_mag = pixel_m > 1.2e-7
     target_diff = diff_pos if float(np.max(diff_pos)) >= 25.0 else diff_abs
-    diff_u8 = np.clip(target_diff * 255.0 / max(float(np.max(target_diff)), 1.0), 0, 255).astype(np.uint8)
-    _, bw_lg = cv2.threshold(diff_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    max_d = float(np.max(target_diff))
+    if mid_mag and max_d < 35.0:
+        return None
+    diff_u8 = np.clip(target_diff * 255.0 / max(max_d, 1.0), 0, 255).astype(np.uint8)
+    t_otsu, bw_lg = cv2.threshold(diff_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if mid_mag:
+        t_raw = max(float(t_otsu) * max_d / 255.0, 0.35 * max_d, 30.0)
+        bw_lg = (target_diff >= t_raw).astype(np.uint8) * 255
+        min_area, min_contrast, min_circ = 150, 35.0, 0.60
+    else:
+        min_area, min_contrast, min_circ = 400, 22.0, 0.45
     bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
     bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
     n_lg, lbl_lg, st_lg, ct_lg = cv2.connectedComponentsWithStats(bw_lg)
@@ -158,7 +168,7 @@ def _detect_large_sphere_otsu(
     best_score = -1.0
     for lbl in range(1, n_lg):
         x, y, bw_x, bw_y, area = st_lg[lbl]
-        if area < 400 or area > 0.40 * h * w:
+        if area < min_area or area > 0.40 * h * w:
             continue
         if x <= 4 or y <= 4 or x + bw_x >= w - 4 or y + bw_y >= h - 4:
             continue
@@ -171,13 +181,13 @@ def _detect_large_sphere_otsu(
             continue
         comp_mask = lbl_lg == lbl
         sol, circ = _contour_solidity_circularity(comp_mask.astype(np.uint8), float(area))
-        if sol < 0.75 or circ < 0.45:
+        if sol < 0.75 or circ < min_circ:
             continue
         eq_d_cand = 2.0 * math.sqrt(float(area) / math.pi) * pixel_m
         if min_diam_m > 0.0 and eq_d_cand < min_diam_m:
             continue
         contrast = float(np.mean(diff_abs[comp_mask]))
-        if contrast < 22.0:
+        if contrast < min_contrast:
             continue
         sc = contrast * math.sqrt(area) * aspect * fill
         if sc > best_score:

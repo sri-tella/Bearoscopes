@@ -949,7 +949,7 @@ class UniversalSEMAgent:
                         env,
                         coarse_mag=6000.0,
                         fine_mag=12000.0,
-                        dwell=1.5e-6,
+                        dwell=(1.0e-6 if is_m4 else 1.5e-6),
                         recovery_thresh=0.0,
                     )
                     final_mag = 6500.0 if 0.0 < det_hq.equiv_diameter_m < 0.55e-6 else 4500.0
@@ -1020,6 +1020,15 @@ class UniversalSEMAgent:
                 margin_y = min(15e-6, 0.15 * span_y)
                 for yv in np.linspace(y_a + margin_y, y_b - margin_y, n_per_bank):
                     comb_tiles.append((bx_m, float(yv)))
+
+            if comb_tiles and not env.budget_exhausted():
+                env.set(mag=scan_mag, stageX=comb_tiles[0][0], stageY=comb_tiles[0][1])
+                self.aligner.coarse_focus_around_wd(
+                    env,
+                    offsets=(-1.6e-4, -8.0e-5, 0.0, 8.0e-5, 1.6e-4),
+                    dwell=6e-7,
+                    metric="comp",
+                )
 
             comb_frames: list[tuple[np.ndarray, dict[str, Any]]] = []
             gap_hits: list[tuple[DefectDetection, dict[str, Any], float, np.ndarray]] = []
@@ -1128,7 +1137,14 @@ class UniversalSEMAgent:
                 else:
                     env.set(mag=target_mag)
                 if not env.budget_exhausted():
-                    self.aligner.micro_autofocus(env, refine_stig=False)
+                    self.aligner.align_focus_stig_on_target(
+                        env,
+                        coarse_mag=5000.0,
+                        fine_mag=10000.0,
+                        dwell=8e-7,
+                        recovery_thresh=0.0,
+                    )
+                    env.set(mag=target_mag)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                 det_hq = detect_mems_gap_particle(img_hq, float(ro_hq["pixel"]))
                 if det_hq.found and not env.budget_exhausted():
@@ -1192,7 +1208,7 @@ class UniversalSEMAgent:
                     dx_m, dy_m = pixel_to_stage_delta(det_t.u_px - 512.0, det_t.v_px - 384.0, float(ro_t["pixel"]))
                     sx_c = float(st_t.get("x", 0.0)) + dx_m
                     sy_c = float(st_t.get("y", 0.0)) + dy_m
-                    rank_t = float(det_t.confidence) * (1.0 + 0.1 * min(float(det_t.equiv_diameter_m) * 1e6, 15.0))
+                    rank_t = float(det_t.confidence) * (0.5 + 0.5 * float(det_t.diagnostics.get("aspect", 0.5)))
                     raw_lp_cands.append((rank_t, sx_c, sy_c, det_t, ro_t))
 
             used_lp_dino_fb = False
@@ -1253,7 +1269,7 @@ class UniversalSEMAgent:
             )
             best_rank = -1.0
 
-            for idx_c, (_, _, _, det_c, ro_c) in enumerate(lp_cands[:3]):
+            for idx_c, (_, _, _, det_c, ro_c) in enumerate(lp_cands[:4]):
                 if env.budget_exhausted():
                     break
                 center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=800.0)
@@ -1267,7 +1283,7 @@ class UniversalSEMAgent:
                 else:
                     env.set(mag=2400.0)
                 if not env.budget_exhausted():
-                    self.aligner.micro_autofocus(env, span_m=(1.2e-4 if det_mid.found else 3.0e-4), refine_stig=False)
+                    self.aligner.micro_autofocus(env, span_m=(1.5e-4 if det_mid.found else 3.0e-4), refine_stig=False)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7)
                 det_hq = run_defect_detector(
                     spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
@@ -1279,18 +1295,6 @@ class UniversalSEMAgent:
                         spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                     )
                     det = det_centered if det_centered.found else det_hq
-                elif (not det_hq.found) and det_mid.found:
-                    det = DefectDetection(
-                        True,
-                        512.0,
-                        384.0,
-                        (448, 320, 576, 448),
-                        min(0.80, det_mid.confidence),
-                        equiv_diameter_m=det_mid.equiv_diameter_m,
-                        area_m2=det_mid.area_m2,
-                        annotated_rgb=cv2.cvtColor(_to_u8(img_hq), cv2.COLOR_GRAY2RGB),
-                        diagnostics=dict(det_mid.diagnostics),
-                    )
                 else:
                     det = det_hq
 
@@ -1562,7 +1566,14 @@ class UniversalSEMAgent:
                     else:
                         center_pixel(env, u_c, v_c, ro=c_ro, mag=target_mag)
                 if not env.budget_exhausted():
-                    self.aligner.micro_autofocus(env, refine_stig=False)
+                    self.aligner.align_focus_stig_on_target(
+                        env,
+                        coarse_mag=5000.0,
+                        fine_mag=10000.0,
+                        dwell=8e-7,
+                        recovery_thresh=0.0,
+                    )
+                    env.set(mag=target_mag)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                 det_hq = run_defect_detector(spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, pad_only=is_pad_crack, min_diam_m=min_diam_m)
 
