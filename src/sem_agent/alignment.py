@@ -1318,7 +1318,7 @@ class MicroscopeAligner:
                 expand=True,
                 max_expand=2,
             )
-            if refine_stig and fine_stig and not env.budget_exhausted():
+            if reuse_stig and fine_stig and refine_stig and not env.budget_exhausted():
                 if has_sx and not env.budget_exhausted():
                     sx_cal, bs = _bracket_3pt("stigX", sx_cal, 0.12, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.0, apply_final=not (has_sy or has_fx))
                 if has_sy and not env.budget_exhausted():
@@ -1347,29 +1347,35 @@ class MicroscopeAligner:
                 ctx_sx = dict(init_ctx)
                 if has_sy:
                     ctx_sx["stigY"] = 0.0
-                sx1, bs = _grid_1d(
+                sx1, bs = _bracket_3pt(
                     "stigX",
-                    coarse_stig_grid,
+                    0.0,
+                    0.50,
                     coarse_dwell,
                     mag_v=coarse_mag,
                     extra_set=ctx_sx,
+                    expand=True,
+                    max_expand=1,
                     apply_final=not (has_sy or has_fx),
                 )
             if has_sy and not env.budget_exhausted():
                 ctx_sy = dict(init_ctx) if not has_sx else {"stigX": sx1}
-                sy1, bs = _grid_1d(
+                sy1, bs = _bracket_3pt(
                     "stigY",
-                    coarse_stig_grid,
+                    0.0,
+                    0.50,
                     coarse_dwell,
                     mag_v=(None if has_sx else coarse_mag),
                     extra_set=ctx_sy,
+                    expand=True,
+                    max_expand=1,
                     apply_final=not has_fx,
                 )
             if has_fx and not env.budget_exhausted():
                 fx_extra = {"stigY": sy1} if has_sy else ({"stigX": sx1} if has_sx else None)
                 f1, bs = _bracket_3pt("focus", f0, 2.5e-5, coarse_dwell, extra_set=fx_extra, expand=True, max_expand=2)
-            # Off-prior safety fallback if true focus was far from prior_df: reset to f0 (circle of least confusion)
-            if abs(f1 - f0) > 2.2e-5 and not env.budget_exhausted():
+            # Off-prior safety fallback only if true focus was far (> 35 um) from prior_df
+            if abs(f1 - f0) > 3.5e-5 and not env.budget_exhausted():
                 if has_sx and not env.budget_exhausted():
                     sx1, bs = _bracket_3pt(
                         "stigX",
@@ -1423,7 +1429,7 @@ class MicroscopeAligner:
             elif has_fx and not env.budget_exhausted():
                 f_final, bs = _bracket_3pt("focus", f1, 6.0e-6, dwell, mag_v=fine_mag, expand=True, max_expand=1)
             if fine_mag >= 15000.0 and has_fx and not env.budget_exhausted():
-                f_final, bs = _bracket_3pt("focus", f_final, 2.5e-6, dwell, mag_v=fine_mag, expand=False, max_expand=0)
+                f_final, bs = _bracket_3pt("focus", f_final, 2.5e-6, dwell, mag_v=fine_mag, expand=True, max_expand=1)
 
         # Bounded recovery only if quality score is poor or focus trapped far off-prior AND plenty of actions remain
         if recovery_thresh > 0.0 and (bs < recovery_thresh or abs(f_final - f0) > 2.8e-5) and env.remaining_actions() >= 45 and not env.budget_exhausted():

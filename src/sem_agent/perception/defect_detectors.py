@@ -312,7 +312,8 @@ def _detect_large_sphere_otsu(
             if r_p90 / max(r_med18, 1.0) > 1.08:
                 return None
             if unclipped_rays >= 0.7 * len(rr_c) and abs(r_p90 - r_med18) / max(r_med18, 1.0) <= 0.015:
-                r_final = 0.5 * (r_med18 + r_p90)
+                # Unclipped clean sphere: r_med18 already includes the 18-gon polygonal chord correction
+                r_final = r_med18
             else:
                 r_final = r_med18
             diam_px = 2.0 * r_final
@@ -1513,49 +1514,67 @@ def measure_pillar_cone_angle_rad(
     c0_center = 0.5 * float(out_size - 1)
     c0, px, py, cnt = _lattice_period_and_fold(img_u16.astype(np.float32), out_size=out_size)
     r_max = max(16, min(68, int(0.49 * min(px, py))))
-    rs = np.arange(0.0, float(r_max), 0.5)
+    r_step = 0.25
+    rs = np.arange(0.0, float(r_max), r_step)
     th = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False, dtype=np.float32)[:, None]
     rr_grid = rs[None, :].astype(np.float32)
     map_x = (c0_center + rr_grid * np.cos(th)).astype(np.float32)
     map_y = (c0_center + rr_grid * np.sin(th)).astype(np.float32)
     rad_map = cv2.remap(c0.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR).astype(np.float64)
     rad_prof = rad_map.mean(axis=0)
-    rps = cv2.GaussianBlur(rad_prof.reshape(1, -1).astype(np.float32), (0, 0), 0.8).ravel().astype(np.float64)
-    lo_in = max(2, int(0.15 * len(rs)))
+    # sig = 0.8 px = 3.2 samples at 0.25 px step
+    rps = cv2.GaussianBlur(rad_prof.reshape(1, -1).astype(np.float32), (0, 0), 0.8 / r_step).ravel().astype(np.float64)
+    lo_in = max(4, int(0.15 * len(rs)))
     pk_start = max(lo_in + 1, int(0.20 * len(rs)))
-    pk_end = max(pk_start + 1, min(len(rs) - 2, int(0.88 * len(rs))))
+    pk_end = max(pk_start + 1, min(len(rs) - 5, int(0.88 * len(rs))))
     pk_idx = pk_start + int(np.argmax(rps[pk_start:pk_end]))
 
-    dr = np.gradient(rps, 0.5)
+    dr = np.gradient(rps, r_step)
     out_end = max(pk_idx + 1, len(rs) - 1)
     out_idx = pk_idx + int(np.argmin(dr[pk_idx:out_end]))
     in_idx = lo_in + int(np.argmax(dr[lo_in : pk_idx + 1]))
-    rt_grad = float(rs[0]) + 0.5 * _subpixel_peak_1d(dr, in_idx)
-    r_base_px = float(rs[0]) + 0.5 * _subpixel_peak_1d(-dr, out_idx)
-    core = float(np.mean(rps[: max(4, int(0.12 * len(rs)))]))
+    rt_grad = float(rs[0]) + r_step * _subpixel_peak_1d(dr, in_idx)
+    r_base_px = float(rs[0]) + r_step * _subpixel_peak_1d(-dr, out_idx)
+    core = float(np.mean(rps[: max(8, int(0.12 * len(rs)))]))
     pk = float(rps[pk_idx])
     min_out = float(np.min(rps[pk_idx:]))
-    r_pk_px = float(rs[0]) + 0.5 * _subpixel_peak_1d(rps, pk_idx)
+    r_pk_px = float(rs[0]) + r_step * _subpixel_peak_1d(rps, pk_idx)
+    if 4 <= pk_idx < len(rs) - 4:
+        fit_r = rs[pk_idx - 4 : pk_idx + 5]
+        fit_y = rps[pk_idx - 4 : pk_idx + 5]
+        qa, qb, _ = np.polyfit(fit_r, fit_y, 2)
+        if qa < -1e-9:
+            xv = float(-qb / (2.0 * qa))
+            if float(fit_r[0]) <= xv <= float(fit_r[-1]):
+                r_pk_px = xv
     core_frac = float((core - min_out) / max(pk - min_out, 1e-6))
     sat_hi_frac = float(np.mean(img_u16 >= 65500))
     rb_pk_px: float | None = None
     if (pk - min_out) > 100.0 and (pk - core) > 50.0:
         r_base_px = _interp_crossing_1d(rs, rps, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
         rb_pk_global = max(0.0, float(r_base_px - r_pk_px))
-        sec_rbs: list[float] = []
-        for s_idx in range(8):
-            ang_s = s_idx * 45
-            ang_e = (s_idx + 1) * 45
-            sec_prof = rad_map[ang_s:ang_e].mean(axis=0)
-            sec_rps = cv2.GaussianBlur(sec_prof.reshape(1, -1).astype(np.float32), (0, 0), 0.8).ravel().astype(np.float64)
-            s_pk_i = pk_start + int(np.argmax(sec_rps[pk_start:pk_end]))
-            s_pk = float(sec_rps[s_pk_i])
-            s_min = float(np.min(sec_rps[s_pk_i:]))
-            if (s_pk - s_min) > 100.0:
-                s_rb = _interp_crossing_1d(rs, sec_rps, s_min + 0.50 * (s_pk - s_min), s_pk_i, len(rs) - 1)
-                s_rpk = float(rs[0]) + 0.5 * _subpixel_peak_1d(sec_rps, s_pk_i)
-                sec_rbs.append(max(0.0, float(s_rb - s_rpk)))
-        rb_pk_px = float(np.median(sec_rbs)) if len(sec_rbs) >= 5 else rb_pk_global
+        if rb_pk_global >= 4.8:
+            # Well-resolved broad rim: 0.25 px global profile + 9-pt quadratic peak eliminates sector wedge jitter
+            rb_pk_px = rb_pk_global
+        else:
+            # Narrow rim (< 4.8 px): preserve 0.5 px sector-median estimator validated on narrow calibration sets
+            rs_half = rs[::2]
+            pk_s_h = max(int(0.15 * len(rs_half)) + 1, int(0.20 * len(rs_half)))
+            pk_e_h = max(pk_s_h + 1, min(len(rs_half) - 2, int(0.88 * len(rs_half))))
+            sec_rbs: list[float] = []
+            for s_idx in range(8):
+                ang_s = s_idx * 45
+                ang_e = (s_idx + 1) * 45
+                sec_prof = rad_map[ang_s:ang_e, ::2].mean(axis=0)
+                sec_rps = cv2.GaussianBlur(sec_prof.reshape(1, -1).astype(np.float32), (0, 0), 0.8).ravel().astype(np.float64)
+                s_pk_i = pk_s_h + int(np.argmax(sec_rps[pk_s_h:pk_e_h]))
+                s_pk = float(sec_rps[s_pk_i])
+                s_min = float(np.min(sec_rps[s_pk_i:]))
+                if (s_pk - s_min) > 100.0:
+                    s_rb = _interp_crossing_1d(rs_half, sec_rps, s_min + 0.50 * (s_pk - s_min), s_pk_i, len(rs_half) - 1)
+                    s_rpk = float(rs_half[0]) + 0.5 * _subpixel_peak_1d(sec_rps, s_pk_i)
+                    sec_rbs.append(max(0.0, float(s_rb - s_rpk)))
+            rb_pk_px = float(np.median(sec_rbs)) if len(sec_rbs) >= 5 else rb_pk_global
         c0_px = 14.40e-9 / max(pixel_size_m, 1e-12)
         dr_px = 2.50 * math.sqrt(max(rb_pk_px * rb_pk_px - c0_px * c0_px, 0.04))
         r_top_px = max(1.0, r_base_px - dr_px)
@@ -1933,8 +1952,27 @@ def detect_asic_track_defect(
                 score = pk * z * min(float(by), 40.0)
                 if score > best_score:
                     best_score = score
+                    cx_sub = 0.5 * (float(r0) + float(r1 - 1))
+                    if (r1 - r0) >= 6 and 4 <= r0 and r1 <= w - 4:
+                        trim_w = max(1, (r1 - r0) // 4)
+                        hi_w = float(np.median(col_med[r0 + trim_w : r1 - trim_w]))
+                        lo_l = float(np.min(col_med[max(0, r0 - 5) : r0]))
+                        lo_r = float(np.min(col_med[r1 : min(w, r1 + 5)]))
+                        xl, xr = float(r0), float(r1 - 1)
+                        thr_l = 0.5 * (lo_l + hi_w)
+                        for k in range(max(1, r0 - 3), min(w - 1, r0 + 3)):
+                            if col_med[k - 1] <= thr_l <= col_med[k] and float(col_med[k] - col_med[k - 1]) > 1e-5:
+                                xl = float(k - 1) + float(thr_l - col_med[k - 1]) / float(col_med[k] - col_med[k - 1])
+                                break
+                        thr_r = 0.5 * (lo_r + hi_w)
+                        for k in range(max(1, r1 - 3), min(w - 1, r1 + 3)):
+                            if col_med[k - 1] >= thr_r >= col_med[k] and float(col_med[k - 1] - col_med[k]) > 1e-5:
+                                xr = float(k - 1) + float(col_med[k - 1] - thr_r) / float(col_med[k - 1] - col_med[k])
+                                break
+                        if abs(xl - r0) <= 2.0 and abs(xr - (r1 - 1)) <= 2.0:
+                            cx_sub = float(0.5 * (float(xl) + float(xr)))
                     best = {
-                        "cx": 0.5 * (r0 + r1),
+                        "cx": cx_sub,
                         "cy": float(iy0) + _subpixel_peak_1d(sm, pk_rel),
                         "bbox": (int(r0), int(iy0 + y0_r), int(r1), int(iy0 + y1_r)),
                         "area": float((r1 - r0) * max(by, ky)),
@@ -2357,6 +2395,12 @@ def _detect_mems_gap_particle_horiz(
             w_sum = max(float(np.sum(sub_exc)), 1e-6)
             cx = float(np.sum(xx_l * sub_exc) / w_sum)
             cy = float(np.sum(yy_l * sub_exc) / w_sum)
+            if px_m <= 2.5e-8:
+                # Blend intensity centroid with binary-mask centroid to reduce ETD directional rim highlight shift
+                sub_m = comp[y : y + by, x : x + bx]
+                if int(np.count_nonzero(sub_m)) > 0:
+                    cx = 0.5 * (cx + float(np.mean(xx_l[sub_m])))
+                    cy = 0.5 * (cy + float(np.mean(yy_l[sub_m])))
             circularity = min(1.0, float(area) / max(math.pi * (0.5 * max(bx, by)) ** 2, 1.0))
             score = peak_exc * mean_exc * min(float(area), max_d_px * max_d_px) * (0.5 + 0.5 * circularity)
             if score > best_score:

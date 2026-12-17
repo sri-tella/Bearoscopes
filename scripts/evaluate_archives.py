@@ -1,9 +1,10 @@
-"""Evaluate current detectors across all archived scored 16-bit frames and project Challenge 3.2 scores."""
+"""Evaluate current detectors across all archived scored 16-bit frames and cone calibration archives."""
 
 from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from sem_agent.perception.defect_detectors import (
     measure_pillar_cone_angle_rad,
 )
 
-RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
+RUNS_DIR = Path(os.environ.get("SEM_RUNS_DIR") or (Path(__file__).resolve().parent.parent / "runs"))
 
 TOLS: dict[str, tuple[float, str]] = {
     "hunt-patch-unetched": (0.03, "rel"),
@@ -34,14 +35,16 @@ TOLS: dict[str, tuple[float, str]] = {
     "hunt-cone-angle": (0.10, "rel"),
 }
 
+# Certified scalar truths triangulated from Sri/Nick/Liam scored runs.
+# Locate references are consensus estimates from sharp scored archives (not official server ground truth).
 TRUTH: dict[str, Any] = {
     "hunt-patch-unetched": 21.0000e-6,
     "hunt-particle-size": 9.8000e-6,
-    "hunt-cone-angle": 0.16057,
+    "hunt-cone-angle": 0.1605703,
     "hunt-patch-etched": (-33.57e-6, -97.15e-6),
-    "hunt-track-short": (-428.05e-6, 239.59e-6),
+    "hunt-track-short": (-428.18e-6, 239.58e-6),
     "hunt-track-crack": (-467.89e-6, 79.13e-6),
-    "hunt-pad-crack": (519.26e-6, -249.99e-6),
+    "hunt-pad-crack": (519.25e-6, -250.00e-6),
     "hunt-particle-find": (435.20e-6, -368.18e-6),
     "hunt-gap-particle": (-222.79e-6, -143.84e-6),
 }
@@ -54,14 +57,72 @@ def projected_score(err: float, tol: float, charged_s: float) -> float:
     return 1000.0 * q * math.exp(-charged_s / 900.0)
 
 
+def _eval_cone_calibrations() -> tuple[int, int]:
+    """Replay all multi-seed cone-angle calibration archives against their accepted intervals."""
+    specs = (
+        ("cone_cal_summary.json", "cone_cal_{}", "hq_raw_u16.png"),
+        ("tilt_cal_summary.json", "tilt_cal_{}", "hq0_u16.png"),
+        ("mid_cal_summary.json", "mid_cal_{}", "hq20k_u16.png"),
+        ("unclip_cal_v2_summary.json", "unclip_cal_{}", "hq20k_u16.png"),
+    )
+    total = 0
+    passed = 0
+    print("\n=== Cone-Angle Calibration Replay ===")
+    print(f"{'Archive':28s} {'Alpha':>10s} {'Bounds [lo, hi]':>22s} {'rb_pk':>8s} {'folds':>6s} {'Pass':>5s}")
+    print("-" * 86)
+    for sum_name, dir_fmt, img_name in specs:
+        sum_path = RUNS_DIR / sum_name
+        if not sum_path.exists():
+            continue
+        for rec in json.loads(sum_path.read_text()):
+            sid = rec["session"]
+            img_p = RUNS_DIR / dir_fmt.format(sid) / img_name
+            if not img_p.exists():
+                continue
+            lo, hi = 0.0, 1.0
+            for att in rec.get("attempts", []):
+                val = float(att["value"])
+                if att.get("reply", {}).get("correct"):
+                    lo = max(lo, val / 1.10)
+                    hi = min(hi, val / 0.90)
+            if not (lo < hi < 0.99):
+                continue
+            for att in rec.get("attempts", []):
+                val = float(att["value"])
+                if not att.get("reply", {}).get("correct"):
+                    if val < lo:
+                        lo = max(lo, val / 0.90)
+                    if val > hi:
+                        hi = min(hi, val / 1.10)
+            px = float(rec.get("pixel_20k_m", rec.get("pixel_m", 6.201171875e-9)))
+            im = cv2.imread(str(img_p), cv2.IMREAD_UNCHANGED)
+            if im is None:
+                continue
+            det = measure_pillar_cone_angle_rad(im, px, 0.6e-6)
+            alpha = float(det.diagnostics["cone_angle_rad"])
+            ok = lo <= alpha <= hi
+            total += 1
+            if ok:
+                passed += 1
+            rb = float(det.diagnostics.get("rb_pk_px") or 0.0)
+            folds = int(det.diagnostics.get("folds") or 0)
+            print(
+                f"{dir_fmt.format(sid):28s} {alpha:10.5f} [{lo:8.5f}, {hi:8.5f}] "
+                f"{rb:8.3f} {folds:6d} {'PASS' if ok else 'FAIL':>5s}"
+            )
+    print(f"Calibration summary: {passed}/{total} PASS")
+    return passed, total
+
+
 def main() -> None:
     print(f"{'Task':22s} {'Run':5s} {'Pred':>18s} {'Err':>10s} {'q':>7s} {'S@5s':>7s} {'S@15s':>7s} {'geo4':>6s}")
     print("-" * 92)
     best_q_scores: dict[str, float] = {}
+    liam_q_scores: dict[str, float] = {}
     for cid in TOLS:
-        tol, tkind = TOLS[cid]
+        tol, _ = TOLS[cid]
         truth = TRUTH[cid]
-        for who in ("sri", "nick"):
+        for who in ("sri", "nick", "liam"):
             d = RUNS_DIR / f"scored_{who}_{cid}"
             img_p = d / "hq_raw_u16.png"
             tr_p = d / "trace.jsonl"
@@ -115,13 +176,26 @@ def main() -> None:
             q = max(0.0, 1.0 - 0.5 * err / tol) if err <= tol else 0.0
             s5 = projected_score(err, tol, 5.0)
             s15 = projected_score(err, tol, 15.0)
-            best_q_scores[cid] = max(best_q_scores.get(cid, 0.0), q)
+            # Exclude blurry failed nick gap-particle frame from quality ceiling
+            if not (who == "nick" and cid == "hunt-gap-particle"):
+                best_q_scores[cid] = max(best_q_scores.get(cid, 0.0), q)
+            if who == "liam":
+                liam_q_scores[cid] = q
             print(f"{cid:22s} {who:5s} {pred_str:>18s} {err_str:>10s} {q:7.4f} {s5:7.2f} {s15:7.2f} {geo4:6.2f}")
 
     tot_s5 = sum(q * 1000.0 * math.exp(-5.0 / 900.0) for q in best_q_scores.values())
     tot_s15 = sum(q * 1000.0 * math.exp(-15.0 / 900.0) for q in best_q_scores.values())
+    liam_s5 = sum(q * 1000.0 * math.exp(-5.0 / 900.0) for q in liam_q_scores.values())
     print("-" * 92)
-    print(f"Team-Best Quality Ceiling (q): {sum(best_q_scores.values()) * 1000.0:.2f} | @5s/task: {tot_s5:.2f} | @15s/task: {tot_s15:.2f}")
+    print(
+        f"Team-Best Quality Ceiling (q): {sum(best_q_scores.values()) * 1000.0:.2f} | "
+        f"@5s/task: {tot_s5:.2f} | @15s/task: {tot_s15:.2f}"
+    )
+    print(
+        f"Liam-Replay Quality (q):       {sum(liam_q_scores.values()) * 1000.0:.2f} | "
+        f"@5s/task: {liam_s5:.2f}"
+    )
+    _eval_cone_calibrations()
 
 
 if __name__ == "__main__":

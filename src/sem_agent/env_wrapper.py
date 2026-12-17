@@ -19,6 +19,7 @@ from semtwin import MAGIC, TwinError
 from websockets.sync.client import connect
 
 T = TypeVar("T")
+_REMOTE_SCHEMA_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 @dataclass
@@ -144,19 +145,22 @@ class StreamFrameBuffer:
         self._exp_rsize = 25
         self._exp_stage: tuple[float, float, float] | None = None
         self._exp_focus: float | None = None
+        self._exp_stig: tuple[float, float] | None = None
         self._ready: tuple[np.ndarray, tuple[int, int, int, int], dict[str, Any], float] | None = None
         self._last_hdr: dict[str, Any] = {}
         self._connected = threading.Event()
+        self._dead = False
         self._closed = False
         self._ws: Any = None
         self._thread: threading.Thread | None = None
 
-    def start(self) -> None:
+    def start(self, wait_connect: bool = False) -> None:
         if self._thread is not None or self._closed:
             return
         self._thread = threading.Thread(target=self._run, daemon=True, name="sem-ws-stream")
         self._thread.start()
-        self._connected.wait(timeout=4.0)
+        if wait_connect:
+            self._connected.wait(timeout=3.5)
 
     def _chunk_matches(self, hdr: dict[str, Any], c0: int, width: int) -> bool:
         st = hdr.get("settings") or {}
@@ -164,12 +168,17 @@ class StreamFrameBuffer:
             exp_x, exp_y, exp_mag = self._exp_stage
             if abs(float(st.get("mag", 0.0)) - exp_mag) > max(1.0, 0.02 * exp_mag):
                 return False
-            if abs(float(st.get("stageX", 0.0)) - exp_x) > 5e-7:
+            if abs(float(st.get("stageX", 0.0)) - exp_x) > 5e-6:
                 return False
-            if abs(float(st.get("stageY", 0.0)) - exp_y) > 5e-7:
+            if abs(float(st.get("stageY", 0.0)) - exp_y) > 5e-6:
                 return False
         if self._exp_focus is not None and abs(float(st.get("focus", 0.0)) - self._exp_focus) > 2e-7:
             return False
+        if self._exp_stig is not None:
+            if "stigX" in st and abs(float(st["stigX"]) - self._exp_stig[0]) > 2e-3:
+                return False
+            if "stigY" in st and abs(float(st["stigY"]) - self._exp_stig[1]) > 2e-3:
+                return False
         if not self._exp_reduced:
             return c0 == 0 and width == 1024
         min_red_w = max(48, int(round(1024 * (max(self._exp_rsize, 10) / 100.0) * 0.90)))
@@ -237,6 +246,9 @@ class StreamFrameBuffer:
                         px = np.repeat(np.repeat(px, step, 0), step, 1)
                     self._ingest_chunk(hdr, px)
         except Exception:
+            pass
+        finally:
+            self._dead = True
             self._connected.set()
             with self._cond:
                 self._cond.notify_all()
@@ -248,13 +260,17 @@ class StreamFrameBuffer:
         rsize: int = 25,
         expected_stage: tuple[float, float, float] | None = None,
         expected_focus: float | None = None,
+        expected_stig: tuple[float, float] | None = None,
     ) -> None:
+        if not self._connected.is_set() and not self._dead and not self._closed:
+            self._connected.wait(timeout=3.5)
         with self._cond:
             self._t_threshold = float(t_before)
             self._exp_reduced = bool(expected_reduced)
             self._exp_rsize = int(rsize)
             self._exp_stage = expected_stage
             self._exp_focus = expected_focus
+            self._exp_stig = expected_stig
             self._ready = None
             self._work_covered.fill(False)
             self._work_min_r0 = 768
@@ -270,17 +286,25 @@ class StreamFrameBuffer:
         deadline = time.monotonic() + timeout
         with self._cond:
             while not self._closed:
-                if self._ready is not None and (min_t is None or self._ready[3] >= min_t - 0.0501):
-                    if min_t is not None:
-                        drain = min(0.025, max(0.0, deadline - time.monotonic()))
-                        drain_end = time.monotonic() + drain
-                        while not self._closed:
+                if self._ready is not None:
+                    t_msg = self._ready[3]
+                    if min_t is None or t_msg >= min_t - 1e-4:
+                        buf_copy, box, _, _ = self._ready
+                        return buf_copy, box
+                    if t_msg >= min_t - 0.0501:
+                        # Frame is within 1 WS tick of wait target; bounded short drain until t_msg catches up
+                        drain_end = time.monotonic() + min(0.015, max(0.0, deadline - time.monotonic()))
+                        while not self._closed and not self._dead:
+                            if self._ready is not None and self._ready[3] >= min_t - 1e-4:
+                                break
                             d = drain_end - time.monotonic()
                             if d <= 0.0:
                                 break
                             self._cond.wait(timeout=d)
-                    buf_copy, box, _, _ = self._ready
-                    return buf_copy, box
+                        buf_copy, box, _, _ = self._ready
+                        return buf_copy, box
+                if self._dead:
+                    return None
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     if self._ready is not None:
@@ -320,18 +344,27 @@ class SEMEnvWrapper:
         self.timing = timing
         self.telemetry = TelemetryRecord()
         self.last_stream_box: tuple[int, int, int, int] = (0, 0, 1024, 768)
-        self._stream: StreamFrameBuffer | None = None
-        if (
+        self._is_sim_remote = bool(
             hasattr(self.session, "client")
             and hasattr(self.session.client, "url")
             and getattr(self.session, "clock", {}).get("mode") == "simulated"
-        ):
+        )
+        self._pending_controls: dict[str, Any] = {}
+        self._stream: StreamFrameBuffer | None = None
+        if self._is_sim_remote:
             self._stream = StreamFrameBuffer(self.session)
-            self._stream.start()
+            self._stream.start(wait_connect=False)
 
         t_init = time.monotonic()
-        self._schema: dict[str, Any] = patient_call(self.session.schema)
-        self.telemetry.http_calls += 1
+        spec_name = str(getattr(self.session, "specimen", "") or "")
+        cache_key = (str(self.session.client.url), spec_name) if (self._is_sim_remote and spec_name) else None
+        if cache_key is not None and cache_key in _REMOTE_SCHEMA_CACHE:
+            self._schema = _REMOTE_SCHEMA_CACHE[cache_key]
+        else:
+            self._schema = patient_call(self.session.schema)
+            self.telemetry.http_calls += 1
+            if cache_key is not None and isinstance(self._schema, dict) and self._schema.get("controls"):
+                _REMOTE_SCHEMA_CACHE[cache_key] = self._schema
         self._controls_meta: dict[str, dict[str, Any]] = {
             c["key"]: c for c in self._schema.get("controls", [])
         }
@@ -422,7 +455,8 @@ class SEMEnvWrapper:
         return elapsed >= time_limit
 
     def remaining_actions(self) -> int:
-        return max(0, self.budget_actions - self.telemetry.actions_used)
+        pending = 1 if self._pending_controls else 0
+        return max(0, self.budget_actions - self.telemetry.actions_used - pending)
 
     def _sanitize_controls(self, values: dict[str, Any]) -> dict[str, Any]:
         clean: dict[str, Any] = {}
@@ -458,7 +492,28 @@ class SEMEnvWrapper:
                     clean[k] = str(v)
         return clean
 
+    def _estimate_frame_time(self) -> float:
+        """Conservative upper-bound raster frameTime when _frame_time_cache misses (exact cached on first wait)."""
+        c = self._last_controls
+        res_s = str(c.get("tvres") if c.get("tvScan") else c.get("res", "512x384"))
+        try:
+            w_str, h_str = res_s.lower().split("x", 1)
+            w, h = max(1, int(w_str)), max(1, int(h_str))
+        except Exception:
+            w, h = 512, 384
+        n_px = w * h
+        dwell = max(1e-8, float(c.get("dwell", 1e-6) or 1e-6))
+        is_red = bool(c.get("reduced", False)) and not bool(c.get("tvScan", False))
+        if is_red:
+            rsize = max(10, int(c.get("rsize", 25) or 25))
+            n_px = int(round(n_px * ((rsize / 100.0) ** 2)))
+            scale_h = (h * (rsize / 100.0)) / 768.0
+            return n_px * dwell + 0.16 * scale_h + 0.08
+        scale_h = h / 768.0
+        return n_px * dwell + 0.72 * scale_h
+
     def get(self) -> dict[str, Any]:
+        self.flush_controls()
         t0 = time.monotonic()
         self._last_controls = patient_call(self.session.get)
         self.telemetry.other_http_wall_s += time.monotonic() - t0
@@ -466,6 +521,7 @@ class SEMEnvWrapper:
         return self._last_controls
 
     def readouts(self) -> dict[str, Any]:
+        self.flush_controls()
         t0 = time.monotonic()
         self._last_readouts = patient_call(self.session.readouts)
         self.telemetry.other_http_wall_s += time.monotonic() - t0
@@ -478,6 +534,7 @@ class SEMEnvWrapper:
         return self._last_readouts
 
     def state(self) -> dict[str, Any]:
+        self.flush_controls()
         t0 = time.monotonic()
         st = patient_call(self.session.state)
         self.telemetry.other_http_wall_s += time.monotonic() - t0
@@ -487,11 +544,53 @@ class SEMEnvWrapper:
         self._sync_run_state(st)
         return st
 
-    def set(self, **values: Any) -> dict[str, Any]:
-        """Clamp and filter controls, then apply via batched session.set."""
+    def flush_controls(self) -> dict[str, Any]:
+        """Flush any write-combined controls in a single POST /controls request."""
+        if not self._pending_controls:
+            return {"ok": True, "applied": {}, "errors": {}}
+        sanitized = dict(self._pending_controls)
+        self._pending_controls.clear()
+        t0 = time.monotonic()
+        try:
+            res = patient_call(lambda: self.session.set(**sanitized))
+        except TwinError as exc:
+            if exc.status == 422 and isinstance(exc.detail, dict) and "applied" in exc.detail:
+                res = exc.detail
+            else:
+                raise
+        finally:
+            self.telemetry.set_wall_s += time.monotonic() - t0
+            self.telemetry.http_calls += 1
+        self.telemetry.actions_used += 1
+        if isinstance(res, dict) and isinstance(res.get("applied"), dict):
+            self._last_controls.update(res["applied"])
+            applied = dict(res["applied"])
+        else:
+            self._last_controls.update(sanitized)
+            applied = dict(sanitized)
+        self.telemetry.events.append({
+            "op": "set",
+            "action": self.telemetry.actions_used,
+            "wall_s": round(self.telemetry.wall_elapsed_s, 3),
+            "requested": sanitized,
+            "applied": applied,
+        })
+        return res
+
+    def set(self, flush: bool = False, **values: Any) -> dict[str, Any]:
+        """Clamp and filter controls, write-combining consecutive calls on simulated sessions."""
         sanitized = self._sanitize_controls(values)
         if not sanitized:
             return {"ok": True, "applied": {}, "errors": {}}
+        if self._is_sim_remote and not flush:
+            self._pending_controls.update(sanitized)
+            self._last_controls.update(sanitized)
+            return {"ok": True, "applied": dict(sanitized), "buffered": True}
+        if self._pending_controls:
+            merged = dict(self._pending_controls)
+            merged.update(sanitized)
+            self._pending_controls.clear()
+            sanitized = merged
         t0 = time.monotonic()
         try:
             res = patient_call(lambda: self.session.set(**sanitized))
@@ -521,6 +620,7 @@ class SEMEnvWrapper:
 
     def act(self, name: str) -> dict[str, Any]:
         """Execute an allowed instrument action."""
+        self.flush_controls()
         if name not in self._allowed_actions:
             raise TwinError(422, f"action '{name}' not in session schema", code="unknown_action")
         t0 = time.monotonic()
@@ -538,6 +638,7 @@ class SEMEnvWrapper:
 
     def wait(self, seconds: float) -> dict[str, Any]:
         """Advance simulated clock (does not consume action budget)."""
+        self.flush_controls()
         sec = max(0.001, min(float(seconds), 60.0))
         t0 = time.monotonic()
         res = patient_call(lambda: self.session.wait(sec))
@@ -563,15 +664,14 @@ class SEMEnvWrapper:
     def acquire(self, margin: float = 0.05) -> tuple[np.ndarray, dict[str, Any]]:
         """Wait for one full frame and return (uint16 (768, 1024), readouts)."""
         if hasattr(self.session, "client") and getattr(self.session, "clock", {}).get("mode") == "simulated":
+            self.flush_controls()
             ft_key = self._frame_time_key()
-            ft = self._frame_time_cache.get(ft_key)
-            if ft is None:
-                ft = float(self.readouts().get("frameTime", 1.0))
-                self._frame_time_cache[ft_key] = ft
+            ft_cached = self._frame_time_cache.get(ft_key)
+            ft = ft_cached if ft_cached is not None else self._estimate_frame_time()
             is_red = bool(self._last_controls.get("reduced", False))
             rsize = int(self._last_controls.get("rsize", 25) or 25)
             # Ensure >= 100% raster coverage during wait() ticks (50ms WS ticks, >=100ms for reduced)
-            eff_margin = max(float(margin), 0.06)
+            eff_margin = max(float(margin), 0.06 if ft_cached is not None else 0.12)
             dt = min(max(ft + eff_margin, 0.10 if is_red else ft + eff_margin), 60.0)
             exp_stage = (
                 float(self._last_controls.get("stageX", 0.0) or 0.0),
@@ -584,6 +684,14 @@ class SEMEnvWrapper:
                 if self.has_control("focus") and "focus" in self._last_controls
                 else None
             )
+            exp_stig = (
+                (
+                    float(self._last_controls.get("stigX", 0.0) or 0.0),
+                    float(self._last_controls.get("stigY", 0.0) or 0.0),
+                )
+                if self.has_control("stigX") and self.has_control("stigY")
+                else None
+            )
             if stream is not None:
                 stream.begin_frame(
                     float(self._last_readouts.get("t", 0.0)),
@@ -591,6 +699,7 @@ class SEMEnvWrapper:
                     rsize=rsize,
                     expected_stage=exp_stage,
                     expected_focus=exp_focus,
+                    expected_stig=exp_stig,
                 )
             wait_res = self.wait(dt)
             ro = wait_res.get("readouts") if isinstance(wait_res, dict) else None
@@ -647,7 +756,14 @@ class SEMEnvWrapper:
         **extra_controls: Any,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Batch fast scan settings (if changed) and acquire one frame."""
-        desired: dict[str, Any] = {"res": res, "dwell": dwell, "reduced": False, **extra_controls}
+        desired: dict[str, Any] = {
+            "res": res,
+            "dwell": dwell,
+            "reduced": False,
+            "tvScan": False,
+            "fastMove": False,
+            **extra_controls,
+        }
         to_set = {
             k: v
             for k, v in desired.items()
@@ -663,8 +779,15 @@ class SEMEnvWrapper:
         dwell: float = 1.5e-6,
         **extra_controls: Any,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Batch high-quality full-frame scan settings (ensuring reduced=False) and acquire one frame."""
-        desired: dict[str, Any] = {"res": res, "dwell": dwell, "reduced": False, **extra_controls}
+        """Batch high-quality full-frame scan settings (ensuring full native raster) and acquire one frame."""
+        desired: dict[str, Any] = {
+            "res": res,
+            "dwell": dwell,
+            "reduced": False,
+            "tvScan": False,
+            "fastMove": False,
+            **extra_controls,
+        }
         to_set = {
             k: v
             for k, v in desired.items()
@@ -693,6 +816,11 @@ class SEMEnvWrapper:
 
     def submit(self, **answer: Any) -> dict[str, Any]:
         """Submit answer safely without blind timeout double-submission."""
+        answer = {
+            k: (float(v) if isinstance(v, np.floating) else (int(v) if isinstance(v, np.integer) else v))
+            for k, v in answer.items()
+        }
+        self.flush_controls()
         t0 = time.monotonic()
         pre_attempts = self.telemetry.server_attempts_used
         res: dict[str, Any] | None = None

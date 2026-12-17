@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from sem_agent.perception.defect_detectors import (
     measure_pillar_cone_angle_rad,
 )
 
-RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
+RUNS_DIR = Path(os.environ.get("SEM_RUNS_DIR") or (Path(__file__).resolve().parent.parent / "runs"))
 
 
 def _load_archive(dir_name: str, img_name: str = "hq_raw_u16.png") -> tuple[np.ndarray, float, dict[str, Any]]:
@@ -49,7 +50,13 @@ def test_replay_particle_size_nick_and_sri() -> None:
     det_n = detect_particles(img_n, px_n, min_diam_m=2.5e-6)
     assert det_n.found is True
     err_n = abs(det_n.equiv_diameter_m - truth_m) / truth_m
-    assert err_n <= 0.0025, f"Nick particle-size={det_n.equiv_diameter_m*1e6:.4f} um (err={err_n*100:.3f}%)"
+    assert err_n <= 0.0010, f"Nick particle-size={det_n.equiv_diameter_m*1e6:.4f} um (err={err_n*100:.3f}%)"
+
+    img_l, px_l, _ = _load_archive("scored_liam_hunt-particle-size")
+    det_l = detect_particles(img_l, px_l, min_diam_m=2.5e-6)
+    assert det_l.found is True
+    err_l = abs(det_l.equiv_diameter_m - truth_m) / truth_m
+    assert err_l <= 0.0010, f"Liam particle-size={det_l.equiv_diameter_m*1e6:.4f} um (err={err_l*100:.3f}%)"
 
     img_s, px_s, _ = _load_archive("scored_sri_hunt-particle-size")
     det_s = detect_particles(img_s, px_s, min_diam_m=2.5e-6)
@@ -59,10 +66,10 @@ def test_replay_particle_size_nick_and_sri() -> None:
 
 
 def test_replay_cone_angle_scored_and_calibrations() -> None:
-    """Cone-angle estimator must hit 0.16057 rad within 0.6% on Sri & Nick and satisfy all calibration bounds."""
+    """Cone-angle estimator must hit 0.16057 rad within 0.6% on Sri, Nick & Liam and satisfy all calibration bounds."""
     truth_rad = 0.16057
 
-    for who in ("scored_sri_hunt-cone-angle", "scored_nick_hunt-cone-angle"):
+    for who in ("scored_sri_hunt-cone-angle", "scored_nick_hunt-cone-angle", "scored_liam_hunt-cone-angle"):
         img, px, _ = _load_archive(who)
         det = measure_pillar_cone_angle_rad(img, px, pillar_height_m=0.6e-6)
         assert det.found is True
@@ -156,6 +163,19 @@ def test_replay_gap_particle_sharpness_discrimination() -> None:
     geo4_n = fft_sharpness(cv2.resize(img_n, (512, 384), interpolation=cv2.INTER_AREA), mode="geo4")
     assert geo4_n < 1.0, f"Blurry failed Nick frame unexpectedly passed geo4={geo4_n:.3f}"
 
-    img_s, _, _ = _load_archive("scored_sri_hunt-gap-particle")
-    geo4_s = fft_sharpness(cv2.resize(img_s, (512, 384), interpolation=cv2.INTER_AREA), mode="geo4")
-    assert geo4_s >= 5.0, f"Sharp Sri frame failed geo4={geo4_s:.3f}"
+    img_l, _, _ = _load_archive("scored_liam_hunt-gap-particle")
+    geo4_l = fft_sharpness(cv2.resize(img_l, (512, 384), interpolation=cv2.INTER_AREA), mode="geo4")
+    assert geo4_l >= 5.0, f"Sharp Liam frame failed geo4={geo4_l:.3f}"
+
+
+def test_replay_liam_tracks_m3_and_m4() -> None:
+    """Sharp Liam M3 & M4 frames must localize cleanly without fallback."""
+    img_s, px_s, _ = _load_archive("scored_liam_hunt-track-short")
+    det_s = detect_asic_track_defect(img_s, px_s, mode="m3_short")
+    assert det_s.found is True
+    assert math.hypot(det_s.u_px - 512.0, det_s.v_px - 384.0) <= 12.0
+
+    img_c, px_c, _ = _load_archive("scored_liam_hunt-track-crack")
+    det_c = detect_asic_track_defect(img_c, px_c, mode="m4_crack")
+    assert det_c.found is True
+    assert math.hypot(det_c.u_px - 512.0, det_c.v_px - 384.0) <= 12.0

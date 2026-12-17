@@ -367,3 +367,120 @@ def test_large_sphere_rejects_etched_square_pit() -> None:
 
     det = detect_particles(img_u16, 5.1676e-8, min_diam_m=3e-6)
     assert det.found is False
+
+
+def test_write_combining_and_acquire_hq_scan_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulated remote sessions must coalesce back-to-back set() calls and enforce native HQ scan flags."""
+    import sem_agent.env_wrapper as ew_mod
+
+    set_calls: list[dict[str, Any]] = []
+    controls_state = {
+        "mag": 300.0,
+        "focus": 0.01,
+        "stageX": 0.0,
+        "stageY": 0.0,
+        "res": "512x384",
+        "dwell": 4e-7,
+        "reduced": True,
+        "rsize": 40,
+        "tvScan": True,
+        "fastMove": True,
+    }
+    schema_payload = {
+        "actions": [],
+        "controls": [
+            {"key": "mag", "kind": "number", "min": 50.0, "max": 50000.0},
+            {"key": "focus", "kind": "number", "min": 0.001, "max": 0.05},
+            {"key": "stageX", "kind": "number", "min": -0.001, "max": 0.001},
+            {"key": "stageY", "kind": "number", "min": -0.001, "max": 0.001},
+            {"key": "res", "kind": "select", "options": ["512x384", "1024x768"]},
+            {"key": "dwell", "kind": "number", "min": 1e-8, "max": 1e-4},
+            {"key": "reduced", "kind": "bool"},
+            {"key": "rsize", "kind": "int", "min": 10, "max": 90},
+            {"key": "tvScan", "kind": "bool"},
+            {"key": "fastMove", "kind": "bool"},
+        ],
+    }
+
+    class _SimRemoteStub:
+        base = "/v1/sessions/stub"
+        specimen = ""
+        clock = {"mode": "simulated", "scale": 1.0}
+        client = type("_C", (), {"url": "https://stub.invalid", "key": "k"})()
+
+        def schema(self) -> dict[str, Any]:
+            return schema_payload
+
+        def state(self) -> dict[str, Any]:
+            return {
+                "controls": dict(controls_state),
+                "readouts": {"t": 1.0, "mag": controls_state["mag"], "pixel": 1e-7, "frameTime": 0.25, "stage": {"x": 0.0, "y": 0.0, "wd": 0.01}},
+                "run": {"actions_used": len(set_calls), "time_used": 0.5, "wall_used": 0.5},
+            }
+
+        def set(self, **kw: Any) -> dict[str, Any]:
+            set_calls.append(dict(kw))
+            controls_state.update(kw)
+            return {"ok": True, "applied": dict(kw), "errors": {}}
+
+        def readouts(self) -> dict[str, Any]:
+            return {"t": 1.2, "mag": controls_state["mag"], "pixel": 1e-7, "frameTime": 0.25, "stage": {"x": 0.0, "y": 0.0, "wd": 0.01}}
+
+        def wait(self, sec: float) -> dict[str, Any]:
+            ro = self.readouts()
+            ro["t"] = 1.0 + sec
+            return {"readouts": ro, "controls": dict(controls_state)}
+
+        def submit(self, **ans: Any) -> dict[str, Any]:
+            return {"correct": True, "score": 990.0}
+
+    monkeypatch.setattr(ew_mod.StreamFrameBuffer, "start", lambda self, wait_connect=False: None)
+    monkeypatch.setattr(ew_mod.StreamFrameBuffer, "begin_frame", lambda self, *a, **kw: None)
+    monkeypatch.setattr(
+        ew_mod.StreamFrameBuffer,
+        "wait_frame",
+        lambda self, *a, **kw: (np.full((768, 1024), 1000, dtype=np.uint16), (0, 0, 1024, 768)),
+    )
+
+    env = SEMEnvWrapper(_SimRemoteStub(), budget_actions=50)
+    # Three back-to-back set() calls coalesce into zero HTTP calls until wait/readouts/acquire
+    env.set(mag=2400.0)
+    env.set(focus=0.0099)
+    env.set(stageX=1e-5, stageY=-2e-5)
+    assert len(set_calls) == 0
+    assert env.remaining_actions() == 49
+
+    env.acquire_hq(res="1024x768", dwell=1.2e-6)
+    assert len(set_calls) == 1
+    assert set_calls[0]["mag"] == 2400.0
+    assert set_calls[0]["focus"] == pytest.approx(0.0099)
+    assert set_calls[0]["reduced"] is False
+    assert set_calls[0]["tvScan"] is False
+    assert set_calls[0]["fastMove"] is False
+
+
+def test_stream_frame_buffer_zero_drain_and_dead_failfast() -> None:
+    """StreamFrameBuffer must return immediately on fresh terminal tick and fail-fast when _dead=True."""
+    import time
+
+    class _DummySess:
+        base = "/v1/sessions/dummy2"
+        client = type("_C", (), {"url": "https://example.invalid", "key": "k"})()
+
+    buf = StreamFrameBuffer(_DummySess())
+    base_st = {"mag": 2000.0, "stageX": 0.0, "stageY": 0.0, "focus": 0.01}
+    buf.begin_frame(t_before=1.0, expected_reduced=False, expected_stage=(0.0, 0.0, 2000.0), expected_focus=0.01)
+    buf._ingest_chunk({"t": 1.35, "frame": 1, "row0": 0, "rows": 768, "col0": 0, "width": 1024, "settings": base_st}, np.full((768, 1024), 1234, dtype=np.uint16))
+
+    t0 = time.monotonic()
+    got = buf.wait_frame(timeout=0.5, min_t=1.35)
+    dt = time.monotonic() - t0
+    assert got is not None and dt < 0.015
+
+    # Dead stream must return None immediately rather than blocking for full timeout
+    buf.begin_frame(t_before=2.0, expected_reduced=False)
+    buf._dead = True
+    t1 = time.monotonic()
+    got_dead = buf.wait_frame(timeout=0.8, min_t=2.2)
+    dt_dead = time.monotonic() - t1
+    assert got_dead is None and dt_dead < 0.05
