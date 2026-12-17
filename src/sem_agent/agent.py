@@ -1283,7 +1283,15 @@ class UniversalSEMAgent:
                 else:
                     env.set(mag=2400.0)
                 if not env.budget_exhausted():
-                    self.aligner.micro_autofocus(env, span_m=(1.5e-4 if det_mid.found else 3.0e-4), refine_stig=False)
+                    if det_mid.found:
+                        self.aligner.coarse_focus_around_wd(
+                            env,
+                            offsets=(-1.6e-4, -1.2e-4, -8.0e-5, -4.0e-5, 0.0, 4.0e-5),
+                            dwell=5e-7,
+                            metric="comp",
+                        )
+                    else:
+                        self.aligner.micro_autofocus(env, span_m=3.0e-4, refine_stig=False)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7)
                 det_hq = run_defect_detector(
                     spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
@@ -1330,8 +1338,9 @@ class UniversalSEMAgent:
                 and not env.budget_exhausted()
             ):
                 env.set(mag=4000.0)
-                self.aligner.micro_autofocus(env, span_m=1.2e-4, refine_stig=False)
-                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=1.0e-6)
+                self.aligner.micro_autofocus(env, span_m=4.0e-5, refine_stig=False)
+                self.aligner.micro_autofocus(env, span_m=1.2e-5, refine_stig=False)
+                img_sz, ro_sz = env.acquire_hq(res="1024x768", dwell=8.0e-7)
                 det_sz = run_defect_detector(
                     spec.task_kind, img_sz, float(ro_sz["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                 )

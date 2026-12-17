@@ -926,6 +926,7 @@ class MicroscopeAligner:
             and (not is_pad_crack)
             and (
                 is_track_defect
+                or is_large_particle
                 or (is_metalens_patch and not is_patch_etched)
                 or ((spec.track == "defect_hunt") and (spec.specimen == "soimems"))
             )
