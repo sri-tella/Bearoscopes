@@ -1237,7 +1237,7 @@ class UniversalSEMAgent:
                 for yv in np.linspace(y_a + margin_y, y_b - margin_y, n_per_bank):
                     comb_tiles.append((bx_m, float(yv)))
 
-            if comb_tiles and not env.budget_exhausted():
+            if comb_tiles and not env.optical_cal.get("stig_calibrated") and not env.budget_exhausted():
                 wd_g = float(st220.get("wd", 0.01))
                 env.set(mag=scan_mag, stageX=comb_tiles[0][0], stageY=comb_tiles[0][1])
                 self.aligner.coarse_focus_around_wd(
@@ -1959,11 +1959,11 @@ class UniversalSEMAgent:
         if (
             not answer_valid
             and self.config.llm_backend != "rule"
-            and env.remaining_actions() >= 15
+            and env.remaining_actions() >= 5
             and spec.answer_type == "locate"
             and not env.budget_exhausted()
         ):
-            vlm_loc = self.vlm.locate_defect(det.annotated_rgb, spec)
+            vlm_loc = self.vlm.locate_roi(_to_u8(img_hq), spec)
             if vlm_loc.found:
                 st_r = ro_hq.get("stage") or {}
                 dx_r, dy_r = pixel_to_stage_delta(vlm_loc.u_px - 512.0, vlm_loc.v_px - 384.0, float(ro_hq.get("pixel", 1e-7)))
@@ -1971,6 +1971,9 @@ class UniversalSEMAgent:
                 answer = {"x": tx, "y": ty}
                 answer_valid = math.isfinite(tx) and math.isfinite(ty)
                 det.diagnostics["vlm_rescue_locate"] = {"u_px": vlm_loc.u_px, "v_px": vlm_loc.v_px, "confidence": vlm_loc.confidence}
+                if env.remaining_actions() >= 5 and not env.budget_exhausted():
+                    center_pixel(env, vlm_loc.u_px, vlm_loc.v_px, ro=ro_hq, res="1024x768", dwell=8e-7)
+                    img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7)
 
         det.diagnostics["answer_valid"] = answer_valid
         sub_reply: dict[str, Any] = {"dry_run": True}

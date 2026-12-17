@@ -1399,22 +1399,43 @@ class MicroscopeAligner:
                 or ((spec.track == "defect_hunt") and (spec.specimen == "soimems"))
             )
         )
+        gun0 = float(ro0.get("gunTransmission", 0.0) or 0.0)
+        panel0 = ro0.get("panel") or {}
+        ap_txt0 = str(panel0.get("apMeta", ""))
+        sc_txt0 = str(panel0.get("scMeta", ""))
+        ap0 = _parse_px_metric(ap_txt0)
+        sc0 = _parse_px_metric(sc_txt0)
+        cur_sx0 = float(env._last_controls.get("stigX", 0.0) or 0.0)
+        cur_sy0 = float(env._last_controls.get("stigY", 0.0) or 0.0)
+        cur_f0 = float(env._last_controls.get("focus", wd) or wd)
+        resumed_calibrated = (
+            env.telemetry.server_actions_used > 0
+            and gun0 >= 0.985
+            and ("px" in ap_txt0 and ap0 <= 0.5)
+            and ("px" in sc_txt0 and sc0 <= 0.5)
+            and (abs(cur_sx0) > 0.05 or abs(cur_sy0) > 0.05)
+        )
         baseline: dict[str, Any] = {
             "rot": 0.0,
             "srot": 0.0,
             "tilt": 0.0 if is_cone else (spec.preferred_tilt_rad if spec.requires_tilt else 0.0),
             "bsX": 0.0,
             "bsY": 0.0,
-            "stigX": 0.0,
-            "stigY": 0.0,
-            "focus": wd,
-            "mag": 10000.0,
+            "stigX": cur_sx0 if resumed_calibrated else 0.0,
+            "stigY": cur_sy0 if resumed_calibrated else 0.0,
+            "focus": cur_f0 if resumed_calibrated else wd,
+            "mag": overview_mag if resumed_calibrated else 10000.0,
             "spot": 2 if (is_cone or is_metalens_patch or is_track_defect) else (4 if spec.requires_bse_high_hv else 3),
             "hv": 1500 if is_cone else (25000 if spec.requires_bse_high_hv else (15000 if is_patch_etched else (4000 if is_low_hv_etd else 10000))),
             "detector": "bse" if (spec.requires_bse_high_hv or is_patch_etched or is_pad_crack) else "etd",
             "res": "512x384",
             "dwell": 4e-7,
         }
+        if resumed_calibrated:
+            env.optical_cal["stig_calibrated"] = True
+            env.optical_cal["stigX"] = cur_sx0
+            env.optical_cal["stigY"] = cur_sy0
+            env.optical_cal.setdefault("focus_by_mode", {})[(str(baseline["detector"]), int(baseline["hv"]))] = cur_f0
         if not preserve_stage:
             baseline["stageX"] = 0.0
             baseline["stageY"] = 0.0
