@@ -1132,6 +1132,7 @@ class MicroscopeAligner:
                 bi = int(np.argmax([p[1] for p in pts]))
                 rem_exp -= 1
             bv, bs_loc = pts[bi]
+            used_quad = False
             if 0 < bi < len(pts) - 1:
                 xp = quadratic_peak(
                     pts[bi - 1][0], pts[bi - 1][1],
@@ -1140,7 +1141,8 @@ class MicroscopeAligner:
                 )
                 if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
                     bv = float(xp)
-            if hyst > 1.0 and s_cur > 0.0 and bs_loc <= hyst * s_cur:
+                    used_quad = True
+            if (not used_quad) and hyst > 1.0 and s_cur > 0.0 and bs_loc <= hyst * s_cur:
                 bv, bs_loc = cur_v, s_cur
             tol = 1e-12 if key == "focus" else 1e-9
             if abs(float(env._last_controls.get(key, bv)) - bv) > tol and not env.budget_exhausted():
@@ -1253,11 +1255,13 @@ class MicroscopeAligner:
         if fine_mag != coarse_mag and not env.budget_exhausted():
             if refine_stig and fine_stig:
                 if has_sx and not env.budget_exhausted():
-                    sx2, bs = _bracket_3pt("stigX", sx1, 0.16, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.02)
+                    sx2, bs = _bracket_3pt("stigX", sx1, 0.12, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.0)
                 if has_sy and not env.budget_exhausted():
-                    sy2, bs = _bracket_3pt("stigY", sy1, 0.16, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.02)
+                    sy2, bs = _bracket_3pt("stigY", sy1, 0.12, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.0)
             if has_fx and not env.budget_exhausted():
                 f_final, bs = _bracket_3pt("focus", f1, 6.0e-6, dwell, mag_v=fine_mag, expand=True, max_expand=1)
+            if fine_mag >= 15000.0 and has_fx and not env.budget_exhausted():
+                f_final, bs = _bracket_3pt("focus", f_final, 2.5e-6, dwell, mag_v=fine_mag, expand=False, max_expand=0)
 
         # Bounded recovery only if quality score is poor AND plenty of actions remain
         if recovery_thresh > 0.0 and bs < recovery_thresh and env.remaining_actions() >= 45 and not env.budget_exhausted():

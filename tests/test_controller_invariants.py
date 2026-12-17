@@ -228,3 +228,46 @@ def test_fast_focus_stig_global_grid_recovers_high_astigmatism(monkeypatch) -> N
     assert first_sx_idx < first_focus_sweep_idx
     assert abs(float(env.optical_cal["stigX"]) - 0.46) <= 0.08
     assert abs(float(env.optical_cal["stigY"]) + 0.46) <= 0.08
+
+
+def test_fast_focus_stig_fine_polish_refines_interior_peak(monkeypatch) -> None:
+    """Fine polish must keep interior quadratic peaks (not reset to center) and run 2.5um focus at >=15000x."""
+    sess = LocalSEMSession(specimen="metalens", seed=14)
+    env = SEMEnvWrapper(sess, budget_actions=150)
+    aligner = MicroscopeAligner()
+    wd = float((env._last_readouts.get("stage") or {}).get("wd", 0.01))
+    prior_df = -8.2e-5
+    f0 = wd + prior_df
+    focus_probes_at_fine: list[float] = []
+
+    def _fake_measure(env_arg, metric="comp", dwell=1e-6, **set_kw):
+        if set_kw:
+            env_arg.set(**{k: v for k, v in set_kw.items() if k != "dwell"})
+        cur_mag = float(env_arg._last_controls.get("mag", 8000.0))
+        cur_f = float(env_arg._last_controls.get("focus", f0))
+        cur_sx = float(env_arg._last_controls.get("stigX", 0.0))
+        cur_sy = float(env_arg._last_controls.get("stigY", 0.0))
+        if cur_mag >= 15000.0:
+            if "focus" in set_kw:
+                focus_probes_at_fine.append(cur_f)
+            # Peak near center (0.05, -0.04, f0 + 1.0e-6) so center wins discrete 3-pt sweep
+            score = 30.0 - ((cur_sx - 0.05) ** 2 + (cur_sy + 0.04) ** 2) * 80.0 - ((cur_f - (f0 + 1.0e-6)) * 1e6) ** 2
+        else:
+            score = 25.0 - (cur_sx ** 2 + cur_sy ** 2) * 40.0 - ((cur_f - f0) * 1e5) ** 2
+        return float(score), np.zeros((384, 512), dtype=np.uint16)
+
+    monkeypatch.setattr(aligner, "_measure_sharpness_at", _fake_measure)
+    aligner.fast_focus_stig_from_prior(
+        env,
+        coarse_mag=8000.0,
+        fine_mag=20000.0,
+        prior_df=prior_df,
+        refine_stig=True,
+        fine_stig=True,
+        reuse_stig=False,
+    )
+    assert abs(float(env.optical_cal["stigX"]) - 0.05) <= 0.02
+    assert abs(float(env.optical_cal["stigY"]) + 0.04) <= 0.02
+    f_saved = float(next(iter(env.optical_cal["focus_by_mode"].values())))
+    assert abs(f_saved - (f0 + 1.0e-6)) <= 0.8e-6
+    assert len(focus_probes_at_fine) >= 6
