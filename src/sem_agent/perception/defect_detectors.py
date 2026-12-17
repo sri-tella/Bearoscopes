@@ -135,6 +135,21 @@ def _contour_solidity_circularity(comp_u8: np.ndarray, area: float) -> tuple[flo
     return sol, circ
 
 
+def _interp_crossing_1d(rs_arr: np.ndarray, prof: np.ndarray, target: float, i0: int, i1: int) -> float:
+    """Linear sub-index crossing finder on a 1D radial profile between indices [i0, i1]."""
+    i0_c = max(0, min(len(rs_arr) - 1, i0))
+    i1_c = max(i0_c, min(len(rs_arr) - 1, i1))
+    seg = prof[i0_c : i1_c + 1]
+    rseg = rs_arr[i0_c : i1_c + 1]
+    for k in range(len(seg) - 1):
+        va, vb = float(seg[k]), float(seg[k + 1])
+        if (va <= target <= vb) or (vb <= target <= va):
+            if abs(vb - va) < 1e-9:
+                return float(rseg[k])
+            return float(rseg[k] + (target - va) / (vb - va) * (rseg[k + 1] - rseg[k]))
+    return float(rseg[int(np.argmin(np.abs(seg - target)))])
+
+
 def _detect_large_sphere_otsu(
     img_u16: np.ndarray,
     raw_u8: np.ndarray,
@@ -214,11 +229,13 @@ def _detect_large_sphere_otsu(
         cx_c = 0.5 * float(x0_b + x1_b)
         cy_c = float(y0_b) + r_est
         gblur = cv2.GaussianBlur(img_u16.astype(np.float32), (3, 3), 0.6)
-        thetas = np.linspace(-math.pi - 0.20, 0.20, 72)
-        cos_t = np.cos(thetas)
-        sin_t = np.sin(thetas)
+        thetas = np.linspace(-math.pi - 0.15, 0.15, 72)
+        cos_t = np.cos(thetas).astype(np.float32)
+        sin_t = np.sin(thetas).astype(np.float32)
         r_cur = r_est
         n_inliers = 0
+        unclipped_rays = 0
+        sigma_edges: list[float] = []
         for _ in range(2):
             max_r_in_bounds = int(min(cx_c, w - 1 - cx_c, cy_c, h - 1 - cy_c))
             r_end = min(int(round(1.5 * r_cur)) + 12, max_r_in_bounds)
@@ -231,24 +248,42 @@ def _detect_large_sphere_otsu(
             if hi_i <= lo_i + 2:
                 n_inliers = 0
                 break
+            rr_mat = rs[None, :].astype(np.float32)
+            map_x = (cx_c + cos_t[:, None] * rr_mat).astype(np.float32)
+            map_y = (cy_c + sin_t[:, None] * rr_mat).astype(np.float32)
+            profs = cv2.remap(gblur, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             pts_x: list[float] = []
             pts_y: list[float] = []
+            unclipped_rays = 0
+            sigma_edges = []
             for k_t in range(len(thetas)):
-                xs = np.clip(np.round(cx_c + rs * cos_t[k_t]).astype(int), 0, w - 1)
-                ys = np.clip(np.round(cy_c + rs * sin_t[k_t]).astype(int), 0, h - 1)
-                prof = gblur[ys, xs]
+                prof = profs[k_t]
                 rim_i = lo_i + int(np.argmax(prof[lo_i:hi_i]))
+                i_pk = float(prof[rim_i])
                 grad = np.diff(prof) / 0.5
                 s_end = min(len(grad) - 1, rim_i + max(6, int(0.30 * r_cur / 0.5)))
                 if s_end <= rim_i:
                     continue
                 oi = rim_i + int(np.argmin(grad[rim_i:s_end]))
-                r_o = float(rs[oi]) + 0.25
+                r_grad = float(rs[oi]) + 0.25
                 if 0 < oi < len(grad) - 1:
                     ym, y0g, yp = float(-grad[oi - 1]), float(-grad[oi]), float(-grad[oi + 1])
                     den = ym - 2.0 * y0g + yp
                     if abs(den) > 1e-9:
-                        r_o += float(np.clip(0.5 * (ym - yp) / den, -0.5, 0.5)) * 0.5
+                        r_grad += float(np.clip(0.5 * (ym - yp) / den, -0.5, 0.5)) * 0.5
+                bg_i0 = min(len(prof) - 2, int(round(1.18 * r_cur / 0.5)))
+                bg_i1 = min(len(prof), int(round(1.35 * r_cur / 0.5)))
+                i_bg = float(np.median(prof[bg_i0:bg_i1])) if bg_i1 > bg_i0 else float(np.min(prof[rim_i:]))
+                if i_pk < 64500.0 and (i_pk - i_bg) > 500.0:
+                    r_80 = _interp_crossing_1d(rs, prof, i_bg + 0.80 * (i_pk - i_bg), rim_i, s_end)
+                    r_50 = _interp_crossing_1d(rs, prof, i_bg + 0.50 * (i_pk - i_bg), rim_i, s_end)
+                    r_20 = _interp_crossing_1d(rs, prof, i_bg + 0.20 * (i_pk - i_bg), rim_i, s_end)
+                    sig_edge = max(0.0, min(4.0, (r_20 - r_80) / 1.683))
+                    r_o = r_50 - 0.35 * sig_edge
+                    unclipped_rays += 1
+                    sigma_edges.append(sig_edge)
+                else:
+                    r_o = r_grad - (1.5 if i_pk >= 64500.0 else 0.0)
                 if 0.75 * r_cur <= r_o <= 1.25 * r_cur:
                     pts_x.append(cx_c + r_o * float(cos_t[k_t]))
                     pts_y.append(cy_c + r_o * float(sin_t[k_t]))
@@ -282,6 +317,9 @@ def _detect_large_sphere_otsu(
             best["grad_outer_diam_px"] = diam_px
             best["equiv_diam_px"] = diam_px
             best["rim_inliers"] = n_inliers
+            best["unclipped_rays"] = unclipped_rays
+            best["mean_sigma_edge"] = float(np.mean(sigma_edges)) if sigma_edges else 0.0
+            best["sat_hi_frac"] = float(np.mean(img_u16 >= 65500))
     return best
 
 
@@ -1011,14 +1049,25 @@ def segment_metalens_disk(img_u16: np.ndarray) -> tuple[np.ndarray, float, float
     )
 
 
-def _subpixel_edge_pos(profile: np.ndarray, approx: float, search_pad: int) -> float | None:
-    """Find 1D edge position near `approx` via peak |gradient| with quadratic refinement."""
+def _subpixel_edge_pos(
+    profile: np.ndarray,
+    approx: float,
+    search_pad: int,
+    expected_sign: float = 0.0,
+) -> float | None:
+    """Find 1D edge position near `approx` via directional (or abs) gradient peak with quadratic refinement."""
     n = len(profile)
     lo = max(1, int(round(approx)) - search_pad)
     hi = min(n - 2, int(round(approx)) + search_pad)
     if hi <= lo:
         return None
-    g = np.abs(np.gradient(profile.astype(np.float64)))
+    grad_1d = np.gradient(profile.astype(np.float64))
+    if expected_sign != 0.0:
+        g = np.maximum(0.0, float(expected_sign) * grad_1d)
+        if float(np.max(g[lo : hi + 1])) <= 1e-9:
+            g = np.abs(grad_1d)
+    else:
+        g = np.abs(grad_1d)
     idx = lo + int(np.argmax(g[lo : hi + 1]))
     pos = float(idx)
     if 0 < idx < n - 1:
@@ -1126,20 +1175,22 @@ def detect_metalens_patch(
     side_px = math.sqrt(best["area"])
 
     if best["bx"] >= 60 and best["by"] >= 60:
+        f16 = img_u16.astype(np.float32)
         yc0 = int(round(best["y0"] + 0.2 * best["by"]))
         yc1 = max(yc0 + 1, int(round(best["y0"] + 0.8 * best["by"])))
         xc0 = int(round(best["x0"] + 0.2 * best["bx"]))
         xc1 = max(xc0 + 1, int(round(best["x0"] + 0.8 * best["bx"])))
-        gk = (9, 1) if mode == "etched" else (5, 1)
-        gsig = 2.0 if mode == "etched" else 1.0
-        prof_h = cv2.GaussianBlur(np.median(f[yc0:yc1, :], axis=0).reshape(1, -1).astype(np.float32), gk, gsig).ravel()
-        prof_v = cv2.GaussianBlur(np.median(f[:, xc0:xc1], axis=1).reshape(1, -1).astype(np.float32), gk, gsig).ravel()
+        gk = (9, 1)
+        gsig = 2.2
+        prof_h = cv2.GaussianBlur(np.median(f16[yc0:yc1, :], axis=0).reshape(1, -1), gk, gsig).ravel()
+        prof_v = cv2.GaussianBlur(np.median(f16[:, xc0:xc1], axis=1).reshape(1, -1), gk, gsig).ravel()
         pad_x = min(14, max(6, int(0.12 * best["bx"])))
         pad_y = min(14, max(6, int(0.12 * best["by"])))
-        xl = _subpixel_edge_pos(prof_h, x_left, pad_x)
-        xr = _subpixel_edge_pos(prof_h, x_right, pad_x)
-        yt = _subpixel_edge_pos(prof_v, y_top, pad_y)
-        yb = _subpixel_edge_pos(prof_v, y_bot, pad_y)
+        sgn = 1.0 if mode == "unetched" else -1.0
+        xl = _subpixel_edge_pos(prof_h, x_left, pad_x, expected_sign=sgn)
+        xr = _subpixel_edge_pos(prof_h, x_right, pad_x, expected_sign=-sgn)
+        yt = _subpixel_edge_pos(prof_v, y_top, pad_y, expected_sign=sgn)
+        yb = _subpixel_edge_pos(prof_v, y_bot, pad_y, expected_sign=-sgn)
         if xl is not None and xr is not None and yt is not None and yb is not None:
             rw = xr - xl
             rh = yb - yt
@@ -1250,11 +1301,45 @@ def _lattice_period_and_fold(img_f: np.ndarray, out_size: int = 140) -> tuple[np
         for cx, cy in cands
         if half <= cx <= w - 1.0 - half and half <= cy <= h - 1.0 - half
     ]
+    if len(interior) >= 6:
+        pts = np.array(interior, dtype=np.float64)
+        ph_x = np.array([c[0] % px for c in interior])
+        ph_y = np.array([c[1] % py for c in interior])
+        ox0 = float((np.angle(np.mean(np.exp(1j * 2 * math.pi * ph_x / px))) % (2 * math.pi)) * px / (2 * math.pi))
+        oy0 = float((np.angle(np.mean(np.exp(1j * 2 * math.pi * ph_y / py))) % (2 * math.pi)) * py / (2 * math.pi))
+        ms = np.round((pts[:, 0] - ox0) / px)
+        ns = np.round((pts[:, 1] - oy0) / py)
+        A = np.column_stack([np.ones(len(pts)), ms, ns])
+        coef_x, *_ = np.linalg.lstsq(A, pts[:, 0], rcond=None)
+        coef_y, *_ = np.linalg.lstsq(A, pts[:, 1], rcond=None)
+        pred = np.column_stack([A @ coef_x, A @ coef_y])
+        keep = np.hypot(pts[:, 0] - pred[:, 0], pts[:, 1] - pred[:, 1]) <= 2.5
+        if int(np.sum(keep)) >= 6:
+            A2 = A[keep]
+            coef_x, *_ = np.linalg.lstsq(A2, pts[keep, 0], rcond=None)
+            coef_y, *_ = np.linalg.lstsq(A2, pts[keep, 1], rcond=None)
+            r0 = np.array([coef_x[0], coef_y[0]])
+            a1 = np.array([coef_x[1], coef_y[1]])
+            a2 = np.array([coef_x[2], coef_y[2]])
+            patches = []
+            for m in range(-12, 13):
+                for n in range(-10, 11):
+                    xy = r0 + m * a1 + n * a2
+                    if half <= xy[0] <= w - 1.0 - half and half <= xy[1] <= h - 1.0 - half:
+                        patches.append(cv2.getRectSubPix(img_f.astype(np.float32), (out_size, out_size), (float(xy[0]), float(xy[1]))))
+            if len(patches) >= 6:
+                return (
+                    np.median(np.stack(patches, axis=0), axis=0),
+                    float(math.hypot(a1[0], a1[1])),
+                    float(math.hypot(a2[0], a2[1])),
+                    len(patches),
+                )
     if len(interior) >= 4:
-        acc = np.zeros((out_size, out_size), dtype=np.float64)
-        for cx, cy in interior:
-            acc += cv2.getRectSubPix(img_f.astype(np.float32), (out_size, out_size), (cx, cy))
-        return acc / len(interior), px, py, len(interior)
+        patches_fb = [
+            cv2.getRectSubPix(img_f.astype(np.float32), (out_size, out_size), (cx, cy))
+            for cx, cy in interior
+        ]
+        return np.median(np.stack(patches_fb, axis=0), axis=0), px, py, len(interior)
 
     if cands:
         ph_x = np.array([c[0] % px for c in cands])
@@ -1292,31 +1377,22 @@ def measure_pillar_cone_angle_rad(
     """Measure frustum pillar sidewall cone angle (rad from vertical) via unit-cell folding."""
     u8 = _to_u8(img_u16)
     h, w = u8.shape
-    c0, px, py, cnt = _lattice_period_and_fold(img_u16.astype(np.float32), out_size=140)
+    out_size = 140
+    c0_center = 0.5 * float(out_size - 1)
+    c0, px, py, cnt = _lattice_period_and_fold(img_u16.astype(np.float32), out_size=out_size)
     r_max = max(16, min(68, int(0.49 * min(px, py))))
     rs = np.arange(0.0, float(r_max), 0.5)
     th = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False, dtype=np.float32)[:, None]
     rr_grid = rs[None, :].astype(np.float32)
-    map_x = (70.0 + rr_grid * np.cos(th)).astype(np.float32)
-    map_y = (70.0 + rr_grid * np.sin(th)).astype(np.float32)
-    rad_prof = cv2.remap(c0.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR).mean(axis=0).astype(np.float64)
+    map_x = (c0_center + rr_grid * np.cos(th)).astype(np.float32)
+    map_y = (c0_center + rr_grid * np.sin(th)).astype(np.float32)
+    rad_map = cv2.remap(c0.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR).astype(np.float64)
+    rad_prof = rad_map.mean(axis=0)
     rps = cv2.GaussianBlur(rad_prof.reshape(1, -1).astype(np.float32), (0, 0), 0.8).ravel().astype(np.float64)
     lo_in = max(2, int(0.15 * len(rs)))
     pk_start = max(lo_in + 1, int(0.20 * len(rs)))
     pk_end = max(pk_start + 1, min(len(rs) - 2, int(0.88 * len(rs))))
     pk_idx = pk_start + int(np.argmax(rps[pk_start:pk_end]))
-    def _interp_crossing(rs_arr: np.ndarray, prof: np.ndarray, target: float, i0: int, i1: int) -> float:
-        i0_c = max(0, min(len(rs_arr) - 1, i0))
-        i1_c = max(i0_c, min(len(rs_arr) - 1, i1))
-        seg = prof[i0_c : i1_c + 1]
-        rseg = rs_arr[i0_c : i1_c + 1]
-        for k in range(len(seg) - 1):
-            va, vb = float(seg[k]), float(seg[k + 1])
-            if (va <= target <= vb) or (vb <= target <= va):
-                if abs(vb - va) < 1e-9:
-                    return float(rseg[k])
-                return float(rseg[k] + (target - va) / (vb - va) * (rseg[k + 1] - rseg[k]))
-        return float(rseg[int(np.argmin(np.abs(seg - target)))])
 
     dr = np.gradient(rps, 0.5)
     out_end = max(pk_idx + 1, len(rs) - 1)
@@ -1332,8 +1408,22 @@ def measure_pillar_cone_angle_rad(
     sat_hi_frac = float(np.mean(img_u16 >= 65500))
     rb_pk_px: float | None = None
     if (pk - min_out) > 100.0 and (pk - core) > 50.0:
-        r_base_px = _interp_crossing(rs, rps, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
-        rb_pk_px = max(0.0, float(r_base_px - r_pk_px))
+        r_base_px = _interp_crossing_1d(rs, rps, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
+        rb_pk_global = max(0.0, float(r_base_px - r_pk_px))
+        sec_rbs: list[float] = []
+        for s_idx in range(8):
+            ang_s = s_idx * 45
+            ang_e = (s_idx + 1) * 45
+            sec_prof = rad_map[ang_s:ang_e].mean(axis=0)
+            sec_rps = cv2.GaussianBlur(sec_prof.reshape(1, -1).astype(np.float32), (0, 0), 0.8).ravel().astype(np.float64)
+            s_pk_i = pk_start + int(np.argmax(sec_rps[pk_start:pk_end]))
+            s_pk = float(sec_rps[s_pk_i])
+            s_min = float(np.min(sec_rps[s_pk_i:]))
+            if (s_pk - s_min) > 100.0:
+                s_rb = _interp_crossing_1d(rs, sec_rps, s_min + 0.50 * (s_pk - s_min), s_pk_i, len(rs) - 1)
+                s_rpk = float(rs[0]) + 0.5 * _subpixel_peak_1d(sec_rps, s_pk_i)
+                sec_rbs.append(max(0.0, float(s_rb - s_rpk)))
+        rb_pk_px = float(np.median(sec_rbs)) if len(sec_rbs) >= 5 else rb_pk_global
         c0_px = 15.19e-9 / max(pixel_size_m, 1e-12)
         dr_px = 2.45 * math.sqrt(max(rb_pk_px * rb_pk_px - c0_px * c0_px, 0.04))
         r_top_px = max(1.0, r_base_px - dr_px)
@@ -1773,6 +1863,7 @@ def detect_asic_track_defect(
         bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((close_h, 7), np.uint8))
 
         n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(bw)
+        gap_runs_y = _true_runs_1d(gap_rows)
         min_a = 16 if (pixel_m > 4e-8) else 36
         min_side = 4 if (pixel_m > 4e-8) else 6
         for lbl in range(1, n_lbl):
@@ -1789,21 +1880,46 @@ def detect_asic_track_defect(
             mean_ex = float(np.mean(excess[comp]))
             if max_ex < 0.28 or mean_ex < 0.14:
                 continue
-            # Reject 3D surface dust with sustained dark underside ETD shadow (p25/mean over core strip, not noisy p5)
-            sh_y0, sh_y1 = min(h - 1, y + by), min(h, y + by + max(6, int(0.35 * by)))
-            cx0, cx1 = x + max(0, bx // 5), x + max(1, (4 * bx) // 5)
-            if sh_y1 > sh_y0 and cx1 > cx0:
-                below_res = f_blur[sh_y0:sh_y1, cx0:cx1] - row_med[sh_y0:sh_y1, None]
-                if float(np.percentile(below_res, 25)) < -0.22 and float(np.mean(below_res)) < -0.14:
-                    continue
+            best_gy: tuple[int, int] | None = None
+            best_ov = 0
+            for gy0, gy1 in gap_runs_y:
+                ov = min(gy1, y + by) - max(gy0, y)
+                if ov > best_ov:
+                    best_ov = ov
+                    best_gy = (gy0, gy1)
+            spans_gap = best_gy is not None and best_ov >= 0.60 * max(1, best_gy[1] - best_gy[0]) and max_ex >= 0.38
+            # Reject 3D surface dust during coarse strip scans; exempt zoomed/confirmed gap-bridging shorts
+            if pixel_m >= 4.0e-8 and not spans_gap:
+                sh_y0, sh_y1 = min(h - 1, y + by), min(h, y + by + max(6, int(0.35 * by)))
+                cx0, cx1 = x + max(0, bx // 5), x + max(1, (4 * bx) // 5)
+                if sh_y1 > sh_y0 and cx1 > cx0:
+                    below_res = f_blur[sh_y0:sh_y1, cx0:cx1] - row_med[sh_y0:sh_y1, None]
+                    if float(np.percentile(below_res, 25)) < -0.22 and float(np.mean(below_res)) < -0.14:
+                        continue
             score = float(np.sum(w_sub))
             if score > best_score:
                 yy_l, xx_l = np.mgrid[y : y + by, x : x + bx]
                 w_sum = max(score, 1e-6)
+                cx_sym = float(np.sum(xx_l * w_sub) / w_sum)
+                cy_sym = float(np.sum(yy_l * w_sub) / w_sum)
+                wy0 = max(iy0, int(y) - 6)
+                wy1 = min(iy1, int(y + by) + 12)
+                wx0 = max(ix0, int(x) - 4)
+                wx1 = min(ix1, int(x + bx) + 4)
+                if wy1 > wy0 and wx1 > wx0:
+                    abs_sub = np.abs(f_blur[wy0:wy1, wx0:wx1] - row_med[wy0:wy1, None])
+                    am_sub = abs_sub >= 0.28 * max(float(np.max(abs_sub)), 1e-6)
+                    if np.any(am_sub):
+                        w_abs = abs_sub * am_sub.astype(np.float32)
+                        s_abs = max(float(np.sum(w_abs)), 1e-6)
+                        ya_l, xa_l = np.mgrid[wy0:wy1, wx0:wx1]
+                        cx_sym = float(np.sum(xa_l * w_abs) / s_abs)
+                        cy_sym = float(np.sum(ya_l * w_abs) / s_abs)
+                cy_final = 0.5 * cy_sym + 0.5 * (0.5 * (best_gy[0] + best_gy[1])) if best_gy is not None else cy_sym
                 best_score = score
                 best = {
-                    "cx": float(np.sum(xx_l * w_sub) / w_sum),
-                    "cy": float(np.sum(yy_l * w_sub) / w_sum),
+                    "cx": cx_sym,
+                    "cy": cy_final,
                     "bbox": (int(x), int(y), int(x + bx), int(y + by)),
                     "area": float(area),
                 }

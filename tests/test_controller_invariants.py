@@ -12,7 +12,11 @@ from sem_agent.config import AgentConfig
 from sem_agent.env_wrapper import SEMEnvWrapper
 from sem_agent.perception.defect_detectors import (
     DefectDetection,
+    _subpixel_edge_pos,
+    detect_asic_track_defect,
+    detect_particles,
     locate_asic_layer_band_with_margin,
+    measure_pillar_cone_angle_rad,
     rank_pads_by_template_residual,
 )
 from sem_agent.sim.local_sem import LocalSEMSession, build_benchmark_suite
@@ -271,3 +275,102 @@ def test_fast_focus_stig_fine_polish_refines_interior_peak(monkeypatch) -> None:
     f_saved = float(next(iter(env.optical_cal["focus_by_mode"].values())))
     assert abs(f_saved - (f0 + 1.0e-6)) <= 0.8e-6
     assert len(focus_probes_at_fine) >= 6
+
+
+def test_large_sphere_unclipped_remap_deconvolution() -> None:
+    """Large-sphere outer-limb deconvolution must recover radius cleanly without rim saturation."""
+    h, w = 768, 1024
+    pixel_m = 5.0e-8
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    r = np.hypot(xx - 512.0, yy - 384.0)
+    r_true = 80.0
+    sigma = 1.2
+    core = 18000.0 + 14000.0 * (1.0 / (1.0 + np.exp((r - r_true) / 1.1)))
+    rim = 24000.0 * np.exp(-0.5 * ((r - (r_true - 2.2)) / sigma) ** 2)
+    img_f = cv2.GaussianBlur(np.clip(core + rim, 0.0, 62000.0).astype(np.float32), (3, 3), 0.7)
+    img_u16 = np.round(img_f).astype(np.uint16)
+
+    det = detect_particles(img_u16, pixel_m, min_diam_m=1.5e-6)
+    assert det.found is True
+    assert float(det.diagnostics.get("sat_hi_frac", 1.0)) == 0.0
+    assert int(det.diagnostics.get("unclipped_rays", 0)) >= 60
+    assert abs((det.equiv_diameter_m / pixel_m) - (2.0 * r_true)) <= 1.5
+
+
+def test_subpixel_edge_pos_signed_ignores_adjacent_opposite_trench() -> None:
+    """Directional gradient sign must lock onto the true step edge and ignore a stronger opposite-sign trench."""
+    x = np.arange(400, dtype=np.float64)
+    # Stronger negative drop at x=194 (-0.80 step) followed by true positive rising edge at x=200 (+0.35 step)
+    neg_drop = 0.80 / (1.0 + np.exp(-(x - 194.0) / 1.0))
+    pos_step = 0.35 / (1.0 + np.exp(-(x - 200.0) / 1.0))
+    prof = 1.0 - neg_drop + pos_step
+
+    pos_signed = _subpixel_edge_pos(prof, 198.0, 12, expected_sign=1.0)
+    pos_abs = _subpixel_edge_pos(prof, 198.0, 12, expected_sign=0.0)
+    assert pos_abs is not None and abs(pos_abs - 194.0) <= 0.6
+    assert pos_signed is not None and abs(pos_signed - 200.0) <= 0.6
+
+
+def test_m3_short_zoomed_bridge_exempt_and_symmetric_cy() -> None:
+    """Zoomed M3 ETD bridge (bright top + dark lower face + below-bridge shadow) must not reject or skew cy."""
+    h, w = 768, 1024
+    pixel_m = 2.7e-8
+    img = np.full((h, w), 0.30, dtype=np.float32)
+    pitch = 36
+    for y0 in range(72, 680, pitch):
+        img[y0 : y0 + 20, 120:904] = 0.72
+        img[y0 + 20 : y0 + pitch, 120:904] = 0.16
+    y_gap_0, y_gap_1 = 360 + 20, 360 + pitch
+    y_mid = (y_gap_0 + y_gap_1) // 2
+    # Realistic ETD bridge contrast inside the gap + modest dark shadow just below it on the wire
+    img[y_gap_0:y_mid, 496:528] = 0.80
+    img[y_mid:y_gap_1, 496:528] = 0.56
+    img[y_gap_1 : y_gap_1 + 6, 496:528] = 0.44
+    img_blur = cv2.GaussianBlur(img, (5, 5), 1.0)
+    rng = np.random.default_rng(7)
+    noisy = np.clip(img_blur + rng.normal(0.0, 0.01, size=(h, w)).astype(np.float32), 0.0, 1.0)
+    img_u16 = np.round(noisy * 65535.0).astype(np.uint16)
+
+    det_zoom = detect_asic_track_defect(img_u16, pixel_m, mode="m3_short")
+    assert det_zoom.found is True
+    assert abs(det_zoom.v_px - (0.5 * (y_gap_0 + y_gap_1))) <= 1.5
+
+    # Coarse strip pixel_m (>= 4e-8) with a gap-spanning bright bridge + below shadow must also be exempt
+    det_strip = detect_asic_track_defect(img_u16, 5.5e-8, mode="m3_short")
+    assert det_strip.found is True
+
+
+def test_cone_angle_median_affine_fold_debris_immune() -> None:
+    """Median 2D affine lattice folding must ignore bright debris corrupting outlier pillars."""
+    h, w = 768, 1024
+    pixel_m = 6.2e-9
+    pitch = 72.0
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img_f = np.full((h, w), 12000.0, dtype=np.float32)
+    centers: list[tuple[float, float]] = []
+    for ky in range(1, 10):
+        for kx in range(1, 14):
+            cx = kx * pitch + 20.0
+            cy = ky * pitch + 18.0
+            if 50.0 < cx < w - 50.0 and 50.0 < cy < h - 50.0:
+                centers.append((cx, cy))
+                r = np.hypot(xx - cx, yy - cy)
+                core = 16000.0 * (1.0 / (1.0 + np.exp(np.clip((r - 13.0) / 1.2, -50.0, 50.0))))
+                ring = 28000.0 * np.exp(-0.5 * ((r - 17.5) / 2.6) ** 2)
+                img_f = np.maximum(img_f, 12000.0 + core + ring)
+
+    clean_u16 = np.round(np.clip(cv2.GaussianBlur(img_f, (3, 3), 0.7), 0.0, 62000.0)).astype(np.uint16)
+    debris_f = img_f.copy()
+    for dcx, dcy in (centers[3], centers[len(centers) // 2]):
+        r_d = np.hypot(xx - (dcx + 6.0), yy - (dcy - 4.0))
+        debris_f = np.where(r_d <= 18.0, 58000.0, debris_f)
+    debris_u16 = np.round(np.clip(cv2.GaussianBlur(debris_f, (3, 3), 0.7), 0.0, 62000.0)).astype(np.uint16)
+
+    det_clean = measure_pillar_cone_angle_rad(clean_u16, pixel_m, pillar_height_m=0.6e-6)
+    det_debris = measure_pillar_cone_angle_rad(debris_u16, pixel_m, pillar_height_m=0.6e-6)
+    assert det_clean.found is True and det_debris.found is True
+    assert int(det_clean.diagnostics.get("folds", 0)) >= 20
+    assert int(det_debris.diagnostics.get("folds", 0)) >= 20
+    alpha_clean = float(det_clean.diagnostics["cone_angle_rad"])
+    alpha_debris = float(det_debris.diagnostics["cone_angle_rad"])
+    assert abs(alpha_clean - alpha_debris) <= 0.004

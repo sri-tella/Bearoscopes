@@ -459,7 +459,7 @@ class MicroscopeAligner:
                     ahi = float(np.clip(a0 + span_ap, ab[0], ab[1])) if ab else (a0 + span_ap)
                     updates_lo[ak] = alo
                     updates_hi[ak] = ahi
-                    b_map[ak] = (alo, a0, ahi, ab[0] if ab else None, False, None)
+                    b_map[ak] = (alo, a0, ahi, ab[0] if ab else None, False, (a0 - 2.2 * span_ap, a0 + 2.2 * span_ap))
                 if need_sc:
                     sk = f"sc{axis}"
                     sb = env.control_bounds(sk)
@@ -468,7 +468,7 @@ class MicroscopeAligner:
                     chi = float(np.clip(c0 + span_sc, sb[0], sb[1])) if sb else (c0 + span_sc)
                     updates_lo[sk] = clo
                     updates_hi[sk] = chi
-                    b_map[sk] = (clo, c0, chi, sb[0] if sb else None, False, None)
+                    b_map[sk] = (clo, c0, chi, sb[0] if sb else None, False, (c0 - 2.2 * span_sc, c0 + 2.2 * span_sc))
                 if axis == "Y":
                     for xk in ("gtX", "apX", "scX"):
                         if xk in updates_lo or need_gt or need_ap or need_sc:
@@ -490,16 +490,16 @@ class MicroscopeAligner:
                             maximize=True, bounds=env.control_bounds(f"gt{axis}"), extrap_lim=elim,
                         )
                 if need_ap and f"ap{axis}" in b_map:
-                    alo, a0, ahi, _, _, _ = b_map[f"ap{axis}"]
+                    alo, a0, ahi, _, _, elim = b_map[f"ap{axis}"]
                     sol[f"ap{axis}"] = self._solve_3pt_opt(
                         alo, ap_fn(ro_lo), a0, s0_ap, ahi, ap_fn(ro_hi),
-                        maximize=False, bounds=env.control_bounds(f"ap{axis}"),
+                        maximize=False, bounds=env.control_bounds(f"ap{axis}"), extrap_lim=elim,
                     )
                 if need_sc and f"sc{axis}" in b_map:
-                    clo, c0, chi, _, _, _ = b_map[f"sc{axis}"]
+                    clo, c0, chi, _, _, elim = b_map[f"sc{axis}"]
                     sol[f"sc{axis}"] = self._solve_3pt_opt(
                         clo, sc_fn(ro_lo), c0, s0_sc, chi, sc_fn(ro_hi),
-                        maximize=False, bounds=env.control_bounds(f"sc{axis}"),
+                        maximize=False, bounds=env.control_bounds(f"sc{axis}"), extrap_lim=elim,
                     )
                 return sol
 
@@ -604,10 +604,19 @@ class MicroscopeAligner:
             _parse_px_metric(str(panel_final.get("scMeta", ""))),
         )
 
-    def auto_brightness_contrast(self, env: SEMEnvWrapper, max_iters: int = 2) -> np.ndarray:
+    def auto_brightness_contrast(
+        self,
+        env: SEMEnvWrapper,
+        max_iters: int = 2,
+        init_img: np.ndarray | None = None,
+        verify: bool = True,
+    ) -> np.ndarray:
         """Phase 2: Histogram-locked proportional brightness & contrast calibration."""
-        img, _ = env.acquire_fast(res="512x384", dwell=4e-7)
-        for _ in range(max_iters):
+        if init_img is not None:
+            img = init_img
+        else:
+            img, _ = env.acquire_fast(res="512x384", dwell=4e-7)
+        for it_bc in range(max_iters):
             br = float(env._last_controls.get("brightness", 0.0))
             ct = float(env._last_controls.get("contrast", 50.0))
             p1, p50, p99 = np.percentile(img, (1.0, 50.0, 99.0))
@@ -625,18 +634,22 @@ class MicroscopeAligner:
             scale = np.clip(target_span / span, 0.45, 2.2)
             new_ct = float(np.clip(ct * scale, 10.0, 95.0))
             new_br = float(np.clip(br + d_br, -50.0, 50.0))
+            if (not verify) and it_bc == max_iters - 1:
+                if not env.budget_exhausted():
+                    env.set(brightness=new_br, contrast=new_ct)
+                break
             img, _ = env.acquire_fast(res="512x384", dwell=4e-7, brightness=new_br, contrast=new_ct)
         return img
 
-    def blank_region_escape(self, env: SEMEnvWrapper) -> int:
-        """Zoom out and step in a compact spiral if the FOV is empty noise."""
+    def blank_region_escape_with_frame(self, env: SEMEnvWrapper) -> tuple[int, np.ndarray]:
+        """Zoom out and step in a compact spiral if the FOV is empty noise, returning (escapes, last_img)."""
         escapes = 0
         img, ro = env.acquire_fast(res="512x384", dwell=4e-7)
         if _image_edge_activity(img) >= 0.08:
-            return 0
+            return 0, img
         img, ro = env.acquire_fast(res="512x384", dwell=4e-7, mag=120)
         if _image_edge_activity(img) >= 0.08:
-            return 1
+            return 1, img
 
         hfw = float(ro.get("hfw", 0.0006))
         step = 0.65 * hfw
@@ -648,6 +661,11 @@ class MicroscopeAligner:
             img, _ = env.acquire_fast(res="512x384", dwell=4e-7, stageX=ix * step, stageY=iy * step)
             if _image_edge_activity(img) >= 0.08:
                 break
+        return escapes, img
+
+    def blank_region_escape(self, env: SEMEnvWrapper) -> int:
+        """Zoom out and step in a compact spiral if the FOV is empty noise."""
+        escapes, _ = self.blank_region_escape_with_frame(env)
         return escapes
 
     def _measure_sharpness_at(
@@ -1095,6 +1113,7 @@ class MicroscopeAligner:
             expand: bool = True,
             max_expand: int = 1,
             hyst: float = 1.0,
+            apply_final: bool = True,
         ) -> tuple[float, float]:
             lo_b, hi_b = _bounds(key) if key != "focus" else (max(0.0015, wd - 1e-3), min(0.04, wd + 1e-3))
             vals = sorted({float(np.clip(center_v + dv, lo_b, hi_b)) for dv in (-step_v, 0.0, step_v)})
@@ -1145,7 +1164,7 @@ class MicroscopeAligner:
             if (not used_quad) and hyst > 1.0 and s_cur > 0.0 and bs_loc <= hyst * s_cur:
                 bv, bs_loc = cur_v, s_cur
             tol = 1e-12 if key == "focus" else 1e-9
-            if abs(float(env._last_controls.get(key, bv)) - bv) > tol and not env.budget_exhausted():
+            if apply_final and abs(float(env._last_controls.get(key, bv)) - bv) > tol and not env.budget_exhausted():
                 env.set(**{key: bv})
             return bv, bs_loc
 
@@ -1155,6 +1174,7 @@ class MicroscopeAligner:
             sw_dwell: float,
             mag_v: float | None = None,
             extra_set: dict[str, Any] | None = None,
+            apply_final: bool = True,
         ) -> tuple[float, float]:
             lo_b, hi_b = _bounds(key) if key != "focus" else (max(0.0015, wd - 1e-3), min(0.04, wd + 1e-3))
             vals = sorted({float(np.clip(v, lo_b, hi_b)) for v in grid_vals})
@@ -1184,7 +1204,7 @@ class MicroscopeAligner:
                 if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
                     bv = float(xp)
             tol = 1e-12 if key == "focus" else 1e-9
-            if abs(float(env._last_controls.get(key, bv)) - bv) > tol and not env.budget_exhausted():
+            if apply_final and abs(float(env._last_controls.get(key, bv)) - bv) > tol and not env.budget_exhausted():
                 env.set(**{key: bv})
             return bv, bs_loc
 
@@ -1225,22 +1245,36 @@ class MicroscopeAligner:
                 ctx_sx = dict(init_ctx)
                 if has_sy:
                     ctx_sx["stigY"] = 0.0
-                sx1, bs = _grid_1d("stigX", coarse_stig_grid, coarse_dwell, mag_v=coarse_mag, extra_set=ctx_sx)
+                sx1, bs = _grid_1d(
+                    "stigX",
+                    coarse_stig_grid,
+                    coarse_dwell,
+                    mag_v=coarse_mag,
+                    extra_set=ctx_sx,
+                    apply_final=not (has_sy or has_fx),
+                )
             if has_sy and not env.budget_exhausted():
-                if has_sx:
-                    sy1, bs = _grid_1d("stigY", coarse_stig_grid, coarse_dwell)
-                else:
-                    sy1, bs = _grid_1d("stigY", coarse_stig_grid, coarse_dwell, mag_v=coarse_mag, extra_set=init_ctx)
+                ctx_sy = dict(init_ctx) if not has_sx else {"stigX": sx1}
+                sy1, bs = _grid_1d(
+                    "stigY",
+                    coarse_stig_grid,
+                    coarse_dwell,
+                    mag_v=(None if has_sx else coarse_mag),
+                    extra_set=ctx_sy,
+                    apply_final=not has_fx,
+                )
             if has_fx and not env.budget_exhausted():
-                f1, bs = _bracket_3pt("focus", f0, 2.5e-5, coarse_dwell, expand=True, max_expand=2)
+                fx_extra = {"stigY": sy1} if has_sy else ({"stigX": sx1} if has_sx else None)
+                f1, bs = _bracket_3pt("focus", f0, 2.5e-5, coarse_dwell, extra_set=fx_extra, expand=True, max_expand=2)
             # Off-prior safety fallback if true focus was far from prior_df
             if abs(f1 - f0) > 2.2e-5 and not env.budget_exhausted():
                 if has_sx and not env.budget_exhausted():
-                    sx1, bs = _bracket_3pt("stigX", sx1, 0.35, coarse_dwell, expand=True, max_expand=1)
+                    sx1, bs = _bracket_3pt("stigX", sx1, 0.35, coarse_dwell, expand=True, max_expand=1, apply_final=not (has_sy or has_fx))
                 if has_sy and not env.budget_exhausted():
-                    sy1, bs = _bracket_3pt("stigY", sy1, 0.35, coarse_dwell, expand=True, max_expand=1)
+                    sy1, bs = _bracket_3pt("stigY", sy1, 0.35, coarse_dwell, extra_set=({"stigX": sx1} if has_sx else None), expand=True, max_expand=1, apply_final=not has_fx)
                 if has_fx and not env.budget_exhausted():
-                    f1, bs = _bracket_3pt("focus", f1, 1.5e-5, dwell, expand=True, max_expand=1)
+                    fx_extra2 = {"stigY": sy1} if has_sy else ({"stigX": sx1} if has_sx else None)
+                    f1, bs = _bracket_3pt("focus", f1, 1.5e-5, dwell, extra_set=fx_extra2, expand=True, max_expand=1)
         elif has_fx:
             init_extra: dict[str, Any] = {}
             if has_sx:
@@ -1255,10 +1289,13 @@ class MicroscopeAligner:
         if fine_mag != coarse_mag and not env.budget_exhausted():
             if refine_stig and fine_stig:
                 if has_sx and not env.budget_exhausted():
-                    sx2, bs = _bracket_3pt("stigX", sx1, 0.12, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.0)
+                    sx2, bs = _bracket_3pt("stigX", sx1, 0.12, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.0, apply_final=not (has_sy or has_fx))
                 if has_sy and not env.budget_exhausted():
-                    sy2, bs = _bracket_3pt("stigY", sy1, 0.12, dwell, mag_v=fine_mag, expand=True, max_expand=1, hyst=1.0)
-            if has_fx and not env.budget_exhausted():
+                    sy2, bs = _bracket_3pt("stigY", sy1, 0.12, dwell, mag_v=(None if has_sx else fine_mag), extra_set=({"stigX": sx2} if has_sx else None), expand=True, max_expand=1, hyst=1.0, apply_final=not has_fx)
+                if has_fx and not env.budget_exhausted():
+                    fx_fine_extra = {"stigY": sy2} if has_sy else ({"stigX": sx2} if has_sx else None)
+                    f_final, bs = _bracket_3pt("focus", f1, 6.0e-6, dwell, mag_v=(None if (has_sx or has_sy) else fine_mag), extra_set=fx_fine_extra, expand=True, max_expand=1)
+            elif has_fx and not env.budget_exhausted():
                 f_final, bs = _bracket_3pt("focus", f1, 6.0e-6, dwell, mag_v=fine_mag, expand=True, max_expand=1)
             if fine_mag >= 15000.0 and has_fx and not env.budget_exhausted():
                 f_final, bs = _bracket_3pt("focus", f_final, 2.5e-6, dwell, mag_v=fine_mag, expand=False, max_expand=0)
@@ -1273,14 +1310,13 @@ class MicroscopeAligner:
                 ctx_rec_sx = dict(rec_ctx)
                 if has_sy:
                     ctx_rec_sx["stigY"] = 0.0
-                sx2, bs = _grid_1d("stigX", coarse_stig_grid, dwell, mag_v=coarse_mag, extra_set=ctx_rec_sx)
+                sx2, bs = _grid_1d("stigX", coarse_stig_grid, dwell, mag_v=coarse_mag, extra_set=ctx_rec_sx, apply_final=not (has_sy or has_fx))
             if has_sy and not env.budget_exhausted():
-                if has_sx:
-                    sy2, bs = _grid_1d("stigY", coarse_stig_grid, dwell)
-                else:
-                    sy2, bs = _grid_1d("stigY", coarse_stig_grid, dwell, mag_v=coarse_mag, extra_set=rec_ctx)
+                ctx_rec_sy = dict(rec_ctx) if not has_sx else {"stigX": sx2}
+                sy2, bs = _grid_1d("stigY", coarse_stig_grid, dwell, mag_v=(None if has_sx else coarse_mag), extra_set=ctx_rec_sy, apply_final=not has_fx)
             if has_fx and not env.budget_exhausted():
-                f_rec, bs = _bracket_3pt("focus", f_rec, 3.0e-5, dwell, expand=True, max_expand=2)
+                fx_rec_extra = {"stigY": sy2} if has_sy else ({"stigX": sx2} if has_sx else None)
+                f_rec, bs = _bracket_3pt("focus", f_rec, 3.0e-5, dwell, extra_set=fx_rec_extra, expand=True, max_expand=2, apply_final=False)
             if has_fx and not env.budget_exhausted():
                 f_final, bs = _bracket_3pt("focus", f_rec, 1.0e-5, dwell, mag_v=fine_mag, expand=True, max_expand=1)
 
@@ -1366,15 +1402,22 @@ class MicroscopeAligner:
         if float(env._last_controls.get("mag", 0.0)) != overview_mag:
             env.set(mag=overview_mag)
 
-        # Phase 2: Blank region escape + Auto-BC at 512x384 (no redundant resolution flips)
-        blank_escapes = self.blank_region_escape(env)
+        # Phase 2: Blank region escape + Auto-BC at 512x384 (reuse frame when no escape was needed)
+        blank_escapes, img_esc = self.blank_region_escape_with_frame(env)
         if blank_escapes > 0:
             env.set(mag=overview_mag)
-        img_bc = self.auto_brightness_contrast(env, max_iters=2)
+            img_esc = None
+        fast_bc_task = is_cone or is_track_defect or is_metalens_patch or is_large_particle or is_pad_crack or is_gap_particle
+        img_bc = self.auto_brightness_contrast(
+            env,
+            max_iters=(1 if fast_bc_task else 2),
+            init_img=img_esc,
+            verify=(not fast_bc_task),
+        )
         init_sharpness = compute_sharpness(img_bc)
         self._use_nlag1 = False
 
-        if is_cone or is_track_defect or is_metalens_patch or is_large_particle or is_pad_crack or is_gap_particle:
+        if fast_bc_task:
             self._use_nlag1 = is_cone
             ctrl_cone = env._last_controls
             return AlignmentReport(

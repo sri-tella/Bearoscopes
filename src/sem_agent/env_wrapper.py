@@ -467,6 +467,24 @@ class SEMEnvWrapper:
         t0 = time.monotonic()
         pre_attempts = self.telemetry.server_attempts_used
         res: dict[str, Any] | None = None
+        def _confirm_not_submitted() -> tuple[bool, dict[str, Any]]:
+            """Return (confirmed_unsubmitted, reconciled_reply)."""
+            if not hasattr(self.session, "state"):
+                return True, {}
+            for _s_try in range(2):
+                try:
+                    st = self.state()
+                    run_st = st.get("run") or {}
+                    used_now = int(run_st.get("attempts_used", pre_attempts) or 0)
+                    if used_now > pre_attempts:
+                        return False, {"status": "reconciled_after_timeout", "run": run_st}
+                    if used_now == pre_attempts:
+                        return True, {}
+                except Exception:
+                    if _s_try == 0:
+                        time.sleep(1.0)
+            return False, {}
+
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
@@ -475,32 +493,23 @@ class SEMEnvWrapper:
             except TwinError as exc:
                 last_exc = exc
                 if attempt < 2 and (exc.status in (500, 502, 503, 504) or (exc.status == 429 and exc.retry_after is not None)):
-                    # Check whether server already counted the attempt before retrying
-                    if hasattr(self.session, "state"):
-                        try:
-                            st = self.state()
-                            run_st = st.get("run") or {}
-                            if int(run_st.get("attempts_used", pre_attempts) or 0) > pre_attempts:
-                                res = {"status": "reconciled_after_error", "run": run_st}
-                                break
-                        except Exception:
-                            pass
+                    unsub, rec = _confirm_not_submitted()
+                    if rec:
+                        res = rec
+                        break
+                    if not unsub:
+                        raise
                     delay = max(min(float(exc.retry_after or (1.5 * (attempt + 1))), 15.0), 0.25)
                     time.sleep(delay)
                     continue
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
-                if hasattr(self.session, "state"):
-                    try:
-                        st = self.state()
-                        run_st = st.get("run") or {}
-                        if int(run_st.get("attempts_used", pre_attempts) or 0) > pre_attempts:
-                            res = {"status": "reconciled_after_timeout", "run": run_st}
-                            break
-                    except Exception:
-                        pass
-                if attempt < 2:
+                unsub, rec = _confirm_not_submitted()
+                if rec:
+                    res = rec
+                    break
+                if attempt < 2 and unsub:
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 raise
