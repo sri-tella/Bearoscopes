@@ -374,3 +374,24 @@ def test_cone_angle_median_affine_fold_debris_immune() -> None:
     alpha_clean = float(det_clean.diagnostics["cone_angle_rad"])
     alpha_debris = float(det_debris.diagnostics["cone_angle_rad"])
     assert abs(alpha_clean - alpha_debris) <= 0.004
+
+
+def test_low_mag_compact_sphere_beats_textured_pad() -> None:
+    """At 140x wafer scan, a compact bright sphere must outscore a larger dim textured pad."""
+    h, w = 768, 1024
+    pixel_m = 8.65e-7
+    rng = np.random.default_rng(19)
+    img_f = rng.normal(22000.0, 2600.0, size=(h, w)).astype(np.float32)
+    # Large textured dim calibration pad (60x60) at bottom-left
+    pad_tex = rng.normal(12000.0, 5000.0, size=(60, 60)).astype(np.float32)
+    img_f[640:700, 140:200] += pad_tex
+    # Compact bright sphere (6 px diameter) near center
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    r_sph = np.hypot(xx - 464.0, yy - 395.0)
+    img_f += 38000.0 * np.exp(-0.5 * (r_sph / 2.2) ** 2)
+    img_u16 = np.round(np.clip(img_f, 0.0, 65535.0)).astype(np.uint16)
+
+    det = detect_particles(img_u16, pixel_m, min_diam_m=2.5e-6)
+    assert det.found is True
+    assert det.diagnostics.get("mode") == "low_mag_compact_sphere"
+    assert abs(det.u_px - 464.0) <= 2.0 and abs(det.v_px - 395.0) <= 2.0

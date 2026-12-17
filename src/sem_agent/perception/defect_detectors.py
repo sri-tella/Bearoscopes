@@ -354,6 +354,69 @@ def detect_particles(img_u16: np.ndarray, pixel_m: float, min_diam_m: float = 0.
                 diagnostics=best_lg,
             )
 
+    if min_diam_m >= 2.0e-6 and pixel_m >= 4.0e-7:
+        f_raw = raw_u8.astype(np.float32)
+        sm3 = cv2.GaussianBlur(f_raw, (5, 5), 1.0)
+        bg_wide = cv2.GaussianBlur(f_raw, (61, 61), 15.0)
+        diff_lm = np.clip(sm3 - bg_wide, 0.0, 255.0)
+        med_d = float(np.median(diff_lm))
+        mad_d = max(float(np.median(np.abs(diff_lm - med_d))) * 1.4826, 2.0)
+        thr_lm = max(med_d + 6.0 * mad_d, 40.0)
+        bw_lm = cv2.morphologyEx((diff_lm >= thr_lm).astype(np.uint8) * 255, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        n_lm, lbl_lm, st_lm, ct_lm = cv2.connectedComponentsWithStats(bw_lm)
+        best_lm: dict[str, Any] | None = None
+        best_lm_sc = -1.0
+        for lbl_k in range(1, n_lm):
+            xk, yk, bxk, byk, areak = [int(v) for v in st_lm[lbl_k]]
+            if areak < 6 or areak > 900:
+                continue
+            if xk <= 8 or yk <= 8 or xk + bxk >= w - 8 or yk + byk >= h - 8:
+                continue
+            asp_k = min(bxk, byk) / max(bxk, byk, 1)
+            fill_k = float(areak) / max(float(bxk * byk), 1.0)
+            if asp_k < 0.50 or fill_k < 0.45:
+                continue
+            comp_k = lbl_lm == lbl_k
+            pk_k = float(np.max(diff_lm[comp_k]))
+            mn_k = float(np.mean(diff_lm[comp_k]))
+            if pk_k < 60.0 or mn_k < 35.0:
+                continue
+            sc_k = (pk_k ** 1.5) * mn_k * min(math.sqrt(float(areak)), 6.0) * asp_k * fill_k / 1e4
+            if sc_k > best_lm_sc:
+                best_lm_sc = sc_k
+                best_lm = {
+                    "cx": float(ct_lm[lbl_k][0]),
+                    "cy": float(ct_lm[lbl_k][1]),
+                    "bbox": (xk, yk, xk + bxk, yk + byk),
+                    "area": float(areak),
+                    "score": float(sc_k),
+                    "pk": pk_k,
+                    "mn": mn_k,
+                    "aspect": asp_k,
+                }
+        if best_lm is not None:
+            vis_lm = cv2.cvtColor(raw_u8, cv2.COLOR_GRAY2RGB)
+            bx0, by0, bx1, by1 = best_lm["bbox"]
+            cv2.rectangle(vis_lm, (bx0, by0), (bx1, by1), (0, 255, 0), 2)
+            cv2.drawMarker(vis_lm, (int(round(best_lm["cx"])), int(round(best_lm["cy"]))), (255, 0, 0), cv2.MARKER_CROSS, 16, 2)
+            return DefectDetection(
+                found=True,
+                u_px=best_lm["cx"],
+                v_px=best_lm["cy"],
+                bbox=best_lm["bbox"],
+                confidence=min(0.95, max(0.55, best_lm["pk"] / 200.0)),
+                equiv_diameter_m=2.0 * math.sqrt(best_lm["area"] / math.pi) * pixel_m,
+                area_m2=best_lm["area"] * pixel_m * pixel_m,
+                annotated_rgb=vis_lm,
+                diagnostics={
+                    "mode": "low_mag_compact_sphere",
+                    "score": best_lm["score"],
+                    "pk": best_lm["pk"],
+                    "mn": best_lm["mn"],
+                    "aspect": best_lm["aspect"],
+                },
+            )
+
     bg_suppressed, used_shift = _suppress_periodic_background_with_shift(img_u16)
     lo, hi = np.percentile(bg_suppressed, (0.5, 99.5))
     u8 = np.clip((bg_suppressed - float(lo)) * 255.0 / max(float(hi - lo), 1.0), 0, 255).astype(np.uint8)

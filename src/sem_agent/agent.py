@@ -766,44 +766,19 @@ class UniversalSEMAgent:
                             else (0.30 * 1024.0 * float(ro_c["pixel"]) * float(ro_c["mag"])) / max(det_c.equiv_diameter_m, 4e-6),
                         ),
                     )
-                    cx_stage, cy_stage = _cand_xy_m(ro_c, det_c.u_px, det_c.v_px)
                     hq_dwell = 8e-7 if patch_mode == "etched" else 1.2e-6
-                    if patch_mode == "unetched":
-                        border_dir = -1.0 if cx_stage > disk_x else 1.0
-                        border_x = cx_stage + border_dir * (0.55 * max(det_c.equiv_diameter_m, 16e-6) + 12e-6)
-                        if not env.budget_exhausted():
-                            env.set(stageX=border_x, stageY=cy_stage, mag=4000.0)
-                            self.aligner.fast_focus_stig_from_prior(
-                                env,
-                                coarse_mag=4000.0,
-                                fine_mag=4000.0,
-                                dwell=8e-7,
-                                prior_df=-8.5e-5,
-                                metric="fft_geo4",
-                                refine_stig=True,
-                                fine_stig=False,
-                                reuse_stig=True,
-                            )
-                        im_1, ro_1 = env.acquire_hq(
-                            res="1024x768",
-                            dwell=hq_dwell,
-                            stageX=cx_stage,
-                            stageY=cy_stage,
-                            mag=hq_mag,
+                    center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=hq_mag, res="1024x768", dwell=hq_dwell)
+                    if not env.budget_exhausted():
+                        wd_cur = float((ro_c.get("stage") or {}).get("wd", 0.01))
+                        self.aligner.coarse_focus_around_wd(
+                            env,
+                            offsets=(-2.5e-5, 0.0, 2.5e-5),
+                            dwell=(6e-7 if patch_mode == "etched" else 8e-7),
+                            metric="fft_tot",
+                            center_focus=wd_cur - 8.5e-5,
+                            expand_steps=0,
                         )
-                    else:
-                        center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=hq_mag, res="1024x768", dwell=hq_dwell)
-                        if not env.budget_exhausted():
-                            wd_cur = float((ro_c.get("stage") or {}).get("wd", 0.01))
-                            self.aligner.coarse_focus_around_wd(
-                                env,
-                                offsets=(-3.0e-5, 0.0, 3.0e-5),
-                                dwell=6e-7,
-                                metric="fft_geo4",
-                                center_focus=wd_cur - 8.5e-5,
-                                expand_steps=0,
-                            )
-                        im_1, ro_1 = env.acquire_hq(res="1024x768", dwell=hq_dwell)
+                    im_1, ro_1 = env.acquire_hq(res="1024x768", dwell=hq_dwell)
                     det_1 = detect_metalens_patch(im_1, float(ro_1["pixel"]), mode=patch_mode)
                     obs_cand = _make_obs(det_1, im_1, ro_1, env)
                     if det_1.found and math.hypot(det_1.u_px - 512.0, det_1.v_px - 384.0) > 12.0 and not env.budget_exhausted():
@@ -1455,7 +1430,11 @@ class UniversalSEMAgent:
                     dx_m, dy_m = pixel_to_stage_delta(det_t.u_px - 512.0, det_t.v_px - 384.0, float(ro_t["pixel"]))
                     sx_c = float(st_t.get("x", 0.0)) + dx_m
                     sy_c = float(st_t.get("y", 0.0)) + dy_m
-                    rank_t = float(det_t.confidence) * (0.5 + 0.5 * float(det_t.diagnostics.get("aspect", 0.5)))
+                    rank_t = (
+                        float(det_t.diagnostics["score"])
+                        if "score" in det_t.diagnostics
+                        else float(det_t.confidence) * (0.5 + 0.5 * float(det_t.diagnostics.get("aspect", 0.5)))
+                    )
                     raw_lp_cands.append((rank_t, sx_c, sy_c, det_t, ro_t))
 
             used_lp_dino_fb = False
