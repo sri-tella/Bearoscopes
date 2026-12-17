@@ -158,9 +158,14 @@ def _detect_large_sphere_otsu(
         bw_lg = (target_diff >= t_raw).astype(np.uint8) * 255
         min_area, min_contrast, min_circ = 150, 35.0, 0.60
     else:
-        min_area, min_contrast, min_circ = 400, 22.0, 0.45
+        min_area, min_contrast, min_circ = 400, 22.0, 0.25
     bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
     bw_lg = cv2.morphologyEx(bw_lg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    if not mid_mag:
+        cnts_f, _ = cv2.findContours(bw_lg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        bw_filled = np.zeros_like(bw_lg)
+        cv2.drawContours(bw_filled, cnts_f, -1, 255, cv2.FILLED)
+        bw_lg = bw_filled
     n_lg, lbl_lg, st_lg, ct_lg = cv2.connectedComponentsWithStats(bw_lg)
 
     best: dict[str, Any] | None = None
@@ -1488,7 +1493,7 @@ def detect_asic_track_defect(
             return DefectDetection(False, w / 2.0, h / 2.0, (0, 0, w, h), 0.1, annotated_rgb=vis)
 
         # Per-wire 1D core-averaged vertical drop profile (~7x BSE shot-noise suppression)
-        ky = max(7, min(21, int(round(0.35e-6 / max(pixel_m, 1e-9))) | 1))
+        ky = max(9, min(21, int(round(0.45e-6 / max(pixel_m, 1e-9))) | 1))
         wire_drops: list[np.ndarray] = []
         for r0, r1 in wires:
             trim = max(1, int(round(0.15 * (r1 - r0))))
@@ -1502,7 +1507,7 @@ def detect_asic_track_defect(
         med_d = float(np.median(d_mat))
         mad_d = float(np.median(np.abs(d_mat - med_d))) * 1.4826
         sig = max(mad_d, 0.012)
-        thr_abs = max(0.15, med_d + 4.8 * sig)
+        thr_abs = max(0.13, med_d + 4.2 * sig)
 
         for wi, (r0, r1) in enumerate(wires):
             sm = d_mat[wi]
@@ -1513,7 +1518,7 @@ def detect_asic_track_defect(
                 pk_rel = y0_r + int(np.argmax(sm[y0_r:y1_r]))
                 pk = float(sm[pk_rel])
                 z = (pk - med_d) / sig
-                if z < 5.2 or pk < 0.17:
+                if z < 4.4 or pk < 0.14:
                     continue
                 # Reject multi-wire surface scratches via neighboring wire drops in same row band
                 nb_w0, nb_w1 = max(0, y0_r - 8), min(d_mat.shape[1], y1_r + 8)
@@ -1521,7 +1526,7 @@ def detect_asic_track_defect(
                 for dwi in (-2, -1, 1, 2):
                     nj = wi + dwi
                     if 0 <= nj < len(wires):
-                        if float(np.max(d_mat[nj, nb_w0:nb_w1])) > max(0.11, 0.52 * pk):
+                        if float(np.max(d_mat[nj, nb_w0:nb_w1])) > max(0.12, 0.55 * pk):
                             nb_hits += 1
                 if nb_hits >= 1:
                     continue
