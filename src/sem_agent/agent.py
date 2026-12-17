@@ -992,7 +992,7 @@ class UniversalSEMAgent:
                         dwell=1.0e-6,
                         metric="fft_tot",
                         center_focus=f_m4_center,
-                        expand_steps=2,
+                        expand_steps=1,
                     )
                 env.set(mag=strip_mag)
             else:

@@ -395,3 +395,48 @@ def test_low_mag_compact_sphere_beats_textured_pad() -> None:
     assert det.found is True
     assert det.diagnostics.get("mode") == "low_mag_compact_sphere"
     assert abs(det.u_px - 464.0) <= 2.0 and abs(det.v_px - 395.0) <= 2.0
+
+
+def test_fast_focus_stig_off_prior_resets_to_f0_and_recovers(monkeypatch) -> None:
+    """Off-prior fallback must reset focus back to f0 (circle of least confusion) when re-bracketing stig."""
+    sess = LocalSEMSession(specimen="asic", seed=17)
+    env = SEMEnvWrapper(sess, budget_actions=150)
+    aligner = MicroscopeAligner()
+    wd = float((env._last_readouts.get("stage") or {}).get("wd", 0.01))
+    prior_df = -8.5e-5
+    f0 = wd + prior_df
+    focus_at_offprior_stig: list[float] = []
+    seen_f1_sweep = False
+
+    def _fake_measure(env_arg, metric="comp", dwell=1e-6, **set_kw):
+        nonlocal seen_f1_sweep
+        if set_kw:
+            env_arg.set(**{k: v for k, v in set_kw.items() if k != "dwell"})
+        cur_f = float(env_arg._last_controls.get("focus", f0))
+        cur_sx = float(env_arg._last_controls.get("stigX", 0.0))
+        cur_sy = float(env_arg._last_controls.get("stigY", 0.0))
+        if abs(cur_f - f0) > 2.2e-5 and "focus" in set_kw:
+            seen_f1_sweep = True
+        if seen_f1_sweep and ("stigX" in set_kw or "stigY" in set_kw) and abs(cur_f - f0) <= 1e-8:
+            focus_at_offprior_stig.append(cur_f)
+        # First focus sweep only sees a sagittal line-focus peak at f0 + 30 um; once off-prior stig resets to f0, peak returns to f0
+        if not focus_at_offprior_stig:
+            score = 18.0 - ((cur_sx - 0.35) ** 2 + (cur_sy + 0.25) ** 2) * 8.0 - ((cur_f - (f0 + 3.0e-5)) * 1e5) ** 2
+        else:
+            score = 30.0 - ((cur_sx - 0.35) ** 2 + (cur_sy + 0.25) ** 2) * 14.0 - ((cur_f - f0) * 1e5) ** 2
+        return float(score), np.zeros((384, 512), dtype=np.uint16)
+
+    monkeypatch.setattr(aligner, "_measure_sharpness_at", _fake_measure)
+    aligner.fast_focus_stig_from_prior(
+        env,
+        coarse_mag=6000.0,
+        fine_mag=12000.0,
+        prior_df=prior_df,
+        refine_stig=True,
+        fine_stig=True,
+        reuse_stig=False,
+        recovery_thresh=1.2,
+    )
+    assert focus_at_offprior_stig
+    f_saved = float(next(iter(env.optical_cal["focus_by_mode"].values())))
+    assert abs(f_saved - f0) <= 1.0e-5
