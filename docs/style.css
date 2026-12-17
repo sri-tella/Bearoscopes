@@ -47,6 +47,7 @@ code, pre {
 
 code {
   background: var(--surface-alt);
+  color: var(--navy);
   padding: 0.14em 0.38em;
   border-radius: 5px;
   font-size: 0.9em;
@@ -60,6 +61,14 @@ pre {
   overflow-x: auto;
   font-size: 0.88rem;
   line-height: 1.5;
+}
+
+pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  border-radius: 0;
+  font-size: inherit;
 }
 
 .topbar {
@@ -150,6 +159,12 @@ pre {
   color: #d6e4f7;
   font-size: 1.08rem;
   margin: 0 0 1.65rem;
+}
+
+.hero code {
+  background: rgba(124, 196, 255, 0.18);
+  color: #ffffff;
+  border: 1px solid rgba(124, 196, 255, 0.35);
 }
 
 .badge-row {
@@ -434,6 +449,16 @@ ul.clean li {
   }
   .hero p.lead, .stat-label, .stat-sub {
     color: #333333 !important;
+  }
+  .hero code {
+    background: #eef2f8 !important;
+    color: #0f294a !important;
+    border-color: #cbd5e1 !important;
+  }
+  pre {
+    background: #f6f8fb !important;
+    color: #091a31 !important;
+    border: 1px solid #cbd5e1 !important;
   }
   .stat-value {
     color: #0f294a !important;
