@@ -1345,12 +1345,12 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
     gx = np.abs(cv2.Sobel(a_v, cv2.CV_32F, 1, 0, ksize=3))
     gy = np.abs(cv2.Sobel(a_h, cv2.CV_32F, 0, 1, ksize=3))
     y_a, y_b = int(0.2 * h), int(0.8 * h)
-    prof_gx = cv2.GaussianBlur(np.median(gx[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
-    prof_gy = cv2.GaussianBlur(np.median(gy[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
+    prof_gx = cv2.GaussianBlur(np.mean(gx[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
+    prof_gy = cv2.GaussianBlur(np.mean(gy[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
 
     is_m3 = target_layer.upper() == "M3"
-    pgx_s = cv2.GaussianBlur(prof_gx.reshape(1, -1), (45, 1), 10.0).ravel()
-    pgy_s = cv2.GaussianBlur(prof_gy.reshape(1, -1), (45, 1), 10.0).ravel()
+    pgx_s = cv2.GaussianBlur(prof_gx.reshape(1, -1), (31, 1), 6.0).ravel()
+    pgy_s = cv2.GaussianBlur(prof_gy.reshape(1, -1), (31, 1), 6.0).ravel()
     base_x = float(np.percentile(pgx_s, 30.0))
     mx_x = float(np.max(pgx_s))
     m4_cands = [
@@ -1360,13 +1360,19 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
     ]
     base_y = float(np.percentile(pgy_s, 50.0))
     mx_y = float(np.max(pgy_s))
-    gy_dom = (pgy_s > 1.25 * pgx_s) & (pgy_s > (base_y + 0.25 * max(mx_y - base_y, 1e-6)))
+    gy_dom = (pgy_s > 1.20 * pgx_s) & (pgy_s > (base_y + 0.25 * max(mx_y - base_y, 1e-6)))
     gy_runs = [r for r in _true_runs_1d(gy_dom) if 45 <= (r[1] - r[0]) <= 150]
+    m3_cands = [r for r in gy_runs if 0.44 * w <= 0.5 * (r[0] + r[1]) <= 0.63 * w]
+    if m3_cands:
+        m3_ref_x0, _ = m3_cands[-1]
+        m4_cands = [r for r in m4_cands if r[0] >= m3_ref_x0 + 20]
 
     if m4_cands:
         m4_right = [r for r in m4_cands if 0.5 * (r[0] + r[1]) >= 0.48 * w]
         m4_pool = m4_right if m4_right else m4_cands
         m4_x0, m4_x1 = max(m4_pool, key=lambda r: float(np.max(pgx_s[r[0] : r[1]])))
+        if m3_cands and (m4_x0 - m3_cands[-1][1]) > 20:
+            m4_x0 = max(m3_cands[-1][1] + 4, m4_x1 - 105)
         m4_w = max(60, m4_x1 - m4_x0)
         if not is_m3:
             x0, x1 = m4_x0, m4_x1
@@ -1377,7 +1383,6 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
             m3_runs = [r for r in _true_runs_1d(sub_mask) if (r[1] - r[0]) >= 25]
             x0, x1 = max(m3_runs, key=lambda r: r[1] - r[0]) if m3_runs else (max(0, m4_x0 - m4_w), m4_x0 - 4)
     elif gy_runs:
-        m3_cands = [r for r in gy_runs if 0.44 * w <= 0.5 * (r[0] + r[1]) <= 0.61 * w]
         if m3_cands:
             r0, r1 = m3_cands[-1]
             core_mask = np.zeros(w, dtype=bool)
