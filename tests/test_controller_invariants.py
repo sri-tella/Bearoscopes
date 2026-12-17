@@ -190,3 +190,41 @@ def test_coarse_focus_around_wd_expands_endpoint(monkeypatch) -> None:
         expand_steps=2,
     )
     assert abs(bv - true_peak_f) < 3.0e-6
+
+
+def test_fast_focus_stig_global_grid_recovers_high_astigmatism(monkeypatch) -> None:
+    """5-point coarse stig grid must recover near-boundary astigmatism before focus sweep."""
+    sess = LocalSEMSession(specimen="metalens", seed=12)
+    env = SEMEnvWrapper(sess, budget_actions=150)
+    aligner = MicroscopeAligner()
+    wd = float((env._last_readouts.get("stage") or {}).get("wd", 0.01))
+    prior_df = -8.2e-5
+    f0 = wd + prior_df
+    set_history: list[dict[str, float]] = []
+
+    def _fake_measure(env_arg, metric="comp", dwell=1e-6, **set_kw):
+        if set_kw:
+            env_arg.set(**{k: v for k, v in set_kw.items() if k != "dwell"})
+        set_history.append({k: float(v) for k, v in set_kw.items() if isinstance(v, (int, float))})
+        cur_f = float(env_arg._last_controls.get("focus", f0))
+        cur_sx = float(env_arg._last_controls.get("stigX", 0.0))
+        cur_sy = float(env_arg._last_controls.get("stigY", 0.0))
+        score = 25.0 - ((cur_sx - 0.46) ** 2 + (cur_sy + 0.46) ** 2) * 12.0 - ((cur_f - f0) * 1e5) ** 2
+        return float(score), np.zeros((384, 512), dtype=np.uint16)
+
+    monkeypatch.setattr(aligner, "_measure_sharpness_at", _fake_measure)
+    aligner.fast_focus_stig_from_prior(
+        env,
+        coarse_mag=8000.0,
+        fine_mag=20000.0,
+        prior_df=prior_df,
+        refine_stig=True,
+        reuse_stig=False,
+    )
+    first_sx_idx = next(i for i, kw in enumerate(set_history) if "stigX" in kw)
+    first_focus_sweep_idx = next(
+        i for i, kw in enumerate(set_history) if "focus" in kw and abs(kw["focus"] - f0) > 1e-9
+    )
+    assert first_sx_idx < first_focus_sweep_idx
+    assert abs(float(env.optical_cal["stigX"]) - 0.46) <= 0.08
+    assert abs(float(env.optical_cal["stigY"]) + 0.46) <= 0.08

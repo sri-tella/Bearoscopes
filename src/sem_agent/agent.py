@@ -12,7 +12,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from sem_agent.alignment import AlignmentReport, MicroscopeAligner, compute_sharpness
+from sem_agent.alignment import AlignmentReport, MicroscopeAligner, compute_sharpness, fft_sharpness
 from sem_agent.config import AgentConfig, EnvSecrets
 from sem_agent.env_wrapper import SEMEnvWrapper, pixel_to_stage_delta
 from sem_agent.llm import create_vision_llm
@@ -857,9 +857,10 @@ class UniversalSEMAgent:
                     env,
                     coarse_mag=8000.0,
                     fine_mag=20000.0,
-                    dwell=6e-7,
+                    dwell=1.0e-6,
                     prior_df=-8.2e-5,
                     fine_stig=True,
+                    recovery_thresh=3.0,
                 )
             # Step onto fresh unirradiated pillars with unclipped contrast/brightness in ONE acquire call
             if not env.budget_exhausted():
@@ -872,13 +873,32 @@ class UniversalSEMAgent:
                 )
             else:
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.5e-6)
+            shift_y = min(12e-6, 0.20 * block_w_m) if block_w_m >= 30e-6 else 10e-6
             if float(np.mean(img_hq == 0)) > 0.03 and not env.budget_exhausted():
-                shift_y = min(12e-6, 0.20 * block_w_m) if block_w_m >= 30e-6 else 10e-6
                 img_hq, ro_hq = env.acquire_hq(
                     res="1024x768",
                     dwell=1.5e-6,
                     stageY=cur_sy + shift_y,
                     hv=1000,
+                    contrast=14.0,
+                    brightness=-5.0,
+                )
+            hq_geo4 = fft_sharpness(cv2.resize(img_hq, (512, 384), interpolation=cv2.INTER_AREA), mode="geo4")
+            if hq_geo4 < 2.0 and env.remaining_actions() >= 35 and not env.budget_exhausted():
+                self.aligner.fast_focus_stig_from_prior(
+                    env,
+                    coarse_mag=8000.0,
+                    fine_mag=20000.0,
+                    dwell=1.2e-6,
+                    prior_df=-8.2e-5,
+                    fine_stig=True,
+                    reuse_stig=False,
+                    recovery_thresh=0.0,
+                )
+                img_hq, ro_hq = env.acquire_hq(
+                    res="1024x768",
+                    dwell=1.5e-6,
+                    stageY=cur_sy + shift_y,
                     contrast=14.0,
                     brightness=-5.0,
                 )

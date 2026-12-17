@@ -1147,6 +1147,45 @@ class MicroscopeAligner:
                 env.set(**{key: bv})
             return bv, bs_loc
 
+        def _grid_1d(
+            key: str,
+            grid_vals: tuple[float, ...],
+            sw_dwell: float,
+            mag_v: float | None = None,
+            extra_set: dict[str, Any] | None = None,
+        ) -> tuple[float, float]:
+            lo_b, hi_b = _bounds(key) if key != "focus" else (max(0.0015, wd - 1e-3), min(0.04, wd + 1e-3))
+            vals = sorted({float(np.clip(v, lo_b, hi_b)) for v in grid_vals})
+            pts: list[tuple[float, float]] = []
+            for idx_v, fv in enumerate(vals):
+                if env.budget_exhausted():
+                    break
+                kw: dict[str, Any] = {key: fv}
+                if idx_v == 0:
+                    if mag_v is not None and float(env._last_controls.get("mag", 0.0)) != mag_v:
+                        kw["mag"] = mag_v
+                    if extra_set:
+                        kw.update(extra_set)
+                sc, _ = self._measure_sharpness_at(env, metric=metric, dwell=sw_dwell, **kw)
+                pts.append((fv, sc))
+            if not pts:
+                return float(env._last_controls.get(key, 0.0)), 0.0
+            pts.sort(key=lambda p: p[0])
+            bi = int(np.argmax([p[1] for p in pts]))
+            bv, bs_loc = pts[bi]
+            if 0 < bi < len(pts) - 1:
+                xp = quadratic_peak(
+                    pts[bi - 1][0], pts[bi - 1][1],
+                    pts[bi][0], pts[bi][1],
+                    pts[bi + 1][0], pts[bi + 1][1],
+                )
+                if xp is not None and pts[0][0] <= xp <= pts[-1][0]:
+                    bv = float(xp)
+            tol = 1e-12 if key == "focus" else 1e-9
+            if abs(float(env._last_controls.get(key, bv)) - bv) > tol and not env.budget_exhausted():
+                env.set(**{key: bv})
+            return bv, bs_loc
+
         # Fast path: reuse calibrated stigmation across targets/candidates
         if reuse_stig and cal.get("stig_calibrated") and env.has_control("focus"):
             f_prior = float(cal.get("focus_by_mode", {}).get(mode_k, wd + prior_df))
@@ -1175,6 +1214,7 @@ class MicroscopeAligner:
         f1 = f0
         sx1, sy1 = 0.0, 0.0
         bs = 0.0
+        coarse_stig_grid = (-0.8, -0.4, 0.0, 0.4, 0.8)
         if refine_stig and (has_sx or has_sy):
             init_ctx: dict[str, Any] = {}
             if has_fx:
@@ -1183,12 +1223,12 @@ class MicroscopeAligner:
                 ctx_sx = dict(init_ctx)
                 if has_sy:
                     ctx_sx["stigY"] = 0.0
-                sx1, bs = _bracket_3pt("stigX", 0.0, 0.45, coarse_dwell, mag_v=coarse_mag, extra_set=ctx_sx, expand=True, max_expand=1)
+                sx1, bs = _grid_1d("stigX", coarse_stig_grid, coarse_dwell, mag_v=coarse_mag, extra_set=ctx_sx)
             if has_sy and not env.budget_exhausted():
                 if has_sx:
-                    sy1, bs = _bracket_3pt("stigY", 0.0, 0.45, coarse_dwell, expand=True, max_expand=1)
+                    sy1, bs = _grid_1d("stigY", coarse_stig_grid, coarse_dwell)
                 else:
-                    sy1, bs = _bracket_3pt("stigY", 0.0, 0.45, coarse_dwell, mag_v=coarse_mag, extra_set=init_ctx, expand=True, max_expand=1)
+                    sy1, bs = _grid_1d("stigY", coarse_stig_grid, coarse_dwell, mag_v=coarse_mag, extra_set=init_ctx)
             if has_fx and not env.budget_exhausted():
                 f1, bs = _bracket_3pt("focus", f0, 2.5e-5, coarse_dwell, expand=True, max_expand=2)
             # Off-prior safety fallback if true focus was far from prior_df
@@ -1229,12 +1269,12 @@ class MicroscopeAligner:
                 ctx_rec_sx = dict(rec_ctx)
                 if has_sy:
                     ctx_rec_sx["stigY"] = 0.0
-                sx2, bs = _bracket_3pt("stigX", 0.0, 0.35, dwell, mag_v=coarse_mag, extra_set=ctx_rec_sx, expand=True, max_expand=1)
+                sx2, bs = _grid_1d("stigX", coarse_stig_grid, dwell, mag_v=coarse_mag, extra_set=ctx_rec_sx)
             if has_sy and not env.budget_exhausted():
                 if has_sx:
-                    sy2, bs = _bracket_3pt("stigY", 0.0, 0.35, dwell, expand=True, max_expand=1)
+                    sy2, bs = _grid_1d("stigY", coarse_stig_grid, dwell)
                 else:
-                    sy2, bs = _bracket_3pt("stigY", 0.0, 0.35, dwell, mag_v=coarse_mag, extra_set=rec_ctx, expand=True, max_expand=1)
+                    sy2, bs = _grid_1d("stigY", coarse_stig_grid, dwell, mag_v=coarse_mag, extra_set=rec_ctx)
             if has_fx and not env.budget_exhausted():
                 f_rec, bs = _bracket_3pt("focus", f_rec, 3.0e-5, dwell, expand=True, max_expand=2)
             if has_fx and not env.budget_exhausted():
