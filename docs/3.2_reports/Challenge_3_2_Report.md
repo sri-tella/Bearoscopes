@@ -2,7 +2,7 @@
 
 **Challenge 3.2 · Microscopy Hackathon 3**  
 _Interactive WebGL Telemetry Replay:_ https://sri-tella.github.io/Bearoscopes/  
-_Submission Note:_ Re-registered from `[Previous Team Name]` to `[New Team Name]` (single operator, per organizer instruction following a lost team API key).
+_Submission Note:_ Re-registered from `Bearoscopes` to `Bearoscopes-Banny` (single operator, per organizer instruction following a lost team API key).
 
 ---
 
