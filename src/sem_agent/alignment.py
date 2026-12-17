@@ -587,17 +587,19 @@ class MicroscopeAligner:
         offsets: tuple[float, ...] = (-2.0e-4, -1.0e-4, 0.0, 1.0e-4, 2.0e-4),
         dwell: float = 8e-7,
         metric: str | None = None,
+        center_focus: float | None = None,
     ) -> float:
-        """Sweep focus across offsets around working distance to lock onto a stepped surface."""
+        """Sweep focus across offsets around working distance (or center_focus) to lock onto a stepped surface."""
         ro = env._last_readouts or env.readouts()
         wd = float(((ro.get("stage") or {}).get("wd")) or 0.01)
+        base_f = float(center_focus) if center_focus is not None else wd
         use_metric = metric or ("fft_tot" if getattr(self, "_use_nlag1", False) else "comp")
         pts: list[tuple[float, float]] = []
-        last_set = float(env._last_controls.get("focus", wd))
+        last_set = float(env._last_controls.get("focus", base_f))
         for df in offsets:
             if env.budget_exhausted():
                 break
-            f_val = wd + float(df)
+            f_val = base_f + float(df)
             sc, _ = self._measure_sharpness_at(env, metric=use_metric, dwell=dwell, focus=f_val)
             pts.append((f_val, sc))
             last_set = f_val

@@ -829,26 +829,49 @@ class UniversalSEMAgent:
             n_steps = max(4, min(14, int(math.ceil((y_max - y_min) / 36e-6)) + 1))
             ys = np.linspace(y_min + 14e-6, max(y_min + 15e-6, y_max - 14e-6), n_steps) if y_max - y_min > 36e-6 else np.linspace(y_min, y_max, 4)
 
+            aligned_on_target = False
             strip_mag = 2500.0 if is_m4 else 2000.0
             if is_m4:
-                env.set(detector="bse", hv=20000, spot=2, mag=strip_mag, stageX=band_x, stageY=float(ys[len(ys) // 2]))
+                env.set(detector="etd", hv=4000, spot=2, mag=6000.0, stageX=band_x, stageY=float(ys[len(ys) // 2]))
+                f_etd = float(ro250.get("stage", {}).get("wd", 0.01))
+                if not env.budget_exhausted():
+                    self.aligner.align_focus_stig_on_target(
+                        env,
+                        coarse_mag=6000.0,
+                        fine_mag=12000.0,
+                        dwell=1.0e-6,
+                        recovery_thresh=1.2,
+                    )
+                    aligned_on_target = True
+                    f_etd = float(env._last_controls.get("focus", f_etd))
+                env.set(detector="bse", hv=20000, spot=2, mag=6000.0)
                 if not env.budget_exhausted():
                     self.aligner.auto_brightness_contrast(env, max_iters=2)
+                if not env.budget_exhausted():
+                    self.aligner.coarse_focus_around_wd(
+                        env,
+                        offsets=(-2.0e-5, -1.0e-5, 0.0, 1.0e-5, 2.0e-5, 3.0e-5),
+                        dwell=1.0e-6,
+                        metric="fft_tot",
+                        center_focus=f_etd,
+                    )
+                env.set(mag=strip_mag)
             else:
                 env.set(mag=strip_mag, stageX=band_x, stageY=float(ys[len(ys) // 2]))
-            if not env.budget_exhausted():
-                self.aligner.coarse_focus_around_wd(
-                    env,
-                    offsets=(-1.8e-4, -1.2e-4, -6.0e-5, 0.0, 6.0e-5, 1.2e-4),
-                    dwell=1.0e-6,
-                    metric="fft_geo4",
-                )
+                if not env.budget_exhausted():
+                    self.aligner.coarse_focus_around_wd(
+                        env,
+                        offsets=(-1.8e-4, -1.2e-4, -6.0e-5, 0.0, 6.0e-5, 1.2e-4),
+                        dwell=1.0e-6,
+                        metric="fft_geo4",
+                    )
 
             strip_frames: list[tuple[np.ndarray, dict[str, Any]]] = []
             trk_hits: list[tuple[DefectDetection, dict[str, Any], float, np.ndarray]] = []
             strip_scores: list[dict[str, Any]] = []
+            strip_budget_frac = 0.80 if aligned_on_target else 0.65
             for idx_s, y_val in enumerate(ys):
-                if env.budget_exhausted() or env.telemetry.actions_used >= int(0.65 * max(env.budget_actions, 1)):
+                if env.budget_exhausted() or env.telemetry.actions_used >= int(strip_budget_frac * max(env.budget_actions, 1)):
                     break
                 im_s, ro_s = env.acquire_hq(res="1024x768", dwell=8e-7, mag=strip_mag, stageX=band_x, stageY=float(y_val))
                 strip_frames.append((im_s, ro_s))
@@ -936,22 +959,11 @@ class UniversalSEMAgent:
             img_hq, ro_hq = im250, ro250
             best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, -1.0
 
-            aligned_on_target = False
             max_cands = 3 if used_dino_fb else 2
             for idx_c, (det_c, ro_c, _, _) in enumerate(trk_hits[:max_cands]):
                 if env.budget_exhausted():
                     break
                 center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=4500.0)
-                if not aligned_on_target and idx_c == 0 and is_m4 and not env.budget_exhausted():
-                    self.aligner.align_focus_stig_on_target(
-                        env,
-                        coarse_mag=6000.0,
-                        fine_mag=12000.0,
-                        dwell=1.0e-6,
-                        recovery_thresh=0.75,
-                    )
-                    aligned_on_target = True
-                    env.set(mag=4500.0)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                 det_hq = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=trk_mode)
                 if det_hq.found and not env.budget_exhausted():
@@ -967,6 +979,15 @@ class UniversalSEMAgent:
                         aligned_on_target = True
                     final_mag = 6500.0 if 0.0 < det_hq.equiv_diameter_m < 0.55e-6 else 4500.0
                     env.set(mag=final_mag)
+                    if is_m4 and not env.budget_exhausted():
+                        cur_f_m4 = float(env._last_controls.get("focus", ro_hq.get("stage", {}).get("wd", 0.01)))
+                        self.aligner.coarse_focus_around_wd(
+                            env,
+                            offsets=(-8.0e-6, 0.0, 8.0e-6),
+                            dwell=8e-7,
+                            metric="fft_tot",
+                            center_focus=cur_f_m4,
+                        )
                     img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
                     det_centered = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=trk_mode)
                     if (
