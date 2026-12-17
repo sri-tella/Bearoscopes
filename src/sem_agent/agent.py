@@ -936,22 +936,35 @@ class UniversalSEMAgent:
             img_hq, ro_hq = im250, ro250
             best_det, best_img_hq, best_ro_hq, best_rank = det, img_hq, ro_hq, -1.0
 
+            aligned_on_target = False
             max_cands = 3 if used_dino_fb else 2
-            for det_c, ro_c, _, _ in trk_hits[:max_cands]:
+            for idx_c, (det_c, ro_c, _, _) in enumerate(trk_hits[:max_cands]):
                 if env.budget_exhausted():
                     break
                 center_pixel(env, det_c.u_px, det_c.v_px, ro=ro_c, mag=4500.0)
-                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
-                det_hq = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=trk_mode)
-                if det_hq.found and not env.budget_exhausted():
-                    center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                if not aligned_on_target and idx_c == 0 and is_m4 and not env.budget_exhausted():
                     self.aligner.align_focus_stig_on_target(
                         env,
                         coarse_mag=6000.0,
                         fine_mag=12000.0,
-                        dwell=(1.0e-6 if is_m4 else 1.5e-6),
-                        recovery_thresh=(0.75 if is_m4 else 0.0),
+                        dwell=1.0e-6,
+                        recovery_thresh=0.75,
                     )
+                    aligned_on_target = True
+                    env.set(mag=4500.0)
+                img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
+                det_hq = detect_asic_track_defect(img_hq, float(ro_hq["pixel"]), mode=trk_mode)
+                if det_hq.found and not env.budget_exhausted():
+                    center_pixel(env, det_hq.u_px, det_hq.v_px, ro=ro_hq)
+                    if not aligned_on_target:
+                        self.aligner.align_focus_stig_on_target(
+                            env,
+                            coarse_mag=6000.0,
+                            fine_mag=12000.0,
+                            dwell=(1.0e-6 if is_m4 else 1.5e-6),
+                            recovery_thresh=(0.75 if is_m4 else 0.0),
+                        )
+                        aligned_on_target = True
                     final_mag = 6500.0 if 0.0 < det_hq.equiv_diameter_m < 0.55e-6 else 4500.0
                     env.set(mag=final_mag)
                     img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=1.2e-6)
