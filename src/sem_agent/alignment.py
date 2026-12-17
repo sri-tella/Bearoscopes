@@ -888,6 +888,7 @@ class MicroscopeAligner:
         cid_low = (spec.challenge_id or "").lower()
         brief_low = (spec.raw_brief or "").lower()
         is_cone = "cone-angle" in cid_low
+        is_pad_crack = ("pad-crack" in cid_low) or ("pad" in brief_low and "crack" in brief_low)
         is_patch_etched = (
             "patch-etched" in cid_low
             or "missing pillars" in brief_low
@@ -909,6 +910,7 @@ class MicroscopeAligner:
             (not spec.requires_bse_high_hv)
             and (not is_cone)
             and (not is_patch_etched)
+            and (not is_pad_crack)
             and (
                 is_track_defect
                 or (is_metalens_patch and not is_patch_etched)
@@ -927,7 +929,7 @@ class MicroscopeAligner:
             "mag": 10000.0,
             "spot": 2 if (is_cone or is_metalens_patch or is_track_defect) else (4 if spec.requires_bse_high_hv else 3),
             "hv": 1500 if is_cone else (25000 if spec.requires_bse_high_hv else (15000 if is_patch_etched else (4000 if is_low_hv_etd else 10000))),
-            "detector": "bse" if (spec.requires_bse_high_hv or is_patch_etched) else "etd",
+            "detector": "bse" if (spec.requires_bse_high_hv or is_patch_etched or is_pad_crack) else "etd",
             "res": "512x384",
             "dwell": 4e-7,
         }
@@ -949,7 +951,7 @@ class MicroscopeAligner:
         init_sharpness = compute_sharpness(img_bc)
         self._use_nlag1 = False
 
-        if is_cone or is_track_defect or is_metalens_patch or is_large_particle:
+        if is_cone or is_track_defect or is_metalens_patch or is_large_particle or is_pad_crack:
             self._use_nlag1 = is_cone
             ctrl_cone = env._last_controls
             return AlignmentReport(

@@ -1267,7 +1267,7 @@ class UniversalSEMAgent:
                 else:
                     env.set(mag=2400.0)
                 if not env.budget_exhausted():
-                    self.aligner.micro_autofocus(env, span_m=3.0e-4, refine_stig=False)
+                    self.aligner.micro_autofocus(env, span_m=(1.2e-4 if det_mid.found else 3.0e-4), refine_stig=False)
                 img_hq, ro_hq = env.acquire_hq(res="1024x768", dwell=8e-7)
                 det_hq = run_defect_detector(
                     spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
@@ -1279,6 +1279,18 @@ class UniversalSEMAgent:
                         spec.task_kind, img_hq, float(ro_hq["pixel"]), anomaly_dino=dino, min_diam_m=lp_min_diam
                     )
                     det = det_centered if det_centered.found else det_hq
+                elif (not det_hq.found) and det_mid.found:
+                    det = DefectDetection(
+                        True,
+                        512.0,
+                        384.0,
+                        (448, 320, 576, 448),
+                        min(0.80, det_mid.confidence),
+                        equiv_diameter_m=det_mid.equiv_diameter_m,
+                        area_m2=det_mid.area_m2,
+                        annotated_rgb=cv2.cvtColor(_to_u8(img_hq), cv2.COLOR_GRAY2RGB),
+                        diagnostics=dict(det_mid.diagnostics),
+                    )
                 else:
                     det = det_hq
 
@@ -1371,15 +1383,19 @@ class UniversalSEMAgent:
 
                 if is_pad_crack:
                     u8_t = _to_u8(im_t)
+                    is_half = im_t.shape[1] < 800
+                    open_k = 19 if is_half else 35
+                    min_parea = 500 if is_half else 1200
+                    strict_parea = 1600 if is_half else 5000
                     f_t = u8_t.astype(np.float32) / 255.0
-                    f_sm = cv2.GaussianBlur(f_t, (9, 9), 2.0)
+                    f_sm = cv2.GaussianBlur(f_t, (7, 7) if is_half else (9, 9), 1.5 if is_half else 2.0)
                     bm_t = (f_sm > min(0.92, float(np.median(f_t)) + 0.16)).astype(np.uint8)
-                    pad_bin = cv2.morphologyEx(bm_t, cv2.MORPH_OPEN, np.ones((35, 35), np.uint8))
+                    pad_bin = cv2.morphologyEx(bm_t, cv2.MORPH_OPEN, np.ones((open_k, open_k), np.uint8))
                     n_pads, lbl_pads, st_pads, ct_pads = cv2.connectedComponentsWithStats(pad_bin)
                     d_pad = run_defect_detector(spec.task_kind, im_t, float(ro_t["pixel"]), anomaly_dino=dino, pad_only=True)
                     for plbl in range(1, n_pads):
                         px0, py0, pbx, pby, parea = st_pads[plbl]
-                        if parea < 1200:
+                        if parea < min_parea:
                             continue
                         paspect = min(pbx, pby) / max(pbx, pby, 1)
                         if paspect < 0.55:
@@ -1392,9 +1408,10 @@ class UniversalSEMAgent:
                         d_pad_hit = d_pad.found and (px0 <= d_pad.u_px <= px0 + pbx) and (py0 <= d_pad.v_px <= py0 + pby)
                         pick_u = d_pad.u_px if d_pad_hit else pcx
                         pick_v = d_pad.v_px if d_pad_hit else pcy
-                        sc_pad = 1.0 + pad_dino_pk + (1.0 if d_pad_hit else 0.0) + max(0.0, pad_med - pad_p5)
+                        is_strict = parea >= strict_parea and paspect >= 0.70
+                        sc_pad = 1.0 + pad_dino_pk + (1.0 if d_pad_hit else 0.0) + max(0.0, pad_med - pad_p5) + (0.5 if is_strict else 0.0)
                         entry = (im_t, ro_t, pick_u, pick_v, sc_pad)
-                        if parea >= 5000 and paspect >= 0.70:
+                        if is_strict:
                             pad_cands.append(entry)
                         else:
                             pad_cands_fb.append(entry)
@@ -1415,7 +1432,7 @@ class UniversalSEMAgent:
                     x0m, x1m = max(0, px - 80), min(hm_work.shape[1], px + 80)
                     hm_work[y0m:y1m, x0m:x1m] = 0.0
 
-            pad_selected = pad_cands if pad_cands else pad_cands_fb
+            pad_selected = pad_cands + pad_cands_fb
             active_pool = pad_selected if (is_pad_crack and pad_selected) else scored_cands
             active_pool.sort(key=lambda item: item[4], reverse=True)
             max_cands = 10 if is_pad_crack else 6
@@ -1461,10 +1478,12 @@ class UniversalSEMAgent:
             candidates_to_inspect = list(candidates[:max_cands])
             if is_pad_crack and candidates_to_inspect:
                 pad_frames: list[tuple[np.ndarray, dict[str, Any]]] = []
-                for _, c_ro, u_c, v_c, _ in candidates_to_inspect:
+                for idx_p, (_, c_ro, u_c, v_c, _) in enumerate(candidates_to_inspect):
                     if env.budget_exhausted() or env.telemetry.actions_used >= int(0.65 * max(env.budget_actions, 1)):
                         break
                     center_pixel(env, u_c, v_c, ro=c_ro, mag=1500.0)
+                    if idx_p == 0 and not env.budget_exhausted():
+                        self.aligner.coarse_focus_around_wd(env, offsets=(-1.5e-4, -7.5e-5, 0.0, 7.5e-5, 1.5e-4), dwell=8e-7)
                     im_p, ro_p = env.acquire_hq(res="1024x768", dwell=8e-7)
                     pad_frames.append((im_p, ro_p))
                 if pad_frames:
