@@ -12,7 +12,7 @@ import httpx
 from sem_agent.mcp_server import handle_jsonrpc_request
 
 
-DEFAULT_VALENCY_MCP_URL = "https://labs.valency.io/mcp"
+DEFAULT_VALENCY_MCP_URL = "https://mcp.valency.io"
 
 PHYSICS_LITERATURE_QUERIES: dict[str, str] = {
     "um-mems-width": (

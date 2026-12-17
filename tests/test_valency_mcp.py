@@ -17,7 +17,7 @@ def test_repo_mcp_json_has_dual_servers_without_absolute_paths() -> None:
     servers = data["mcpServers"]
     assert "bearoscopes-sem-agent" in servers
     assert "valency-mcp" in servers
-    assert servers["valency-mcp"]["url"] == "https://labs.valency.io/mcp"
+    assert servers["valency-mcp"]["url"] == "https://mcp.valency.io"
     raw = cfg_path.read_text()
     assert "/Users/" not in raw and "/home/" not in raw
 

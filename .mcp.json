@@ -6,7 +6,7 @@
     },
     "valency-mcp": {
       "type": "http",
-      "url": "https://labs.valency.io/mcp"
+      "url": "https://mcp.valency.io"
     }
   }
 }

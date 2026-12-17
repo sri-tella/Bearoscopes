@@ -400,7 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--tasks", default="um-mems-width,um-asic-pad,um-tilt-height,hunt-broken-wire")
     p_val.add_argument("--seed", type=int, default=101)
     p_val.add_argument("--output", default="docs/valency_literature_grounding.md")
-    p_val.add_argument("--url", default="https://labs.valency.io/mcp")
+    p_val.add_argument("--url", default="https://mcp.valency.io")
     p_val.add_argument("--dry-run-prompt", action="store_true", help="Print interactive Claude Code dual-MCP OAuth prompt")
     p_val.set_defaults(func=_cmd_valency_ground)
 

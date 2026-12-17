@@ -73,7 +73,7 @@
 2. **Visual QA Overlay Verification (`--llm claude --verify-vlm --limit 4 --no-dino`):** **4/4 PASS** (`3,622.3` score, `4` Claude overlay QA calls, `$0.0080` total cost, `4.71s` LLM latency).
 3. **Dual-MCP Integration (`.mcp.json`: `bearoscopes-sem-agent` + `valency-mcp`):**
    - `sem-agent mcp-serve` exposes `sem_list_tasks`, `sem_compile_brief`, `sem_run_offline_task`, and `sem_check_safety_bounds` over JSON-RPC 2.0 stdio.
-   - `.mcp.json` pairs `bearoscopes-sem-agent` with **Valency MCP** (`https://labs.valency.io/mcp`), and `sem-agent valency-ground` automates SEM MCP execution + Valency scientific literature grounding once authenticated via OAuth.
+   - `.mcp.json` pairs `bearoscopes-sem-agent` with **Valency MCP** (`https://mcp.valency.io`), and `sem-agent valency-ground` automates SEM MCP execution + Valency scientific literature grounding once authenticated via OAuth.
 
 ---
 
