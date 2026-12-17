@@ -1195,8 +1195,8 @@ def measure_pillar_cone_angle_rad(
     if (pk - min_out) > 100.0 and (pk - core) > 50.0:
         r_base_px = _interp_crossing(rs, rps, min_out + 0.50 * (pk - min_out), pk_idx, len(rs) - 1)
         rb_pk_px = max(0.0, float(r_base_px - r_pk_px))
-        c0_px = 15.13e-9 / max(pixel_size_m, 1e-12)
-        dr_px = 2.50 * math.sqrt(max(rb_pk_px * rb_pk_px - c0_px * c0_px, 0.04))
+        c0_px = 15.19e-9 / max(pixel_size_m, 1e-12)
+        dr_px = 2.45 * math.sqrt(max(rb_pk_px * rb_pk_px - c0_px * c0_px, 0.04))
         r_top_px = max(1.0, r_base_px - dr_px)
     else:
         r_top_px = rt_grad
