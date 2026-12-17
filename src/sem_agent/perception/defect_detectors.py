@@ -1344,89 +1344,149 @@ def locate_asic_layer_band(img_u16: np.ndarray, target_layer: str = "M4") -> tup
     a_h = cv2.GaussianBlur(a, (11, 3), 0)
     gx = np.abs(cv2.Sobel(a_v, cv2.CV_32F, 1, 0, ksize=3))
     gy = np.abs(cv2.Sobel(a_h, cv2.CV_32F, 0, 1, ksize=3))
-    y_a, y_b = int(0.2 * h), int(0.8 * h)
-    prof_gx = cv2.GaussianBlur(np.mean(gx[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
-    prof_gy = cv2.GaussianBlur(np.mean(gy[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
-
     is_m3 = target_layer.upper() == "M3"
-    pgx_s = cv2.GaussianBlur(prof_gx.reshape(1, -1), (31, 1), 6.0).ravel()
-    pgy_s = cv2.GaussianBlur(prof_gy.reshape(1, -1), (31, 1), 6.0).ravel()
-    base_x = float(np.percentile(pgx_s, 30.0))
-    mx_x = float(np.max(pgx_s))
-    m4_cands = [
-        r
-        for r in _true_runs_1d(pgx_s > (base_x + 0.45 * max(mx_x - base_x, 1e-6)))
-        if 40 <= (r[1] - r[0]) <= 150 and float(np.mean(prof_gx[r[0] : r[1]])) > 1.05 * float(np.mean(prof_gy[r[0] : r[1]]))
-    ]
-    base_y = float(np.percentile(pgy_s, 50.0))
-    mx_y = float(np.max(pgy_s))
-    gy_dom = (pgy_s > 1.20 * pgx_s) & (pgy_s > (base_y + 0.25 * max(mx_y - base_y, 1e-6)))
-    gy_runs = [r for r in _true_runs_1d(gy_dom) if 45 <= (r[1] - r[0]) <= 150]
-    m3_cands = [r for r in gy_runs if 0.44 * w <= 0.5 * (r[0] + r[1]) <= 0.63 * w]
-    if m3_cands:
-        m3_ref_x0, _ = m3_cands[-1]
-        m4_cands = [r for r in m4_cands if r[0] >= m3_ref_x0 + 20]
 
-    if m4_cands:
-        m4_right = [r for r in m4_cands if 0.5 * (r[0] + r[1]) >= 0.48 * w]
-        m4_pool = m4_right if m4_right else m4_cands
-        m4_x0, m4_x1 = max(m4_pool, key=lambda r: float(np.max(pgx_s[r[0] : r[1]])))
-        if m3_cands and (m4_x0 - m3_cands[-1][1]) > 20:
-            m4_x0 = max(m3_cands[-1][1] + 4, m4_x1 - 105)
-        m4_w = max(60, m4_x1 - m4_x0)
-        if not is_m3:
-            x0, x1 = m4_x0, m4_x1
-        else:
-            q0, q1 = max(0, m4_x0 - int(1.35 * m4_w)), max(10, m4_x0 - 4)
-            sub_mask = np.zeros(w, dtype=bool)
-            sub_mask[q0:q1] = prof_gy[q0:q1] > np.maximum(0.45 * float(np.max(prof_gy[q0:q1])), 1.15 * prof_gx[q0:q1])
-            m3_runs = [r for r in _true_runs_1d(sub_mask) if (r[1] - r[0]) >= 25]
-            x0, x1 = max(m3_runs, key=lambda r: r[1] - r[0]) if m3_runs else (max(0, m4_x0 - m4_w), m4_x0 - 4)
-    elif gy_runs:
-        if m3_cands:
-            r0, r1 = m3_cands[-1]
-            core_mask = np.zeros(w, dtype=bool)
-            core_mask[r0:r1] = prof_gy[r0:r1] > 0.55 * float(np.max(prof_gy[r0:r1]))
-            core_runs = [r for r in _true_runs_1d(core_mask) if (r[1] - r[0]) >= 40]
-            m3_x0, m3_x1 = max(core_runs, key=lambda r: r[1] - r[0]) if core_runs else (r0, r1)
-            col_w = max(80, min(105, m3_x1 - m3_x0))
-            if is_m3:
-                x0, x1 = m3_x0, m3_x1
-            else:
-                x0 = min(w - 20, m3_x1 + 4)
-                x1 = min(w - 1, x0 + col_w)
-        else:
-            m1_x0, m1_x1 = gy_runs[0]
-            col_w = max(88, min(100, int(round(1.12 * (m1_x1 - m1_x0)))))
-            if is_m3:
-                x0 = min(w - 20, m1_x0 + 2 * col_w)
-                x1 = min(w - 1, x0 + col_w)
-            else:
-                x0 = min(w - 20, m1_x0 + 3 * col_w)
-                x1 = min(w - 1, x0 + col_w)
+    # 5-column stepped-window matched filter (step walls + active wire texture + alternating H/V orientation)
+    y_mf_a, y_mf_b = int(0.18 * h), int(0.82 * h)
+    col_m = np.mean(a[y_mf_a:y_mf_b, :], axis=0)
+    col_m_s = cv2.GaussianBlur(col_m.reshape(1, -1), (5, 1), 1.0).ravel()
+    wall_s = cv2.GaussianBlur(np.abs(np.gradient(col_m_s)).reshape(1, -1), (9, 1), 2.0).ravel()
+    wn = np.clip(wall_s / max(float(np.percentile(wall_s, 95.0)), 1.0), 0.0, 2.5)
+    gx_1d = np.mean(gx[y_mf_a:y_mf_b, :], axis=0)
+    gy_1d = np.mean(gy[y_mf_a:y_mf_b, :], axis=0)
+    tot_1d = gx_1d + gy_1d
+    bg_tot = float(np.percentile(tot_1d, 25.0))
+    mad_tot = max(float(np.percentile(tot_1d, 90.0)) - bg_tot, 1.0)
+    tex = np.clip((tot_1d - bg_tot) / mad_tot, -0.5, 2.0)
+    diff = gy_1d - gx_1d
+    csum_tex = np.concatenate([[0.0], np.cumsum(tex)])
+    csum_diff = np.concatenate([[0.0], np.cumsum(diff)])
+
+    def _mean_rng(cs: np.ndarray, a0: int, a1: int) -> float:
+        a0c = max(0, int(a0))
+        a1c = min(w, int(a1))
+        return float(cs[a1c] - cs[a0c]) / float(max(a1c - a0c, 1))
+
+    s_min = max(20, int(round(88.0 * w / 1024.0)))
+    s_max = max(s_min + 4, int(round(104.0 * w / 1024.0)))
+    s_step = max(1, int(round(2.0 * w / 1024.0)))
+    x0_start = max(8, int(0.05 * w))
+    x0_pad = max(8, int(0.02 * w))
+    best_mf_score = -1e9
+    best_mf: tuple[int, int] | None = None
+    for s_val in range(s_min, s_max + 1, s_step):
+        x0_end = max(x0_start + 1, w - 5 * s_val - x0_pad)
+        for cand_x0 in range(x0_start, x0_end, s_step):
+            w_pts = float(
+                wn[cand_x0]
+                + wn[cand_x0 + s_val]
+                + wn[cand_x0 + 2 * s_val]
+                + wn[cand_x0 + 3 * s_val]
+                + wn[cand_x0 + 4 * s_val]
+                + wn[cand_x0 + 5 * s_val]
+            )
+            t_in = _mean_rng(csum_tex, cand_x0 + 6, cand_x0 + 4 * s_val - 6)
+            t_left = _mean_rng(csum_tex, cand_x0 - s_val, cand_x0 - 6)
+            t_step5 = _mean_rng(csum_tex, cand_x0 + 4 * s_val + 8, cand_x0 + 5 * s_val - 8)
+            t_right = _mean_rng(csum_tex, cand_x0 + 5 * s_val + 8, cand_x0 + 6 * s_val)
+            d_m1 = _mean_rng(csum_diff, cand_x0 + 8, cand_x0 + s_val - 8)
+            d_m2 = _mean_rng(csum_diff, cand_x0 + s_val + 8, cand_x0 + 2 * s_val - 8)
+            d_m3 = _mean_rng(csum_diff, cand_x0 + 2 * s_val + 8, cand_x0 + 3 * s_val - 8)
+            d_m4 = _mean_rng(csum_diff, cand_x0 + 3 * s_val + 8, cand_x0 + 4 * s_val - 8)
+            alt = (d_m1 + d_m3 - d_m2 - d_m4) / mad_tot
+            sc = 2.0 * (t_in - 0.5 * (t_left + t_step5)) + 0.6 * (t_in - t_right) + 0.5 * w_pts + 1.2 * alt
+            if sc > best_mf_score:
+                best_mf_score = sc
+                best_mf = (cand_x0, s_val)
+
+    if best_mf is not None and best_mf_score >= 3.5:
+        bx0, b_s = best_mf
+        x0, x1 = (bx0 + 2 * b_s, bx0 + 3 * b_s) if is_m3 else (bx0 + 3 * b_s, bx0 + 4 * b_s)
+        x0 = max(0, min(w - 20, x0))
+        x1 = max(x0 + 10, min(w, x1))
     else:
-        tot = prof_gx + prof_gy
-        base = float(np.percentile(tot, 25.0))
-        mx = float(np.max(tot))
-        pat = tot > (base + 0.25 * max(mx - base, 1e-6))
-        pat_runs = [r for r in _true_runs_1d(pat) if (r[1] - r[0]) >= 60]
-        mx0, mx1 = max(pat_runs, key=lambda r: r[1] - r[0]) if pat_runs else (int(0.20 * w), int(0.65 * w))
-        thr_y = max(0.35 * float(np.max(prof_gy[mx0:mx1])), 1e-6)
-        thr_x = max(0.35 * float(np.max(prof_gx[mx0:mx1])), 1e-6)
-        mask = np.zeros(w, dtype=bool)
-        if is_m3:
-            mask[mx0:mx1] = prof_gy[mx0:mx1] > np.maximum(thr_y, 1.5 * prof_gx[mx0:mx1])
-            sig_p = prof_gy
+        y_a, y_b = int(0.2 * h), int(0.8 * h)
+        prof_gx = cv2.GaussianBlur(np.mean(gx[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
+        prof_gy = cv2.GaussianBlur(np.mean(gy[y_a:y_b, :], axis=0).reshape(1, -1), (15, 1), 3.0).ravel()
+
+        pgx_s = cv2.GaussianBlur(prof_gx.reshape(1, -1), (31, 1), 6.0).ravel()
+        pgy_s = cv2.GaussianBlur(prof_gy.reshape(1, -1), (31, 1), 6.0).ravel()
+        base_x = float(np.percentile(pgx_s, 30.0))
+        mx_x = float(np.max(pgx_s))
+        m4_cands = [
+            r
+            for r in _true_runs_1d(pgx_s > (base_x + 0.45 * max(mx_x - base_x, 1e-6)))
+            if 40 <= (r[1] - r[0]) <= 150 and float(np.mean(prof_gx[r[0] : r[1]])) > 1.05 * float(np.mean(prof_gy[r[0] : r[1]]))
+        ]
+        base_y = float(np.percentile(pgy_s, 50.0))
+        mx_y = float(np.max(pgy_s))
+        gy_dom = (pgy_s > 1.20 * pgx_s) & (pgy_s > (base_y + 0.25 * max(mx_y - base_y, 1e-6)))
+        gy_runs = [r for r in _true_runs_1d(gy_dom) if 45 <= (r[1] - r[0]) <= 150]
+        m3_cands = [r for r in gy_runs if 0.44 * w <= 0.5 * (r[0] + r[1]) <= 0.63 * w]
+        if m3_cands:
+            m3_ref_x0, _ = m3_cands[-1]
+            m4_cands = [r for r in m4_cands if r[0] >= m3_ref_x0 + 20]
+
+        if m4_cands:
+            m4_right = [r for r in m4_cands if 0.5 * (r[0] + r[1]) >= 0.48 * w]
+            m4_pool = m4_right if m4_right else m4_cands
+            m4_x0, m4_x1 = max(m4_pool, key=lambda r: float(np.max(pgx_s[r[0] : r[1]])))
+            if m3_cands and (m4_x0 - m3_cands[-1][1]) > 20:
+                m4_x0 = max(m3_cands[-1][1] + 4, m4_x1 - 105)
+            m4_w = max(60, m4_x1 - m4_x0)
+            if not is_m3:
+                x0, x1 = m4_x0, m4_x1
+            else:
+                q0, q1 = max(0, m4_x0 - int(1.35 * m4_w)), max(10, m4_x0 - 4)
+                sub_mask = np.zeros(w, dtype=bool)
+                sub_mask[q0:q1] = prof_gy[q0:q1] > np.maximum(0.45 * float(np.max(prof_gy[q0:q1])), 1.15 * prof_gx[q0:q1])
+                m3_runs = [r for r in _true_runs_1d(sub_mask) if (r[1] - r[0]) >= 25]
+                x0, x1 = max(m3_runs, key=lambda r: r[1] - r[0]) if m3_runs else (max(0, m4_x0 - m4_w), m4_x0 - 4)
+        elif gy_runs:
+            if m3_cands:
+                r0, r1 = m3_cands[-1]
+                core_mask = np.zeros(w, dtype=bool)
+                core_mask[r0:r1] = prof_gy[r0:r1] > 0.55 * float(np.max(prof_gy[r0:r1]))
+                core_runs = [r for r in _true_runs_1d(core_mask) if (r[1] - r[0]) >= 40]
+                m3_x0, m3_x1 = max(core_runs, key=lambda r: r[1] - r[0]) if core_runs else (r0, r1)
+                col_w = max(80, min(105, m3_x1 - m3_x0))
+                if is_m3:
+                    x0, x1 = m3_x0, m3_x1
+                else:
+                    x0 = min(w - 20, m3_x1 + 4)
+                    x1 = min(w - 1, x0 + col_w)
+            else:
+                m1_x0, m1_x1 = gy_runs[0]
+                col_w = max(88, min(100, int(round(1.12 * (m1_x1 - m1_x0)))))
+                if is_m3:
+                    x0 = min(w - 20, m1_x0 + 2 * col_w)
+                    x1 = min(w - 1, x0 + col_w)
+                else:
+                    x0 = min(w - 20, m1_x0 + 3 * col_w)
+                    x1 = min(w - 1, x0 + col_w)
         else:
-            mask[mx0:mx1] = prof_gx[mx0:mx1] > np.maximum(thr_x, 1.3 * prof_gy[mx0:mx1])
-            sig_p = prof_gx
-        runs = [r for r in _true_runs_1d(mask) if (r[1] - r[0]) >= 35]
-        if runs:
-            x0, x1 = max(runs, key=lambda r: float(np.max(sig_p[r[0] : r[1]])))
-        elif is_m3:
-            x0, x1 = int(mx0 + 0.50 * (mx1 - mx0)), int(mx0 + 0.75 * (mx1 - mx0))
-        else:
-            x0, x1 = int(mx0 + 0.75 * (mx1 - mx0)), mx1
+            tot = prof_gx + prof_gy
+            base = float(np.percentile(tot, 25.0))
+            mx = float(np.max(tot))
+            pat = tot > (base + 0.25 * max(mx - base, 1e-6))
+            pat_runs = [r for r in _true_runs_1d(pat) if (r[1] - r[0]) >= 60]
+            mx0, mx1 = max(pat_runs, key=lambda r: r[1] - r[0]) if pat_runs else (int(0.20 * w), int(0.65 * w))
+            thr_y = max(0.35 * float(np.max(prof_gy[mx0:mx1])), 1e-6)
+            thr_x = max(0.35 * float(np.max(prof_gx[mx0:mx1])), 1e-6)
+            mask = np.zeros(w, dtype=bool)
+            if is_m3:
+                mask[mx0:mx1] = prof_gy[mx0:mx1] > np.maximum(thr_y, 1.5 * prof_gx[mx0:mx1])
+                sig_p = prof_gy
+            else:
+                mask[mx0:mx1] = prof_gx[mx0:mx1] > np.maximum(thr_x, 1.3 * prof_gy[mx0:mx1])
+                sig_p = prof_gx
+            runs = [r for r in _true_runs_1d(mask) if (r[1] - r[0]) >= 35]
+            if runs:
+                x0, x1 = max(runs, key=lambda r: float(np.max(sig_p[r[0] : r[1]])))
+            elif is_m3:
+                x0, x1 = int(mx0 + 0.50 * (mx1 - mx0)), int(mx0 + 0.75 * (mx1 - mx0))
+            else:
+                x0, x1 = int(mx0 + 0.75 * (mx1 - mx0)), mx1
 
     g_slice = gy[:, x0:x1] if is_m3 else gx[:, x0:x1]
     ry = np.median(g_slice, axis=1)
