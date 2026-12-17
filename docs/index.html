@@ -430,6 +430,7 @@ function buildSteps(rawTrace) {
     } else {
       out.push({
         op: ev.op,
+        name: ev.name ?? null,
         action: ev.action ?? null,
         frame: ev.frame ?? null,
         sim_t: ev.sim_t ?? null,
@@ -451,10 +452,13 @@ function describeStep(s, tel) {
   const req = s.requested || {};
   const keys = Object.keys(req);
   if (s.op === "submit") {
+    const ansDesc = typeof s.answer?.value === "number"
+      ? `Measured value submitted: ${(s.answer.value * 1e6).toFixed(2)} µm.`
+      : `Final coordinates submitted: (${((s.answer?.x ?? 0) * 1e6).toFixed(2)} µm, ${((s.answer?.y ?? 0) * 1e6).toFixed(2)} µm).`;
     return {
       phase: "submit",
-      title: "Verified Coordinate Submission",
-      viewer: `Final coordinates submitted: (${(s.answer?.x*1e6 || 0).toFixed(2)} µm, ${(s.answer?.y*1e6 || 0).toFixed(2)} µm).`,
+      title: "Verified Submission",
+      viewer: ansDesc,
       decision: `Scored ${tel.submission?.score ?? "—"} in ${tel.actions_used ?? "?"} actions (${tel.wall_elapsed_s?.toFixed(2) ?? "?"}s wall).`,
       comp: "SEMEnvWrapper.submit() -> runs/ telemetry.json"
     };
@@ -497,12 +501,13 @@ function describeStep(s, tel) {
     };
   }
   if (keys.includes("stageX") || keys.includes("stageY")) {
-    const sx = (req.stageX * 1e6).toFixed(1), sy = (req.stageY * 1e6).toFixed(1);
+    const sx = typeof req.stageX === "number" ? (req.stageX * 1e6).toFixed(1) + " µm" : "—";
+    const sy = typeof req.stageY === "number" ? (req.stageY * 1e6).toFixed(1) + " µm" : "—";
     const highMag = (req.mag || s.mag || 0) > 900;
     return {
       phase: highMag ? "zoom" : "scan",
       title: highMag ? "Target Slew & High-Mag Verification" : "Stage Tile Search Sweep",
-      viewer: `Slewing stage to (${sx} µm, ${sy} µm) at ${req.mag || s.mag || "—"}× magnification.`,
+      viewer: `Slewing stage to (${sx}, ${sy}) at ${req.mag || s.mag || "—"}× magnification.`,
       decision: highMag ? "Centering candidate defect for high-SNR verification." : "Scanning specimen tiles to localize anomaly.",
       comp: highMag ? "navigation.pixel_to_stage_delta()" : "navigation.spiral_tiles() + AnomalyDINO"
     };
@@ -1305,14 +1310,19 @@ document.getElementById("runSelect").onchange = (e) => initRun(Number(e.target.v
 
 async function handleUploadedFiles(fileList) {
   let tel = null, trace = null, name = "custom-run";
-  for (const f of fileList) {
-    const txt = await f.text();
-    if (f.name.endsWith(".json")) {
-      tel = JSON.parse(txt);
-      name = tel.challenge_id || f.name.replace(/\.json$/, "");
-    } else if (f.name.endsWith(".jsonl")) {
-      trace = txt.split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+  try {
+    for (const f of fileList) {
+      const txt = await f.text();
+      if (f.name.endsWith(".json")) {
+        tel = JSON.parse(txt);
+        name = tel.challenge_id || f.name.replace(/\.json$/, "");
+      } else if (f.name.endsWith(".jsonl")) {
+        trace = txt.split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+      }
     }
+  } catch (err) {
+    alert("Failed to parse telemetry file: " + (err && err.message ? err.message : err));
+    return;
   }
   if (!trace) { alert("Please include a trace.jsonl file."); return; }
   runs.unshift({ name, telemetry: tel || { challenge_id: name, specimen: "soimems", brief: "Uploaded trace.jsonl" }, trace });
