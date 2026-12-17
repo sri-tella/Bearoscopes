@@ -54,7 +54,7 @@
         </div>
         <div class="stat-card">
           <div class="stat-label">Test &amp; Real-SEM Gates</div>
-          <div class="stat-value">64 Pytest Pass</div>
+          <div class="stat-value">67 Pytest Pass</div>
           <div class="stat-sub">4/4 pyMOE PASS, 47,381 real SEMs (97.27% Carinthia-S)</div>
         </div>
       </div>
@@ -169,7 +169,7 @@
             High-confidence detections execute deterministically (0 wasted VLM calls on scored runs), while novel
             briefs, visual QA (<code>--verify-vlm</code>: 4/4 PASS, $0.008), and closed-loop <code>tool_use</code>
             control (<code>claude-demo</code>: 4/4 PASS, 0 alarms, $0.24) run on <code>claude-sonnet-4-6</code>,
-            plus <code>sem-agent mcp-serve</code>, Apple Silicon <code>Qwen2.5-VL-7B</code>, and Kodiak 72B.
+            plus <code>sem-agent mcp-serve</code>, <strong>Valency MCP</strong> dual-MCP grounding (<a href="valency_literature_grounding.md">16 citations</a>), Apple Silicon <code>Qwen2.5-VL-7B</code>, and Kodiak 72B.
           </p>
         </div>
       </div>
@@ -184,7 +184,7 @@
 cd Bearoscopes
 uv sync
 
-# Run full offline unit, alignment, metrology, defect-hunt, MCP, and replay test suite (64 passed, 2 skipped)
+# Run full offline unit, alignment, metrology, defect-hunt, MCP, and replay test suite (67 passed, 2 skipped)
 uv run --no-sync pytest -q
 
 # Run 20-task offline physics twin benchmark (16 Challenge 3.3 + 4 Challenge 3.2 tasks)
@@ -236,6 +236,11 @@ uv run --no-sync python scripts/validate_pymoe_geometry.py</code></pre>
               <td>Hybrid neuro-symbolic control with verified <code>claude-sonnet-4-6</code> native <code>tool_use</code> closed-loop SEM control (<strong>4/4 PASS, 0 alarms</strong>), visual QA (<strong>4/4 PASS</strong>), and stdio <strong>MCP server</strong>.</td>
             </tr>
             <tr>
+              <td><strong>Best Use of Valency MCP</strong></td>
+              <td>Valency</td>
+              <td>Live dual-MCP session (<code>bearoscopes-sem-agent</code> + <code>valency-mcp</code> at <code>https://mcp.valency.io</code>) running <strong>4/4 SEM MCP tasks</strong> (962.36 mean score, 0 alarms) grounded by <strong>16 real papers + BibTeX</strong> (<a href="valency_literature_grounding.md">Valency Grounding Report</a>).</td>
+            </tr>
+            <tr>
               <td><strong>Thermo Fisher Scientific Award (USA Region)</strong></td>
               <td>Thermo Fisher Scientific</td>
               <td><strong>USA-based team (Baylor University, TX)</strong> delivering locked-<code>auto*</code> autonomous SEM inspection and metrology with <strong>0 touch alarms</strong> and <strong>0 charging</strong>.</td>
@@ -258,7 +263,7 @@ uv run --no-sync python scripts/validate_pymoe_geometry.py</code></pre>
             <tr>
               <td><strong>NTT DATA &amp; npj Computational Materials Awards</strong></td>
               <td>NTT DATA / npj Computational Materials</td>
-              <td>Reproducible offline SEM physics twin (<strong>20/20 PASS</strong>), <strong>4/4 <code>pyMOE</code> optics</strong> checks (0.011%&ndash;2.011% error), and <strong>64 <code>pytest</code> checks</strong>.</td>
+              <td>Reproducible offline SEM physics twin (<strong>20/20 PASS</strong>), <strong>4/4 <code>pyMOE</code> optics</strong> checks (0.011%&ndash;2.011% error), and <strong>67 <code>pytest</code> checks</strong>.</td>
             </tr>
           </tbody>
         </table>
