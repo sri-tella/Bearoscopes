@@ -25,6 +25,22 @@
 
 ---
 
+## Targeted Hackathon Awards
+
+| Award | Sponsor | Why Bearoscopes Qualifies |
+|---|---|---|
+| **Quantum Design Award (Overall Winner)** | Quantum Design | Full-stack autonomous SEM execution across both Challenge 3.2 (**9/9 solved, Rank #2, 8,528.85/9,000**) and Challenge 3.3 (**16/16 offline metrology**), **47,381** real SEM benchmark images, and live Three.js/WebGL telemetry replay |
+| **Covalent Award** | Covalent Metrology | Automated semiconductor & nanophotonic failure analysis (`hunt-*`) plus **16 quantitative metrology tasks** (ASIC M1–M4 widths, buried pads, MEMS combs, photonic gratings, metalens pillars) within 1–4% tolerance |
+| **The QD Beyond The Surface Award** | Quantum Design | Physics-routed **20–25 kV BSE subsurface penetration** exposing buried ASIC pads/tracks and waveguides beneath passivation/heaters, plus **eucentric tilt 3D height & step-wall recovery** (`H = L_proj / sin(tilt)`) |
+| **Best Agent-Driven Instrument Project (+ Overall)** | Anthropic | Hybrid neuro-symbolic architecture with verified `claude-sonnet-4-6` native `tool_use` closed-loop SEM control (**4/4 PASS, 0 touch alarms**), visual QA verification (`--verify-vlm` **4/4 PASS**), and stdio **MCP server** (`sem-agent mcp-serve`) |
+| **Thermo Fisher Scientific Award (USA Region)** | Thermo Fisher Scientific | **USA-based team (Baylor University, TX)** delivering locked-`auto*` autonomous SEM inspection and subpixel semiconductor metrology with **0 touch alarms** and **0 charging** |
+| **Outstanding Application of AI to Microscopy** | Theia Scientific | `AnomalyDINO` (`dinov2_vits14`), multi-tier VLM routing (Claude, local Apple Silicon `Qwen2.5-VL-7B`, Kodiak 72B, MiniMax), and evaluation across **47,381 real public SEM images** (`97.27%` Carinthia-S hit rate, `94.82%` UniEM-3M acc) |
+| **JEOL Award** | JEOL | Training-free 4-phase electron-column alignment with all `auto*` disabled (11-action multiplexed gun transmission, aperture wobble, stigmator centering, WD-prior stigmation, parabolic focus) |
+| **Best Student Team** | MSA Student Council | Student team at **Baylor University (Waco, TX, USA)** releasing reproducible MIT-licensed open-source code, physics twin, and interactive WebGL viewer |
+| **NTT DATA Award & npj Computational Materials Award** | NTT DATA / npj Computational Materials | Reproducible offline physics twin (**20/20 PASS**), **4/4 `pyMOE` diffractive optics** checks (`0.011%`–`2.011%` error), and **64 automated `pytest` checks** |
+
+---
+
 ## Unified System Architecture
 
 1. **Deterministic Task Compiler (`src/sem_agent/task_spec.py`):** Compiles challenge briefs into an immutable `TaskSpec` in `<1 ms`, binding specimen, `TaskKind`, tolerance, and detector/HV/tilt policy, with VLM fallback for novel prompts.
