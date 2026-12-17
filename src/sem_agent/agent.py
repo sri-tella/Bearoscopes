@@ -950,7 +950,7 @@ class UniversalSEMAgent:
                         coarse_mag=6000.0,
                         fine_mag=12000.0,
                         dwell=(1.0e-6 if is_m4 else 1.5e-6),
-                        recovery_thresh=0.0,
+                        recovery_thresh=(0.75 if is_m4 else 0.0),
                     )
                     final_mag = 6500.0 if 0.0 < det_hq.equiv_diameter_m < 0.55e-6 else 4500.0
                     env.set(mag=final_mag)

@@ -842,7 +842,7 @@ class MicroscopeAligner:
         if bs < recovery_thresh and not env.budget_exhausted():
             rec_f = wd - 8.0e-5
             if env.has_control("focus"):
-                env.set(focus=rec_f)
+                env.set(focus=rec_f, stigX=0.0, stigY=0.0)
             for sk in ("stigX", "stigY"):
                 if env.has_control(sk) and not env.budget_exhausted():
                     lo_b, hi_b = _axis_bounds(sk)
