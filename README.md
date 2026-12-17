@@ -71,7 +71,9 @@
 | **Total** | **3 specimens** | **4 closed-loop modalities** | **4/4 PASS** | `0` alarms | **26** | — | **86.51s** | **`$0.2438`** |
 
 2. **Visual QA Overlay Verification (`--llm claude --verify-vlm --limit 4 --no-dino`):** **4/4 PASS** (`3,622.3` score, `4` Claude overlay QA calls, `$0.0080` total cost, `4.71s` LLM latency).
-3. **Stdio MCP Server (`sem-agent mcp-serve`):** Exposes `sem_list_tasks`, `sem_compile_brief`, `sem_run_offline_task`, and `sem_check_safety_bounds` over JSON-RPC 2.0 for Claude Desktop, Claude Code, or other MCP hosts.
+3. **Dual-MCP Integration (`.mcp.json`: `bearoscopes-sem-agent` + `valency-mcp`):**
+   - `sem-agent mcp-serve` exposes `sem_list_tasks`, `sem_compile_brief`, `sem_run_offline_task`, and `sem_check_safety_bounds` over JSON-RPC 2.0 stdio.
+   - `.mcp.json` pairs `bearoscopes-sem-agent` with **Valency MCP** (`https://labs.valency.io/mcp`), and `sem-agent valency-ground` automates SEM MCP execution + Valency scientific literature grounding once authenticated via OAuth.
 
 ---
 
@@ -138,8 +140,9 @@ uv run --no-sync sem-agent benchmark-local --llm rule --no-dino
 uv run --no-sync sem-agent benchmark-local --llm claude --verify-vlm --limit 4 --no-dino
 uv run --no-sync sem-agent claude-demo --tasks um-mems-width,um-asic-pad,um-tilt-height,hunt-broken-wire --seed 101
 
-# Launch stdio MCP server for Claude Desktop / MCP hosts
+# Launch stdio MCP server or run dual-MCP Valency literature grounding (after Valency OAuth)
 uv run --no-sync sem-agent mcp-serve
+uv run --no-sync sem-agent valency-ground --dry-run-prompt
 
 # Validate pyMOE diffractive optics & semi-synthetic defect composites
 uv run --no-sync python scripts/validate_pymoe_geometry.py

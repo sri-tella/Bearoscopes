@@ -316,6 +316,29 @@ def _cmd_mcp_serve(args: argparse.Namespace) -> int:
     return serve_stdio()
 
 
+def _cmd_valency_ground(args: argparse.Namespace) -> int:
+    from sem_agent.valency_client import DUAL_MCP_CLAUDE_PROMPT, ValencyAuthError, ValencyMCPClient, run_dual_mcp_grounding
+
+    if args.dry_run_prompt:
+        print("1. Launch Claude Code in this directory and authenticate `valency-mcp` once via `/mcp`:")
+        print("     claude")
+        print("2. Paste this dual-MCP prompt:")
+        print("---")
+        print(DUAL_MCP_CLAUDE_PROMPT)
+        return 0
+
+    tasks = [s.strip() for s in args.tasks.split(",") if s.strip()]
+    with ValencyMCPClient(url=args.url) as client:
+        try:
+            rep = run_dual_mcp_grounding(tasks, seed=args.seed, client=client, output_md=Path(args.output))
+        except ValencyAuthError as exc:
+            print(f"Auth required: {exc}", file=sys.stderr)
+            print("\nInteractive Claude Code dual-MCP prompt:\n" + DUAL_MCP_CLAUDE_PROMPT, file=sys.stderr)
+            return 2
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sem-agent", description="Universal SEM Autonomous Agent CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -372,6 +395,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mcp = sub.add_parser("mcp-serve", help="Run stdio MCP server exposing offline SEM tools")
     p_mcp.set_defaults(func=_cmd_mcp_serve)
+
+    p_val = sub.add_parser("valency-ground", help="Run dual-MCP SEM execution + Valency MCP literature grounding")
+    p_val.add_argument("--tasks", default="um-mems-width,um-asic-pad,um-tilt-height,hunt-broken-wire")
+    p_val.add_argument("--seed", type=int, default=101)
+    p_val.add_argument("--output", default="docs/valency_literature_grounding.md")
+    p_val.add_argument("--url", default="https://labs.valency.io/mcp")
+    p_val.add_argument("--dry-run-prompt", action="store_true", help="Print interactive Claude Code dual-MCP OAuth prompt")
+    p_val.set_defaults(func=_cmd_valency_ground)
 
     return p
 

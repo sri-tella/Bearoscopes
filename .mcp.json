@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "bearoscopes-sem-agent": {
+      "command": "uv",
+      "args": ["run", "--no-sync", "sem-agent", "mcp-serve"]
+    },
+    "valency-mcp": {
+      "type": "http",
+      "url": "https://labs.valency.io/mcp"
+    }
+  }
+}
