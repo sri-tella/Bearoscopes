@@ -24,7 +24,7 @@ Every task starts off-center with severe column misalignment, defocus, stage til
 ## 2. Unified Architecture & Physics-Aware Acquisition
 
 ### 2.1 Deterministic Task Compilation & Safety Wrapper
-- **Zero-Latency Compiler (`src/sem_agent/task_spec.py`):** Compiles any challenge brief into an immutable `TaskSpec` in under 1 ms (`0` LLM calls), binding specimen identity, `TaskKind`, tolerance, and imaging physics policy (surface ETD, buried high-kV BSE, or tilted projection).
+- **Zero-Latency Compiler (`src/sem_agent/task_spec.py`):** Compiles any challenge brief into an immutable `TaskSpec` in under 1 ms, binding specimen identity, `TaskKind`, tolerance, and imaging physics policy (surface ETD, buried high-kV BSE, or tilted projection).
 - **Instrument Guardrails (`src/sem_agent/env_wrapper.py`):** Enforces `schema()` bounds on every control, holds working distance above `wdMin + 0.5 mm` (`0` touch alarms), handles `429`/`503` backoff, and enforces action/time watchdogs.
 
 ### 2.2 4-Phase Alignment Without `auto*`
@@ -65,7 +65,7 @@ All 16 routines in `src/sem_agent/perception/metrology.py` operate on 16-bit raw
 | `um-lens-pillar-diameter` | `metalens` | Pillar top diameter | ETD High-Mag | 3.0% | 0.14% | 32 |
 
 ### Key Verification Results
-- **20-Task Offline Physics Twin Benchmark (`benchmark-local --llm rule --no-dino`):** **20/20 PASS** (`18,174.7 / 20,000` total score, `0` LLM calls). All 16 Challenge 3.3 tasks pass within `0.02%` to `2.78%` relative error in `27` to `55` actions (`0.57s` to `1.25s` per task).
+- **20-Task Offline Physics Twin Benchmark (`benchmark-local --llm rule --no-dino`):** **20/20 PASS** (`18,174.7 / 20,000` total score). All 16 Challenge 3.3 tasks pass within `0.02%` to `2.78%` relative error in `27` to `55` actions (`0.57s` to `1.25s` per task).
 - **Diffractive Optics Validation (`INLnano/pyMOE`):** **4/4 PASS** (`fresnel_lens_diameter` `0.298%`, `grating_pitch` `0.018%`, `grating_duty` `2.011%`, `lattice_period` `0.146%`).
 - **Automated Test Suite (`pytest -q`):** **59 passed, 2 skipped** covering column alignment, all 16 metrology tasks, 4 defect hunt tasks, real-SEM metrology edge cases, controller safety guards, and 18 scored archive replays.
 - **Unscored Locked-`auto*` Remote Sandbox Probe:** Validated live remote microscope acquisition with all `auto*` actions blocked (`0` touch alarms across verified `soimems`, `photonic`, `asic`, and `metalens` runs in `23` to `62` actions).

@@ -8,7 +8,7 @@ Use these concise recording guides to capture clean, legible ~2-minute videos fo
 
 **Visual Deck / Screen Order:**
 1. **0:00 - 0:15 (Hook & Result):** Open [https://sri-tella.github.io/Bearoscopes/challenge-3-2.html](https://sri-tella.github.io/Bearoscopes/challenge-3-2.html).
-   - Script: "Hi, I am [Name] from Team Bearoscopes. For Challenge 3.2, SEM Defect Hunt, our autonomous agent solved all 9 defect hunt challenges on one-attempt scored evaluation, reaching a Team Best of 8,528.85 out of 9,000 for Rank #2 overall, with zero touch alarms, zero charging, and zero LLM calls."
+   - Script: "Hi, I am [Name] from Team Bearoscopes. For Challenge 3.2, SEM Defect Hunt, our autonomous agent solved all 9 defect hunt challenges on one-attempt scored evaluation, reaching a Team Best of 8,528.85 out of 9,000 for Rank #2 overall, with zero touch alarms and zero charging."
 2. **0:15 - 0:45 (Problem & Alignment):** Zoom into `pipeline_3_2_defect_hunt.png` (stages 1 to 3).
    - Script: "Every task starts misaligned and out of focus with all built-in microscope auto routines locked, and a hard cap of 150 actions and 600 simulated seconds. Our agent first runs an 11-action multiplexed column alignment for gun transmission, aperture wobble, and stigmator centering, then calibrates stigmation at the working-distance prior before sweeping focus so periodic structures never fall into a sagittal focus trap. Frames stream over a rolling 100%-coverage WebSocket buffer with 2x2 FFT decimation, matching HTTP GET /image at 0.0 mean difference."
 3. **0:45 - 1:25 (Routed Subpixel Detectors):** Pan across Stage 4 of the diagram and show a 4-panel forensic image from `runs/scored_liam_hunt-particle-size/` or `runs/scored_liam_hunt-track-crack/`.

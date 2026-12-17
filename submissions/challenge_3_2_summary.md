@@ -10,7 +10,7 @@
 
 Challenge 3.2 (`sem-defect-hunt`) evaluates autonomous scanning electron microscope (SEM) agents across 9 physical defect localization and quantitative measurement tasks (`hunt-patch-unetched`, `hunt-patch-etched`, `hunt-pad-crack`, `hunt-particle-find`, `hunt-particle-size`, `hunt-track-short`, `hunt-track-crack`, `hunt-gap-particle`, and `hunt-cone-angle`). Each scored challenge starts far from the target with severe column misalignment, defocus, astigmatism, stage tilt, and scan rotation, while locking all built-in microscope `auto*` routines (`autoFocus`, `autoStig`, `autoCB`, `autoSource`, `autoLens`, `autoStigCentre`). Every operator receives **one attempt per task** with no restarts under a strict budget of **150 actions** and **600 simulated seconds**, including the final submission action.
 
-Team Bearoscopes built a unified hybrid computer-vision and multi-tier vision-language agent (`UniversalSEMAgent`) that solved **9/9 tasks on scored one-attempt evaluation** with a **Team Best score of 8,528.85 / 9,000 (Rank #2 overall)**, **0 touch alarms**, **0 charging artifacts**, and **0 LLM calls** on the scored runs.
+Team Bearoscopes built a unified hybrid computer-vision and multi-tier vision-language agent (`UniversalSEMAgent`) that solved **9/9 tasks on scored one-attempt evaluation** with a **Team Best score of 8,528.85 / 9,000 (Rank #2 overall)**, **0 touch alarms**, and **0 charging artifacts** on the scored runs.
 
 ![Challenge 3.2 Pipeline Overview](../docs/assets/pipeline_3_2_defect_hunt.png)
 
@@ -35,7 +35,7 @@ Each task compiles deterministically in under 1 ms (`src/sem_agent/task_spec.py`
 4. **Buried ASIC M3 Short & M4 Track Crack (`hunt-track-short`, `hunt-track-crack`):** A 5-column stepped-window matched filter isolates M3 vs. M4 passivation bands under `20 kV` BSE imaging; symmetric `|f_blur - row_med|` fusion and orientation/border guards pinpoint shorts and severed metal tracks within 0.6 um.
 5. **MEMS Electrode Gap Particle (`hunt-gap-particle`):** Comb-bank detector with square-pit core rejection and a `1400x` `relaxed=True` fallback finds sub-micron particles between comb fingers (`940.50` pts).
 6. **Pillar Cone Angle (`hunt-cone-angle`):** Median 2D affine lattice folding across 48 to 63 unit cells plus 8-sector radial edge calibration (`14.40 nm` PSF offset) recovers pillar sidewall taper angle (`895.80` pts).
-7. **Multi-Tier VLM Verification:** High-confidence detections skip VLM calls entirely (`0` LLM calls on scored runs), while ambiguous cases can route to local Apple Silicon (`Qwen2.5-VL-7B-Instruct-4bit`), MiniMax VLM, or Claude Sonnet.
+7. **Multi-Tier VLM Verification:** High-confidence detections execute deterministically, while ambiguous cases can route to local Apple Silicon (`Qwen2.5-VL-7B-Instruct-4bit`), MiniMax VLM, or Claude Sonnet.
 
 ---
 

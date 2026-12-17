@@ -40,7 +40,7 @@
         <div class="stat-card">
           <div class="stat-label">Challenge 3.2 Scored</div>
           <div class="stat-value">8,528.85 / 9,000</div>
-          <div class="stat-sub">9/9 solved, Rank #2 overall, 0 alarms, 0 LLM calls</div>
+          <div class="stat-sub">9/9 solved, Rank #2 overall, 0 alarms</div>
         </div>
         <div class="stat-card">
           <div class="stat-label">Challenge 3.3 Unified</div>
@@ -150,7 +150,7 @@
         <div class="card">
           <h3>Task Compiler &amp; Safety</h3>
           <p>
-            <code>src/sem_agent/task_spec.py</code> compiles natural-language briefs in under 1 ms with 0 LLM calls.
+            <code>src/sem_agent/task_spec.py</code> compiles natural-language briefs in under 1 ms.
             <code>src/sem_agent/env_wrapper.py</code> clamps controls to live <code>schema()</code> bounds, holds
             <code>wd &gt;= wdMin + 0.5 mm</code>, handles <code>429/503</code> backoff, and runs an 85% budget watchdog.
           </p>
@@ -166,7 +166,7 @@
         <div class="card">
           <h3>Multi-Tier VLM &amp; Perception</h3>
           <p>
-            High-confidence detections execute deterministically (0 LLM calls on scored runs), backed by
+            High-confidence detections execute deterministically, backed by
             <code>AnomalyDINO</code> (<code>dinov2_vits14</code>), periodic self-subtraction, local Apple Silicon
             <code>Qwen2.5-VL-7B</code>, MiniMax VLM, and Claude Sonnet rescue.
           </p>
