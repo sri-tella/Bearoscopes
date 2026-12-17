@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Challenge 3.3: Universal SEM Metrology - Team Bearoscopes</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">Team <span>Bearoscopes</span> | SEM Autonomous Agent</a>
+      <nav class="nav">
+        <a href="index.html">Overview</a>
+        <a href="challenge-3-2.html">Challenge 3.2 (Defect Hunt)</a>
+        <a class="active" href="challenge-3-3.html">Challenge 3.3 (Metrology)</a>
+        <a href="https://github.com/sri-tella/Bearoscopes/blob/sem-agent/submissions/challenge_3_3_summary.md" target="_blank" rel="noopener">Markdown Summary</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="kicker">Challenge 3.3 | universal-sem-metrology</div>
+      <h1>Universal SEM Metrology: 16 Tasks Across 4 Specimens</h1>
+      <p class="lead">
+        A single unified metrology algorithm handling all 16 quantitative measurement tasks across
+        SOI-MEMS, Photonic PIC, ASIC, and Metalens specimens under 1% to 4% error tolerances, one attempt per task,
+        and all microscope <code>auto*</code> routines disabled.
+      </p>
+      <div class="cta-row no-print">
+        <button class="btn btn-primary" onclick="window.print()">Print / Save 1-2 Page PDF</button>
+        <a class="btn btn-secondary" href="index.html">Back to Overview</a>
+        <a class="btn btn-secondary" href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">GitHub Repo</a>
+      </div>
+      <div class="badge-row">
+        <div class="stat-card">
+          <div class="stat-label">Offline Physics Twin</div>
+          <div class="stat-value">16 / 16 PASS</div>
+          <div class="stat-sub">0.02% to 2.78% relative error (27 to 55 acts)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Specimens Covered</div>
+          <div class="stat-value">4 Domains</div>
+          <div class="stat-sub">SOI-MEMS, Photonic PIC, ASIC, Metalens</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">pyMOE Optics Gate</div>
+          <div class="stat-value">4 / 4 PASS</div>
+          <div class="stat-sub">0.018% to 2.011% error vs analytical geometry</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Test Suite</div>
+          <div class="stat-value">59 Pytest Pass</div>
+          <div class="stat-sub">Locked-auto sandbox probe with 0 touch alarms</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main>
+    <section class="section">
+      <div class="section-header">
+        <h2>Challenge 3.3 Unified Metrology Pipeline</h2>
+        <span>Click diagram to zoom</span>
+      </div>
+      <div class="diagram-frame">
+        <img src="assets/pipeline_3_3_metrology.png" alt="Challenge 3.3 Universal SEM Metrology unified pipeline" onclick="openLightbox(this.src, this.alt)" />
+        <p class="diagram-caption">
+          <strong>Figure 1:</strong> Deterministic brief compilation routes each task through 4-phase autonomous
+          alignment and physics-appropriate SEM acquisition (ETD surface, 20 to 25 kV BSE subsurface, or eucentric
+          tilt projection) into 16 subpixel metrology routines.
+        </p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>Physics-Aware Acquisition Modes</h2>
+      </div>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Surface Topography (4 to 10 kV ETD)</h3>
+          <p>
+            Resolves crisp top-edge profiles on SOI-MEMS comb fingers, photonic grating teeth, and sub-micron
+            metalens pillars while preventing dielectric charging.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Buried Subsurface (20 to 25 kV BSE)</h3>
+          <p>
+            High-energy backscattered electrons penetrate passivation oxide to expose full buried aluminium bond pads,
+            ASIC M1 to M4 layers, and spiral waveguides beneath metal heaters.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Eucentric Tilt Projection</h3>
+          <p>
+            Tilts the stage (0.60 to 0.785 rad) and de-projects double-rim MEMS finger heights and photonic cladding
+            oxide-to-SiN step ratios via <code>H = L_proj / sin(tilt)</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>Complete 16-Task Metrology Matrix &amp; Offline Twin Verification</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Challenge ID</th>
+              <th>Specimen</th>
+              <th>Measurement Target</th>
+              <th>Physics Mode</th>
+              <th class="num">Max Tol</th>
+              <th class="num">Offline Error</th>
+              <th class="num">Acts</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>um-mems-width</code></td>
+              <td>soimems</td>
+              <td>Electrode finger width</td>
+              <td>ETD Surface</td>
+              <td class="num">2.0%</td>
+              <td class="num highlight">0.26%</td>
+              <td class="num">54</td>
+            </tr>
+            <tr>
+              <td><code>um-mems-pitch</code></td>
+              <td>soimems</td>
+              <td>Moving-finger pitch</td>
+              <td>ETD Surface</td>
+              <td class="num">1.0%</td>
+              <td class="num highlight">0.09%</td>
+              <td class="num">55</td>
+            </tr>
+            <tr>
+              <td><code>um-mems-gap</code></td>
+              <td>soimems</td>
+              <td>Narrow electrode gap</td>
+              <td>ETD Surface</td>
+              <td class="num">3.0%</td>
+              <td class="num highlight">1.17%</td>
+              <td class="num">53</td>
+            </tr>
+            <tr>
+              <td><code>um-tilt-height</code></td>
+              <td>soimems</td>
+              <td>True finger height</td>
+              <td>ETD + Tilt</td>
+              <td class="num">3.0%</td>
+              <td class="num highlight">0.34%</td>
+              <td class="num">54</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-grating-pitch</code></td>
+              <td>photonic</td>
+              <td>Grating coupler pitch</td>
+              <td>ETD Surface</td>
+              <td class="num">1.0%</td>
+              <td class="num highlight">0.47%</td>
+              <td class="num">32</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-grating-duty</code></td>
+              <td>photonic</td>
+              <td>Grating duty cycle</td>
+              <td>ETD Surface</td>
+              <td class="num">3.0%</td>
+              <td class="num highlight">0.98%</td>
+              <td class="num">30</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-spiral-pitch</code></td>
+              <td>photonic</td>
+              <td>Buried spiral waveguide pitch</td>
+              <td>25 kV BSE</td>
+              <td class="num">2.0%</td>
+              <td class="num highlight">0.09%</td>
+              <td class="num">53</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-cladding</code></td>
+              <td>photonic</td>
+              <td>Oxide wall / SiN ratio</td>
+              <td>ETD + Tilt</td>
+              <td class="num">4.0%</td>
+              <td class="num highlight">2.78%</td>
+              <td class="num">28</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-pad</code></td>
+              <td>asic</td>
+              <td>Buried bond pad side length</td>
+              <td>25 kV BSE</td>
+              <td class="num">1.5%</td>
+              <td class="num highlight">0.05%</td>
+              <td class="num">27</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m1-width</code></td>
+              <td>asic</td>
+              <td>M1 track width (band 1)</td>
+              <td>25 kV BSE</td>
+              <td class="num">4.0%</td>
+              <td class="num highlight">1.63%</td>
+              <td class="num">35</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m2-width</code></td>
+              <td>asic</td>
+              <td>M2 track width (band 2)</td>
+              <td>25 kV BSE</td>
+              <td class="num">4.0%</td>
+              <td class="num highlight">0.70%</td>
+              <td class="num">33</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m3-width</code></td>
+              <td>asic</td>
+              <td>M3 track width (band 3)</td>
+              <td>25 kV BSE</td>
+              <td class="num">2.5%</td>
+              <td class="num highlight">0.02%</td>
+              <td class="num">34</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m4-width</code></td>
+              <td>asic</td>
+              <td>M4 track width (band 4)</td>
+              <td>25 kV BSE</td>
+              <td class="num">2.0%</td>
+              <td class="num highlight">0.43%</td>
+              <td class="num">28</td>
+            </tr>
+            <tr>
+              <td><code>um-lens-diameter</code></td>
+              <td>metalens</td>
+              <td>Metalens outer diameter</td>
+              <td>ETD Surface</td>
+              <td class="num">1.0%</td>
+              <td class="num highlight">0.04%</td>
+              <td class="num">28</td>
+            </tr>
+            <tr>
+              <td><code>um-lens-period</code></td>
+              <td>metalens</td>
+              <td>Square test lattice period</td>
+              <td>ETD Surface</td>
+              <td class="num">1.5%</td>
+              <td class="num highlight">0.04%</td>
+              <td class="num">32</td>
+            </tr>
+            <tr>
+              <td><code>um-lens-pillar-diameter</code></td>
+              <td>metalens</td>
+              <td>Pillar top diameter</td>
+              <td>ETD High-Mag</td>
+              <td class="num">3.0%</td>
+              <td class="num highlight">0.14%</td>
+              <td class="num">32</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>Diffractive Optics &amp; Live Sandbox Verification</h2>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>INLnano/pyMOE Validation (4/4 PASS)</h3>
+          <ul class="clean">
+            <li><code>fresnel_lens_diameter</code>: 0.298% relative error</li>
+            <li><code>grating_pitch</code>: 0.018% relative error</li>
+            <li><code>grating_duty</code>: 2.011% relative error</li>
+            <li><code>lattice_period</code>: 0.146% relative error</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Unscored Locked-<code>auto*</code> Live Sandbox</h3>
+          <p>
+            Verified end-to-end alignment, detector switching, and subpixel metrology against the live Virtual SEM
+            server with all <code>auto*</code> actions blocked across <code>soimems</code>, <code>photonic</code>,
+            <code>asic</code>, and <code>metalens</code> (<code>23</code> to <code>62</code> actions, <code>0</code> touch alarms).
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    Team Bearoscopes | Challenge 3.3 (Universal SEM Metrology) | <a href="index.html">Back to Project Home</a>
+  </footer>
+
+  <div class="lightbox" id="lightbox" onclick="closeLightbox()">
+    <img id="lightbox-img" src="" alt="" />
+  </div>
+  <script>
+    function openLightbox(src, alt) {
+      var lb = document.getElementById("lightbox");
+      var img = document.getElementById("lightbox-img");
+      img.src = src;
+      img.alt = alt;
+      lb.classList.add("open");
+    }
+    function closeLightbox() {
+      document.getElementById("lightbox").classList.remove("open");
+    }
+  </script>
+</body>
+</html>

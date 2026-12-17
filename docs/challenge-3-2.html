@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Challenge 3.2: SEM Defect Hunt - Team Bearoscopes</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">Team <span>Bearoscopes</span> | SEM Autonomous Agent</a>
+      <nav class="nav">
+        <a href="index.html">Overview</a>
+        <a class="active" href="challenge-3-2.html">Challenge 3.2 (Defect Hunt)</a>
+        <a href="challenge-3-3.html">Challenge 3.3 (Metrology)</a>
+        <a href="https://github.com/sri-tella/Bearoscopes/blob/sem-agent/submissions/challenge_3_2_summary.md" target="_blank" rel="noopener">Markdown Summary</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="kicker">Challenge 3.2 | sem-defect-hunt</div>
+      <h1>SEM Defect Hunt: 9/9 Solved, Rank #2 (8,528.85 / 9,000)</h1>
+      <p class="lead">
+        Autonomous localization and quantitative measurement of 9 physical semiconductor and photonic defects
+        with all built-in microscope <code>auto*</code> routines locked, 150 actions, 600 simulated seconds, and
+        one scored attempt per task.
+      </p>
+      <div class="cta-row no-print">
+        <button class="btn btn-primary" onclick="window.print()">Print / Save 1-2 Page PDF</button>
+        <a class="btn btn-secondary" href="index.html">Back to Overview</a>
+        <a class="btn btn-secondary" href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">GitHub Repo</a>
+      </div>
+      <div class="badge-row">
+        <div class="stat-card">
+          <div class="stat-label">Team Best Score</div>
+          <div class="stat-value">8,528.85 / 9,000</div>
+          <div class="stat-sub">Official Rank #2 on server leaderboard</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Completion &amp; Safety</div>
+          <div class="stat-value">9 / 9 Solved</div>
+          <div class="stat-sub">0 touch alarms, 0 charging, 0 LLM calls</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Live Practice Gate</div>
+          <div class="stat-value">18 / 18 PASS</div>
+          <div class="stat-sub">Two full 9-task practice sweeps before scoring</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Real SEM Generalization</div>
+          <div class="stat-value">97.27% Hit</div>
+          <div class="stat-sub">Carinthia-S (4,365 images), 47,381 total evaluated</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main>
+    <section class="section">
+      <div class="section-header">
+        <h2>End-to-End Challenge 3.2 Pipeline</h2>
+        <span>Click diagram to zoom</span>
+      </div>
+      <div class="diagram-frame">
+        <img src="assets/pipeline_3_2_defect_hunt.png" alt="Challenge 3.2 SEM Defect Hunt autonomous pipeline" onclick="openLightbox(this.src, this.alt)" />
+        <p class="diagram-caption">
+          <strong>Figure 1:</strong> Five-stage defect hunting pipeline from misaligned start through 11-action
+          multiplexed column alignment, WebSocket stream frame assembly, routed subpixel detectors, and
+          high-confidence scored submission.
+        </p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>Core Technical Innovations</h2>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>1. Fast Alignment &amp; Sagittal Trap Prevention</h3>
+          <ul class="clean">
+            <li><strong>11-Action Column Alignment:</strong> Optimizes gun transmission (<code>gtX/Y</code>, <code>gsX/Y</code>), aperture wobble (<code>apX/Y</code>), and stigmator centering (<code>scX/Y</code>) via live readout derivatives.</li>
+            <li><strong>WD-Prior Stigmation:</strong> Calibrates stigmation at the working-distance prior using a 5-point coarse grid before focus sweeps, eliminating sagittal focus traps on periodic tracks and lattices.</li>
+            <li><strong>Zero Collisions:</strong> <code>SEMEnvWrapper</code> enforces <code>wd &gt;= wdMin + 0.5 mm</code> and triggers an 85% budget watchdog.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>2. Frame Integrity &amp; Subpixel Detectors</h3>
+          <ul class="clean">
+            <li><strong>WebSocket Stream Assembly:</strong> Rolling 100%-coverage <code>StreamFrameBuffer</code> with 25 ms drain matches HTTP <code>GET /image</code> at <code>0.0</code> MAD; automatic 2x2 FFT decimation removes block-repeat Nyquist artifacts.</li>
+            <li><strong>9 Routed Detectors:</strong> Overview metalens fast-path (19 to 31 actions), leave-one-out pad template residual, 140x compact sphere locator + 360-ray unclipped deconvolution, 5-column ASIC M3/M4 filters, MEMS gap-particle search, and 2D affine lattice cone-angle folding.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>Official Scored One-Attempt Results (Team Bearoscopes)</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Challenge ID</th>
+              <th class="num">Sri (9/9)</th>
+              <th class="num">Nick (8/9)</th>
+              <th class="num">Liam (9/9)</th>
+              <th class="num">Liam Acts / Wall</th>
+              <th class="num">Team Best</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>hunt-patch-unetched</code></td>
+              <td class="num">811.77</td>
+              <td class="num">907.70</td>
+              <td class="num highlight">971.83</td>
+              <td class="num">31 / 32.9s</td>
+              <td class="num highlight">971.83</td>
+            </tr>
+            <tr>
+              <td><code>hunt-patch-etched</code></td>
+              <td class="num">963.05</td>
+              <td class="num">726.89</td>
+              <td class="num highlight">974.99</td>
+              <td class="num">19 / 20.9s</td>
+              <td class="num highlight">974.99</td>
+            </tr>
+            <tr>
+              <td><code>hunt-pad-crack</code></td>
+              <td class="num">918.74</td>
+              <td class="num highlight">935.24</td>
+              <td class="num">923.91</td>
+              <td class="num">70 / 81.0s</td>
+              <td class="num highlight">935.24</td>
+            </tr>
+            <tr>
+              <td><code>hunt-particle-find</code></td>
+              <td class="num">943.39</td>
+              <td class="num">926.40</td>
+              <td class="num highlight">965.80</td>
+              <td class="num">39 / 44.2s</td>
+              <td class="num highlight">965.80</td>
+            </tr>
+            <tr>
+              <td><code>hunt-particle-size</code></td>
+              <td class="num">738.18</td>
+              <td class="num">702.83</td>
+              <td class="num highlight">965.50</td>
+              <td class="num">39 / 47.4s</td>
+              <td class="num highlight">965.50</td>
+            </tr>
+            <tr>
+              <td><code>hunt-track-short</code></td>
+              <td class="num">823.90</td>
+              <td class="num">853.70</td>
+              <td class="num highlight">948.30</td>
+              <td class="num">61 / 71.5s</td>
+              <td class="num highlight">948.30</td>
+            </tr>
+            <tr>
+              <td><code>hunt-track-crack</code></td>
+              <td class="num">901.43</td>
+              <td class="num">895.40</td>
+              <td class="num highlight">930.89</td>
+              <td class="num">78 / 85.8s</td>
+              <td class="num highlight">930.89</td>
+            </tr>
+            <tr>
+              <td><code>hunt-gap-particle</code></td>
+              <td class="num">909.29</td>
+              <td class="num">0.00</td>
+              <td class="num highlight">940.50</td>
+              <td class="num">67 / 75.7s</td>
+              <td class="num highlight">940.50</td>
+            </tr>
+            <tr>
+              <td><code>hunt-cone-angle</code></td>
+              <td class="num highlight">895.80</td>
+              <td class="num">834.19</td>
+              <td class="num">891.45</td>
+              <td class="num">47 / 50.4s</td>
+              <td class="num highlight">895.80</td>
+            </tr>
+            <tr class="total-row">
+              <td>Total (9 Tasks)</td>
+              <td class="num">7,905.55</td>
+              <td class="num">6,782.35</td>
+              <td class="num">8,513.17</td>
+              <td class="num">451 / 509.8s</td>
+              <td class="num">8,528.85 (Rank #2)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>Real Public SEM Generalization (47,381 Images)</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Public SEM Dataset</th>
+              <th class="num">Images Evaluated</th>
+              <th>Method</th>
+              <th>Key Verified Metric</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Carinthia-S (Wafer SEM)</td>
+              <td class="num">4,365</td>
+              <td>Batched DINOv2 (<code>dinov2_vits14</code>)</td>
+              <td><strong>97.27%</strong> localization hit rate, <code>0.0 px</code> median peak distance</td>
+            </tr>
+            <tr>
+              <td>UniEM-3M</td>
+              <td class="num">9,106</td>
+              <td>VLM + Watershed</td>
+              <td><strong>94.82%</strong> microscopy type acc, <strong>87.16%</strong> particle density acc</td>
+            </tr>
+            <tr>
+              <td>NFFA-Europe Full</td>
+              <td class="num">25,537</td>
+              <td>VLM + Classical CV</td>
+              <td><strong>73.73%</strong> particle F1 (<strong>92.69%</strong> recall)</td>
+            </tr>
+            <tr>
+              <td>Long-Tailed Wafer SEM</td>
+              <td class="num">625</td>
+              <td>DINOv2 + Qwen2.5-VL</td>
+              <td><strong>0.7974</strong> defect-vs-normal AUC, <strong>83.84%</strong> binary VLM acc (72B)</td>
+            </tr>
+            <tr>
+              <td>BAM-Nanoparticle &amp; EMPS</td>
+              <td class="num">505</td>
+              <td>Watershed de-clumping</td>
+              <td><strong>0.3967</strong> F1 (BAM), <strong>0.3932</strong> F1 (EMPS)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    Team Bearoscopes | Challenge 3.2 (SEM Defect Hunt) | <a href="index.html">Back to Project Home</a>
+  </footer>
+
+  <div class="lightbox" id="lightbox" onclick="closeLightbox()">
+    <img id="lightbox-img" src="" alt="" />
+  </div>
+  <script>
+    function openLightbox(src, alt) {
+      var lb = document.getElementById("lightbox");
+      var img = document.getElementById("lightbox-img");
+      img.src = src;
+      img.alt = alt;
+      lb.classList.add("open");
+    }
+    function closeLightbox() {
+      document.getElementById("lightbox").classList.remove("open");
+    }
+  </script>
+</body>
+</html>

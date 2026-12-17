@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Team Bearoscopes - Universal SEM Autonomous Agent</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">Team <span>Bearoscopes</span> | SEM Autonomous Agent</a>
+      <nav class="nav">
+        <a class="active" href="index.html">Overview</a>
+        <a href="challenge-3-2.html">Challenge 3.2 (Defect Hunt)</a>
+        <a href="challenge-3-3.html">Challenge 3.3 (Metrology)</a>
+        <a href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">GitHub Repo</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="kicker">Machine Learning for Microscopy Hackathon 3</div>
+      <h1>Universal SEM Autonomous Agent</h1>
+      <p class="lead">
+        A hybrid hierarchical computer-vision and vision-language agent built by Team Bearoscopes for autonomous
+        scanning electron microscopy across both <strong>Challenge 3.2 (SEM Defect Hunt)</strong> and
+        <strong>Challenge 3.3 (Universal SEM Metrology)</strong>, with all built-in microscope
+        <code>auto*</code> routines locked.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="challenge-3-2.html">Read Challenge 3.2 Summary</a>
+        <a class="btn btn-primary" href="challenge-3-3.html">Read Challenge 3.3 Summary</a>
+        <a class="btn btn-secondary" href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">View Source on GitHub</a>
+      </div>
+      <div class="badge-row">
+        <div class="stat-card">
+          <div class="stat-label">Challenge 3.2 Scored</div>
+          <div class="stat-value">8,528.85 / 9,000</div>
+          <div class="stat-sub">9/9 solved, Rank #2 overall, 0 alarms, 0 LLM calls</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Challenge 3.3 Unified</div>
+          <div class="stat-value">16 / 16 Tasks</div>
+          <div class="stat-sub">4 specimens, 0.02% to 2.78% offline twin error</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Real SEM Benchmarks</div>
+          <div class="stat-value">47,381 Images</div>
+          <div class="stat-sub">8 public datasets (97.27% Carinthia-S hit rate)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Test &amp; Optics Gates</div>
+          <div class="stat-value">59 Pytest Pass</div>
+          <div class="stat-sub">4/4 pyMOE PASS, 18/18 live practice sweeps PASS</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main>
+    <section class="section" id="overview-diagram">
+      <div class="section-header">
+        <h2>Unified Agent Architecture</h2>
+        <span>Click diagram to zoom</span>
+      </div>
+      <div class="diagram-frame">
+        <img src="assets/overview_architecture.png" alt="Universal SEM Autonomous Agent unified architecture across Challenge 3.2 and Challenge 3.3" onclick="openLightbox(this.src, this.alt)" />
+        <p class="diagram-caption">
+          <strong>Figure 1:</strong> End-to-end hybrid architecture sharing deterministic task compilation,
+          <code>schema()</code> clamping and <code>wdMin</code> collision protection, 4-phase autonomous column alignment,
+          physics-aware acquisition, routed subpixel CV engines, and an optional multi-tier VLM rescue gate.
+        </p>
+      </div>
+    </section>
+
+    <section class="section" id="tracks">
+      <div class="section-header">
+        <h2>Hackathon Tracks</h2>
+        <span>One codebase across both SEM challenges</span>
+      </div>
+      <div class="grid-2">
+        <article class="card">
+          <span class="pill">Challenge 3.2: sem-defect-hunt</span>
+          <h3>SEM Defect Hunt (Rank #2: 8,528.85 / 9,000)</h3>
+          <p>
+            Solves all 9 defect localization and quantitative defect measurement tasks within 150 actions and
+            600 simulated seconds under a single scored attempt per task.
+          </p>
+          <ul class="clean">
+            <li><strong>11-action multiplexed column alignment</strong> + WD-prior stigmation before focus sweeps.</li>
+            <li><strong>Rolling 100%-coverage WebSocket buffer</strong> (0.0 MAD vs HTTP) + 2x2 FFT decimation.</li>
+            <li><strong>9 routed subpixel detectors</strong>: metalens overview fast-path, leave-one-out pad residuals, 360-ray sphere deconvolution, 5-column ASIC M3/M4 filters, MEMS gap particle, and 2D affine cone folding.</li>
+          </ul>
+          <p style="margin-top: 1rem;">
+            <a class="btn btn-outline" href="challenge-3-2.html">Open Challenge 3.2 Report</a>
+          </p>
+        </article>
+
+        <article class="card">
+          <span class="pill teal">Challenge 3.3: universal-sem-metrology</span>
+          <h3>Universal SEM Metrology (16 Tasks, 4 Specimens)</h3>
+          <p>
+            A single unified metrology algorithm handles 16 quantitative feature measurements across
+            SOI-MEMS, Photonic PIC, ASIC, and Metalens specimens with all <code>auto*</code> routines disabled.
+          </p>
+          <ul class="clean">
+            <li><strong>Deterministic compiler (&lt;1 ms)</strong> selects specimen, tolerance, and detector physics.</li>
+            <li><strong>Physics-routed acquisition:</strong> 4 to 10 kV ETD surface mode, 20 to 25 kV BSE subsurface penetration, and eucentric tilt projection (<code>H = L_proj / sin(tilt)</code>).</li>
+            <li><strong>16/16 offline physics twin PASS</strong> (0.02% to 2.78% rel error) + <strong>4/4 pyMOE PASS</strong>.</li>
+          </ul>
+          <p style="margin-top: 1rem;">
+            <a class="btn btn-outline" href="challenge-3-3.html">Open Challenge 3.3 Report</a>
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="components">
+      <div class="section-header">
+        <h2>Core Engineering Modules</h2>
+      </div>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Task Compiler &amp; Safety</h3>
+          <p>
+            <code>src/sem_agent/task_spec.py</code> compiles natural-language briefs in under 1 ms with 0 LLM calls.
+            <code>src/sem_agent/env_wrapper.py</code> clamps controls to live <code>schema()</code> bounds, holds
+            <code>wd &gt;= wdMin + 0.5 mm</code>, handles <code>429/503</code> backoff, and runs an 85% budget watchdog.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Autonomous 4-Phase Alignment</h3>
+          <p>
+            <code>src/sem_agent/alignment.py</code> performs batched reset, 11-action multiplexed column alignment
+            (gun transmission, aperture wobble, stigmator center), histogram-locked Auto-BC with blank-region escape,
+            and WD-prior stigmation plus parabolic focus.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Multi-Tier VLM &amp; Perception</h3>
+          <p>
+            High-confidence detections execute deterministically (0 LLM calls on scored runs), backed by
+            <code>AnomalyDINO</code> (<code>dinov2_vits14</code>), periodic self-subtraction, local Apple Silicon
+            <code>Qwen2.5-VL-7B</code>, MiniMax VLM, and Claude Sonnet rescue.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="reproduce">
+      <div class="section-header">
+        <h2>Reproducibility &amp; Quickstart</h2>
+      </div>
+      <div class="card">
+        <pre><code>git clone -b sem-agent https://github.com/sri-tella/Bearoscopes.git
+cd Bearoscopes
+uv sync
+
+# Run full offline unit, alignment, metrology, defect-hunt, and replay test suite (59 passed, 2 skipped)
+uv run --no-sync pytest -q
+
+# Run 20-task offline physics twin benchmark (16 Challenge 3.3 + 4 Challenge 3.2 tasks)
+uv run --no-sync sem-agent benchmark-local --llm rule --no-dino
+
+# Validate pyMOE diffractive optics &amp; 16-bit Challenge 3.2 archive replay ceiling
+uv run --no-sync python scripts/validate_pymoe_geometry.py
+uv run --no-sync python scripts/evaluate_archives.py</code></pre>
+      </div>
+    </section>
+
+    <section class="section" id="team">
+      <div class="section-header">
+        <h2>Team Bearoscopes</h2>
+      </div>
+      <div class="card">
+        <p style="margin: 0;">
+          <strong>Members:</strong> Sri Tella (Team Leader), Nicholas, Liam, Joseph, and Banny.<br />
+          <strong>Submission Links:</strong>
+          <a href="challenge-3-2.html">Challenge 3.2 Summary</a> |
+          <a href="challenge-3-3.html">Challenge 3.3 Summary</a> |
+          <a href="https://github.com/sri-tella/Bearoscopes/blob/sem-agent/submissions/video_scripts.md" target="_blank" rel="noopener">Video Walkthrough Scripts</a> |
+          <a href="https://github.com/sri-tella/Bearoscopes/tree/sem-agent" target="_blank" rel="noopener">GitHub Repository (<code>sem-agent</code>)</a>
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    Team Bearoscopes | Machine Learning for Microscopy Hackathon 3 | Built for public judge review
+  </footer>
+
+  <div class="lightbox" id="lightbox" onclick="closeLightbox()">
+    <img id="lightbox-img" src="" alt="" />
+  </div>
+  <script>
+    function openLightbox(src, alt) {
+      var lb = document.getElementById("lightbox");
+      var img = document.getElementById("lightbox-img");
+      img.src = src;
+      img.alt = alt;
+      lb.classList.add("open");
+    }
+    function closeLightbox() {
+      document.getElementById("lightbox").classList.remove("open");
+    }
+  </script>
+</body>
+</html>

@@ -5,10 +5,13 @@
 
 # Local & remote datasets / logs / artifacts
 data/
-docs/
+docs/*.docx
+docs/links
 runs/
+outputs/
 *.log
 *.png
+!docs/assets/*.png
 *.npz
 *.tif
 *.tiff
