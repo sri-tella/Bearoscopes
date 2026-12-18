@@ -22,7 +22,7 @@ def test_mlx_vlm_e2e_single_task() -> None:
     tasks = [t for t in build_benchmark_suite(seed=101) if t.challenge["id"] == "um-mems-width"]
     t = tasks[0]
     sess = LocalSEMSession(specimen=t.specimen, seed=t.seed, challenge=t.challenge, truth=t.truth)
-    agent = UniversalSEMAgent(config=AgentConfig(llm_backend="mlx", use_dinov2=False))
+    agent = UniversalSEMAgent(config=AgentConfig(llm_backend="mlx", use_dinov2=False, always_verify_vlm=True))
     res = agent.solve(sess, t.challenge, dry_run=False)
     assert res.llm_calls >= 1
     assert res.submission_reply["correct"] is True

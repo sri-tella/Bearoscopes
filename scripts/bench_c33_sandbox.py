@@ -43,6 +43,7 @@ from sem_agent.perception.metrology import (
     measure_bond_pad,
     measure_circle_diameter,
     measure_cladding_step_wall,
+    measure_cladding_stereo_gap,
     measure_grating,
     measure_lattice_period,
     measure_mems_comb,
@@ -77,13 +78,13 @@ class BlockedAutoSessionProxy:
 
 
 def _make_client(sec: EnvSecrets) -> Client:
-    c = Client(sec.semtwin_url, sec.semtwin_key, timeout=90.0)
+    c = Client(sec.semtwin_url, sec.semtwin_key, timeout=120.0)
     old = c.http
     c.http = httpx.Client(
         http2=False,
         base_url=c.url,
         headers={"X-API-Key": c.key},
-        timeout=httpx.Timeout(connect=10.0, read=45.0, write=20.0, pool=15.0),
+        timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=30.0),
         limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=30.0),
     )
     old.close()
@@ -99,6 +100,14 @@ def _open_sandbox(c: Client, specimen: str, seed: int) -> Any:
                 time.sleep(min(float(exc.retry_after or 5.0), 15.0))
             else:
                 raise
+        except (httpx.TimeoutException, httpx.TransportError):
+            time.sleep(5.0)
+            try:
+                for s_old in c.sessions():
+                    if not getattr(s_old, "challenge", None):
+                        s_old.close()
+            except Exception:
+                pass
     raise RuntimeError(f"Could not open sandbox {specimen} seed={seed}")
 
 
@@ -140,28 +149,28 @@ def _ref_soimems(c: Client, seed: int) -> dict[str, Any]:
         im18, ro18 = _acq(s, "1024x768", 2.0e-6)
         p_res = measure_mems_comb(im18, float(ro18["pixel"]), "moving_pitch")
 
-        # Dual-tilt height check at 0.52 and 0.68 rad
+        # Dual-tilt height check at 0.42 and 0.50 rad on rot=0 direct comb-finger sidewalls
         h_vals: dict[str, float] = {}
-        for t_v in (0.52, 0.68):
-            s.set(stageX=cx, stageY=cy + 85e-6 * math.tan(t_v), rot=0.5 * math.pi, srot=0.0, tilt=t_v, detector="etd", hv=5000, spot=2, mag=600.0)
-            s.act("autoCB"); s.act("autoFocus")
-            im_sc, ro_sc = _acq(s, "512x384", 5e-7)
-            n_sc = (im_sc.astype(np.float32) - np.percentile(im_sc, 2)) / max(np.percentile(im_sc, 98) - np.percentile(im_sc, 2), 1.0)
-            g_rs = np.gradient(cv2.GaussianBlur(np.std(n_sc, axis=1).reshape(-1, 1), (1, 15), 4.0).ravel())
-            tip_v = float(120 + int(np.argmin(g_rs[120:640])))
-            t_act = float(ro_sc["stage"]["tilt"])
-            tx_h, ty_h = _st_xy(ro_sc, 512.0, min(720.0, tip_v + 60.0), tilt=t_act)
-            s.set(stageX=tx_h, stageY=ty_h, mag=2500.0)
+        for t_v in (0.42, 0.50):
+            s.set(stageX=cx, stageY=cy, rot=0.0, srot=0.0, tilt=t_v, detector="etd", hv=5000, spot=2, mag=1500.0)
             s.act("autoCB"); s.act("autoFocus"); s.act("autoStig")
             im_h, ro_h = _acq(s, "1024x768", 2.0e-6)
-            hr = measure_tilt_height(im_h, float(ro_h["pixel"]), float(ro_h["stage"]["tilt"]))
-            h_vals[str(t_v)] = float(hr.value)
+            t_act = float(ro_h["stage"]["tilt"])
+            hr = measure_tilt_height(im_h, float(ro_h["pixel"]), t_act)
+            if 0.0 < float(hr.diagnostics.get("h_proj_px", 0.0)) < 22.0:
+                s.set(mag=2500.0)
+                s.act("autoFocus"); s.act("autoStig")
+                im_h2, ro_h2 = _acq(s, "1024x768", 2.0e-6)
+                hr2 = measure_tilt_height(im_h2, float(ro_h2["pixel"]), float(ro_h2["stage"]["tilt"]))
+                if hr2.confidence >= 0.85 and hr2.value > 0.0:
+                    hr = hr2
+            h_vals[f"{t_v:.2f}"] = float(hr.value)
 
         return {
             "um-mems-width": float(w_res.value),
             "um-mems-gap": float(g_res.value),
             "um-mems-pitch": float(p_res.value),
-            "um-tilt-height": 0.5 * (h_vals["0.52"] + h_vals["0.68"]),
+            "um-tilt-height": 0.5 * (h_vals["0.42"] + h_vals["0.50"]),
             "tilt_height_dual": h_vals,
         }
     finally:
@@ -171,8 +180,8 @@ def _ref_soimems(c: Client, seed: int) -> dict[str, Any]:
 def _ref_photonic(c: Client, seed: int) -> dict[str, Any]:
     s = _open_sandbox(c, "photonic", seed)
     try:
-        s.set(stageX=0.0, stageY=0.0, rot=0.0, srot=0.0, tilt=0.0, bsX=0.0, bsY=0.0, detector="bse", hv=25000, spot=4, mag=100.0)
-        for act in ("autoSource", "autoLens", "autoStigCentre", "autoCB", "autoFocus"):
+        s.set(stageX=0.0, stageY=0.0, rot=0.0, srot=0.0, tilt=0.0, bsX=0.0, bsY=0.0, detector="bse", hv=25000, spot=4, mag=100.0, brightness=-4.0, contrast=45.0)
+        for act in ("autoSource", "autoLens", "autoStigCentre", "autoFocus"):
             s.act(act)
         im100, ro100 = _acq(s, "512x384", 5e-7)
         fov = im100.astype(np.float32)
@@ -188,8 +197,8 @@ def _ref_photonic(c: Client, seed: int) -> dict[str, Any]:
             iy_l, ix_l = np.unravel_index(int(np.argmax(sub_lf)), sub_lf.shape)
             ux_lf, uy_lf = float(40 + ix_l), float(280 + iy_l)
         lfx, lfy = _st_xy(ro100, ux_lf, uy_lf)
-        s.set(stageX=lfx, stageY=lfy, detector="etd", hv=5000, spot=2, mag=1500.0)
-        s.act("autoCB"); s.act("autoFocus")
+        s.set(stageX=lfx, stageY=lfy, detector="etd", hv=5000, spot=2, mag=1500.0, focus=10e-3 - 83e-6, brightness=0.0, contrast=45.0)
+        s.act("autoFocus")
         im_gs, ro_gs = _acq(s, "1024x768", 5e-7)
         ug, vg, _ = UniversalSEMAgent._find_periodic_grating_roi(im_gs, float(ro_gs["pixel"]))
         gx, gy = _st_xy(ro_gs, ug, vg)
@@ -198,6 +207,12 @@ def _ref_photonic(c: Client, seed: int) -> dict[str, Any]:
         im_g, ro_g = _acq(s, "1024x768", 2.0e-6)
         gp = measure_grating(im_g, float(ro_g["pixel"]), "pitch")
         gd = measure_grating(im_g, float(ro_g["pixel"]), "duty")
+        if float(gp.diagnostics.get("pitch_px", 99.0)) < 24.0:
+            s.set(mag=10000.0)
+            s.act("autoFocus"); s.act("autoStig")
+            im_g, ro_g = _acq(s, "1024x768", 2.0e-6)
+            gp = measure_grating(im_g, float(ro_g["pixel"]), "pitch")
+            gd = measure_grating(im_g, float(ro_g["pixel"]), "duty")
 
         # Spiral pitch (heater bbox center -> 400x 1024x768 -> top bundle @ 2000x BSE 25 kV)
         sub_sp = cv2.GaussianBlur(fov[180:520, 340:684], (5, 5), 1.5)
@@ -211,11 +226,13 @@ def _ref_photonic(c: Client, seed: int) -> dict[str, Any]:
             iy_s, ix_s = np.unravel_index(int(np.argmax(sub_sp)), sub_sp.shape)
             ux_sp, uy_sp = float(340 + ix_s), float(180 + iy_s)
         spx, spy = _st_xy(ro100, ux_sp, uy_sp)
-        s.set(stageX=spx, stageY=spy, detector="bse", hv=25000, spot=4, mag=400.0)
-        s.act("autoCB"); s.act("autoFocus")
+        s.set(stageX=spx, stageY=spy, detector="bse", hv=25000, spot=4, mag=400.0, brightness=-4.0, contrast=45.0)
+        s.act("autoFocus")
         im_s4, ro_s4 = _acq(s, "1024x768", 5e-7)
         arr4 = im_s4.astype(np.float64)
-        hy_idx, hx_idx = np.where((arr4 > np.percentile(arr4, 93.0))[:, 200:824])
+        p50_4 = float(np.median(arr4))
+        p995_4 = float(np.percentile(arr4, 99.5))
+        hy_idx, hx_idx = np.where((arr4 > (p50_4 + 0.45 * max(p995_4 - p50_4, 1.0)))[:, 200:824])
         if len(hy_idx) >= 50:
             y_top_bar = float(np.percentile(hy_idx, 2.0))
             y_bot_bar = float(np.percentile(hy_idx, 98.0))
@@ -237,121 +254,117 @@ def _ref_photonic(c: Client, seed: int) -> dict[str, Any]:
             if len(pks) >= 2:
                 ty_px = float(np.median(pks))
         txs, tys = _st_xy(ro_s4, x_mid_h, ty_px)
-        s.set(stageX=txs, stageY=tys, mag=2000.0)
-        s.act("autoCB"); s.act("autoFocus"); s.act("autoStig")
+        s.set(stageX=txs, stageY=tys, mag=2000.0, brightness=-4.0, contrast=45.0)
+        s.act("autoFocus"); s.act("autoStig")
         im_sp, ro_sp = _acq(s, "1024x768", 2.0e-6)
         sp_res = measure_periodic_pitch(im_sp, float(ro_sp["pixel"]))
 
-        # Cladding dual-tilt check at 0.55 and 0.68 rad using bright SiN block locator
+        # Cladding dual-tilt check at 0.50 and 0.70 rad via stereo parallax (2kx ETD 2kV) + OX_TOP (4kx ETD 1kV)
         col_p90 = np.percentile(fov[:320, :], 90.0, axis=0)
         bmask = col_p90 > float(np.percentile(col_p90, 80.0)) + 0.3 * max(float(col_p90.max() - np.percentile(col_p90, 80.0)), 1.0)
-        bxs = np.where(bmask)[0]
+        bxs = 300 + np.where(bmask[300:680])[0]
         xhr = int(np.percentile(bxs, 98.0)) if len(bxs) >= 10 else 580
         u_min = min(900, max(600, xhr + 25))
         sub_tr = cv2.GaussianBlur(fov[15:185, u_min:960], (9, 9), 2.5)
         iy_tr, ix_tr = np.unravel_index(int(np.argmax(sub_tr)), sub_tr.shape)
         trx, try_ = _st_xy(ro100, float(u_min + ix_tr), float(15 + iy_tr))
-        s.set(stageX=trx, stageY=try_, tilt=0.0, detector="etd", hv=5000, spot=2, mag=1000.0)
-        s.act("autoCB"); s.act("autoFocus"); s.act("autoStig")
-        im_fl, ro_fl = _acq(s, "1024x768", 8e-7)
+        s.set(stageX=trx, stageY=try_, tilt=0.0, detector="etd", hv=5000, spot=2, mag=800.0, brightness=0.0, contrast=45.0)
+        s.act("autoFocus"); s.act("autoStig")
+        im_fl, ro_fl = _acq(s, "1024x768", 5e-7)
         nfl = ((im_fl.astype(np.float32) - float(np.percentile(im_fl, 2))) / max(float(np.percentile(im_fl, 98) - np.percentile(im_fl, 2)), 1.0)).astype(np.float32)
-        gy_fl = np.abs(cv2.Sobel(nfl, cv2.CV_32F, 0, 1, ksize=3))
         sm_fl = cv2.GaussianBlur(nfl, (15, 15), 4.0)
         med_fl, p98_fl = float(np.median(sm_fl[100:720, 40:980])), float(np.percentile(sm_fl[100:720, 40:980], 98.0))
-        bw_fl = np.zeros_like(nfl, dtype=np.uint8)
-        bw_fl[100:720, 40:980] = (sm_fl[100:720, 40:980] > med_fl + max(0.06, 0.35 * max(p98_fl - med_fl, 1e-4))).astype(np.uint8) * 255
-        bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-        bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
-        n_fl, _, st_fl, _ = cv2.connectedComponentsWithStats(bw_fl)
-        scands = [(int(st_fl[l][4]), int(st_fl[l][0]), int(st_fl[l][1]), int(st_fl[l][2]), int(st_fl[l][3])) for l in range(1, n_fl) if st_fl[l][2] >= 80 and st_fl[l][3] >= 50]
-        if scands:
-            _, x_bl, y_bt, w_b, h_b = max(scands, key=lambda t: t[0])
-            y_bb = y_bt + h_b
-            cx_b = x_bl + 0.5 * w_b
-            rgy_ox = np.median(gy_fl[:, max(20, x_bl):min(1004, x_bl + w_b)], axis=1)
-            y_ox_lo = max(40, y_bt - 260)
-            y_ox_hi = max(y_ox_lo + 10, y_bt - 40)
-            y_ox = y_ox_lo + int(np.argmax(rgy_ox[y_ox_lo:y_ox_hi]))
-            blk_sx, ox_sy = _st_xy(ro_fl, cx_b, float(y_ox))
-            _, bb_sy = _st_xy(ro_fl, cx_b, float(y_bb))
-        else:
-            rgy = np.percentile(gy_fl[:, 250:774], 75.0, axis=1)
-            eys = []
-            for yi in np.argsort(rgy)[::-1]:
-                if 25 <= yi <= 743 and all(abs(int(yi) - e0) >= 45 for e0 in eys):
-                    eys.append(int(yi))
-                if len(eys) >= 4: break
-            eys.sort()
-            y_ox, y_bt, y_bb = eys[0], eys[1], eys[2]
-            cgx = np.median(np.abs(cv2.Sobel(nfl, cv2.CV_32F, 1, 0, ksize=3))[y_bt+15:y_bb-15, :], axis=0)
-            cx_b = 0.5 * ((30 + int(np.argmax(cgx[30:512]))) + (512 + int(np.argmax(cgx[512:994]))))
-            blk_sx, ox_sy = _st_xy(ro_fl, cx_b, float(y_ox))
-            _, bb_sy = _st_xy(ro_fl, cx_b, float(y_bb))
-        sep_y = max(5e-6, abs(ox_sy - bb_sy))
+        blk_sx = trx
+        x0_p, x1_p = 350, 674
+        for frac in (0.35, 0.50, 0.65):
+            bw_fl = np.zeros_like(nfl, dtype=np.uint8)
+            bw_fl[100:720, 40:980] = (sm_fl[100:720, 40:980] > med_fl + max(0.06, frac * max(p98_fl - med_fl, 1e-4))).astype(np.uint8) * 255
+            bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+            bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
+            n_fl, _, st_fl, _ = cv2.connectedComponentsWithStats(bw_fl)
+            scands = [
+                (int(st_fl[l][4]), int(st_fl[l][0]), int(st_fl[l][2]))
+                for l in range(1, n_fl)
+                if 50 <= st_fl[l][2] <= 420 and 35 <= st_fl[l][3] <= 300 and st_fl[l][4] >= 2000
+            ]
+            if scands:
+                _, xb0, wb0 = max(scands, key=lambda t: t[0])
+                x0_p = max(20, xb0 + 10)
+                x1_p = min(1004, xb0 + wb0 - 10)
+                blk_sx, _ = _st_xy(ro_fl, float(xb0 + 0.5 * wb0), 384.0)
+                break
+        p_fl = cv2.GaussianBlur(
+            im_fl.astype(np.float64)[:, x0_p:x1_p].mean(axis=1).reshape(-1, 1).astype(np.float32),
+            (1, 3),
+            0.7,
+        ).ravel().astype(np.float64)
+        g_fl = np.gradient(p_fl)
+        i_ob0 = 384 + int(np.argmax(g_fl[384:735]))
+        sb_lo0 = max(40, i_ob0 - 165)
+        sb_hi0 = max(sb_lo0 + 10, i_ob0 - 60)
+        i_sb0 = sb_lo0 + int(np.argmin(g_fl[sb_lo0:sb_hi0]))
+        _, y_ob_f = _st_xy(ro_fl, 512.0, float(i_ob0))
+        _, y_sb_f = _st_xy(ro_fl, 512.0, float(i_sb0))
+        y_mid_B = 0.5 * (y_sb_f + y_ob_f)
 
-        clad_ratios: dict[str, dict[str, Any]] = {}
-        for t_c in (0.55, 0.68):
-            s.set(stageX=blk_sx, stageY=0.5 * (ox_sy + bb_sy) + 85e-6 * math.tan(t_c), tilt=t_c, mag=800.0, detector="etd", hv=5000, spot=2)
-            s.act("autoCB"); s.act("autoFocus")
-            im_ts, ro_ts = _acq(s, "1024x768", 5e-7)
-            t_act = float(ro_ts["stage"]["tilt"])
-            px_ts = float(ro_ts["pixel"])
-            nts = ((im_ts.astype(np.float32) - float(np.percentile(im_ts, 2))) / max(float(np.percentile(im_ts, 98) - np.percentile(im_ts, 2)), 1.0)).astype(np.float32)
-            rts = np.percentile(np.abs(cv2.Sobel(nts, cv2.CV_32F, 0, 1, ksize=3))[:, 280:744], 75.0, axis=1)
-            sm_ts = cv2.GaussianBlur(nts[:, 260:764], (15, 15), 4.0)
-            med_ts, p98_ts = float(np.median(sm_ts)), float(np.percentile(sm_ts, 98.0))
-            bw_ts = (sm_ts > med_ts + max(0.06, 0.35 * max(p98_ts - med_ts, 1e-4))).astype(np.uint8) * 255
-            bw_ts = cv2.morphologyEx(bw_ts, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
-            bw_ts = cv2.morphologyEx(bw_ts, cv2.MORPH_OPEN, np.ones((11, 11), np.uint8))
-            n_ts, _, st_ts, _ = cv2.connectedComponentsWithStats(bw_ts)
-            tcands = [(int(st_ts[l][4]), int(st_ts[l][1]), int(st_ts[l][3])) for l in range(1, n_ts) if st_ts[l][2] >= 40 and st_ts[l][3] >= 25]
-            exp_px = sep_y * math.cos(t_act) / px_ts
-            if tcands:
-                interior_ts = [c for c in tcands if c[1] + c[2] < 764]
-                _, y_ts_t, h_ts_b = max(interior_ts or tcands, key=lambda t: t[0])
-                yb_c = y_ts_t + h_ts_b
-                b0 = max(20, min(747, yb_c - 20))
-                b1 = min(748, max(b0 + 1, yb_c + 21))
-                y_bb_t = float(b0 + int(np.argmax(rts[b0:b1]))) if b1 > b0 else float(min(745, yb_c))
-                yp_o = int(round(y_bb_t - exp_px))
-                o0, o1 = max(20, yp_o - 45), min(int(y_bb_t) - 20, yp_o + 46)
-                y_ox_t = float(o0 + int(np.argmax(rts[o0:o1]))) if o1 > o0 else float(max(20, yp_o))
-                _, sy_ox_t = _st_xy(ro_ts, 512.0, y_ox_t, tilt=t_act)
-                _, sy_bb_t = _st_xy(ro_ts, 512.0, y_bb_t, tilt=t_act)
-            else:
-                eys_ts = []
-                for yi in np.argsort(rts)[::-1]:
-                    if 25 <= yi <= 743 and all(abs(int(yi) - e0) >= 28 for e0 in eys_ts):
-                        eys_ts.append(int(yi))
-                    if len(eys_ts) >= 5: break
-                eys_ts.sort()
-                pair = min(((a, b) for a in eys_ts for b in eys_ts if b > a), key=lambda q: abs((q[1] - q[0]) - exp_px))
-                _, sy_ox_t = _st_xy(ro_ts, 512.0, float(pair[0]), tilt=t_act)
-                _, sy_bb_t = _st_xy(ro_ts, 512.0, float(pair[1]), tilt=t_act)
+        s.set(stageX=blk_sx, stageY=y_ob_f + 59.5e-6, tilt=0.0, detector="etd", hv=1000, spot=2, mag=2000.0, brightness=0.0, contrast=45.0)
+        s.act("autoFocus")
+        im_o0, ro_o0 = _acq(s, "1024x768", 5e-7)
+        po0 = cv2.GaussianBlur(im_o0.astype(np.float64)[:, 300:724].mean(axis=1).reshape(-1, 1).astype(np.float32), (1, 5), 1.0).ravel()
+        yo0 = 60 + int(np.argmin(np.gradient(po0)[60:-60]))
+        _, y_ox_f = _st_xy(ro_o0, 512.0, float(yo0))
 
-            s.set(stageX=blk_sx, stageY=sy_ox_t, mag=4000.0, tilt=t_c)
-            s.act("autoCB"); s.act("autoFocus"); s.act("autoStig")
-            im_ox, ro_ox = _acq(s, "1024x768", 2.0e-6)
+        # 3-tilt least-squares B(t) = B0*cos(t) - dH*sin(t) at 2kx ETD 2kV + OX_TOP at (0.70, 0.78) 4kx ETD 1kV
+        bs_pts: list[tuple[float, float]] = []
+        for t_c in (0.35, 0.56, 0.78):
+            s.set(stageX=blk_sx, stageY=y_mid_B + 85e-6 * math.tan(t_c), tilt=t_c, detector="etd", hv=2000, spot=2, mag=2000.0, brightness=0.0, contrast=45.0)
+            s.act("autoFocus")
+            im_bt, ro_bt = _acq(s, "1024x768", 1.5e-6)
+            t_act = float(ro_bt["stage"]["tilt"])
+            bt_m = float(measure_cladding_stereo_gap(im_bt, float(ro_bt["pixel"])).value)
+            bs_pts.append((t_act, bt_m))
+
+        A_b = np.array([[math.cos(a), -math.sin(a)] for a, _ in bs_pts], dtype=np.float64)
+        y_b = np.array([b for _, b in bs_pts], dtype=np.float64)
+        sol_b, _, _, _ = np.linalg.lstsq(A_b, y_b, rcond=None)
+        dh_lsq = float(sol_b[1])
+        resid_nm = [round(float(r), 1) for r in (A_b @ sol_b - y_b) * 1e9]
+        (t1_r, b1_r), (_, _), (t3_r, b3_r) = bs_pts
+        dh_2tilt = (b1_r / max(math.cos(t1_r), 0.2) - b3_r / max(math.cos(t3_r), 0.2)) / max(
+            math.tan(t3_r) - math.tan(t1_r), 0.05
+        )
+
+        h_ox_vals: dict[str, float] = {}
+        for t_c in (0.70, 0.78):
+            s.set(stageX=blk_sx, stageY=y_ox_f + 85e-6 * math.tan(t_c), tilt=t_c, detector="etd", hv=1000, spot=2, mag=4000.0, brightness=0.0, contrast=45.0)
+            s.act("autoFocus")
+            im_ox, ro_ox = _acq(s, "1024x768", 1.5e-6)
+            t_act = float(ro_ox["stage"]["tilt"])
             r_ox = measure_cladding_step_wall(im_ox, float(ro_ox["pixel"]), t_act, wall_kind="oxide")
+            h_ox_vals[f"{t_c:.2f}"] = float(r_ox.value)
 
-            s.set(stageX=blk_sx, stageY=sy_bb_t, mag=4000.0, tilt=t_c)
-            s.act("autoCB"); s.act("autoFocus"); s.act("autoStig")
-            im_sin, ro_sin = _acq(s, "1024x768", 2.0e-6)
-            r_sin = measure_cladding_step_wall(im_sin, float(ro_sin["pixel"]), t_act, wall_kind="sin")
-            clad_ratios[str(t_c)] = {
-                "h_ox_um": round(r_ox.value * 1e6, 4),
-                "h_sin_um": round(r_sin.value * 1e6, 4),
-                "ratio": round(r_ox.value / max(r_sin.value, 1e-12), 4),
-                "ox_mode": r_ox.diagnostics.get("mode"),
-                "sin_mode": r_sin.diagnostics.get("mode"),
-            }
+        h_ox_70 = h_ox_vals["0.70"]
+        h_ox_78 = h_ox_vals["0.78"]
+        h_ox_ref = 0.5 * (h_ox_70 + h_ox_78)
+        h_sin_ref = max(h_ox_ref - dh_lsq, 1e-12)
+        ratio_ref = float(h_ox_ref / h_sin_ref)
+        clad_dual = {
+            "b0_lsq_um": round(float(sol_b[0]) * 1e6, 4),
+            "dh_lsq_um": round(dh_lsq * 1e6, 4),
+            "dh_2tilt_um": round(dh_2tilt * 1e6, 4),
+            "resid_nm": resid_nm,
+            "h_ox_70_um": round(h_ox_70 * 1e6, 4),
+            "h_ox_78_um": round(h_ox_78 * 1e6, 4),
+            "h_sin_um": round(h_sin_ref * 1e6, 4),
+            "ratio": round(ratio_ref, 4),
+        }
 
         return {
             "um-pic-grating-pitch": float(gp.value),
             "um-pic-grating-duty": float(gd.value),
             "um-pic-spiral-pitch": float(sp_res.value),
-            "um-pic-cladding": 0.5 * (clad_ratios["0.55"]["ratio"] + clad_ratios["0.68"]["ratio"]),
-            "cladding_dual": clad_ratios,
+            "um-pic-cladding": ratio_ref,
+            "cladding_dual": clad_dual,
         }
     finally:
         s.close()

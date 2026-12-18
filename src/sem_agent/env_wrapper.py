@@ -78,7 +78,7 @@ def patient_call(fn: Callable[[], T], max_tries: int = 6, max_sleep_s: float = 3
             return fn()
         except TwinError as exc:
             is_retryable = exc.status in (500, 502, 503, 504) or (
-                exc.status == 429 and exc.retry_after is not None
+                exc.status == 429 and getattr(exc, "code", None) != "session_limit"
             )
             if attempt >= max_tries - 1 or not is_retryable:
                 raise
@@ -148,6 +148,7 @@ class StreamFrameBuffer:
         self._last_hdr: dict[str, Any] = {}
         self._connected = threading.Event()
         self._closed = False
+        self._dead = False
         self._ws: Any = None
         self._thread: threading.Thread | None = None
 
@@ -156,7 +157,6 @@ class StreamFrameBuffer:
             return
         self._thread = threading.Thread(target=self._run, daemon=True, name="sem-ws-stream")
         self._thread.start()
-        self._connected.wait(timeout=4.0)
 
     def _chunk_matches(self, hdr: dict[str, Any], c0: int, width: int) -> bool:
         st = hdr.get("settings") or {}
@@ -240,6 +240,11 @@ class StreamFrameBuffer:
             self._connected.set()
             with self._cond:
                 self._cond.notify_all()
+        finally:
+            self._dead = True
+            self._connected.set()
+            with self._cond:
+                self._cond.notify_all()
 
     def begin_frame(
         self,
@@ -267,18 +272,16 @@ class StreamFrameBuffer:
         timeout: float = 0.85,
         min_t: float | None = None,
     ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
+        if self._dead:
+            return None
+        if not self._connected.is_set():
+            self._connected.wait(timeout=min(0.4, timeout))
+        if self._dead:
+            return None
         deadline = time.monotonic() + timeout
         with self._cond:
-            while not self._closed:
-                if self._ready is not None and (min_t is None or self._ready[3] >= min_t - 0.0501):
-                    if min_t is not None:
-                        drain = min(0.025, max(0.0, deadline - time.monotonic()))
-                        drain_end = time.monotonic() + drain
-                        while not self._closed:
-                            d = drain_end - time.monotonic()
-                            if d <= 0.0:
-                                break
-                            self._cond.wait(timeout=d)
+            while not self._closed and not self._dead:
+                if self._ready is not None and (min_t is None or self._ready[3] >= min_t - 0.055):
                     buf_copy, box, _, _ = self._ready
                     return buf_copy, box
                 rem = deadline - time.monotonic()
@@ -346,6 +349,7 @@ class SEMEnvWrapper:
         }
         self._allowed_actions: set[str] = set(self._schema.get("actions", [])) - self._blocked_actions
         self._frame_time_cache: dict[tuple[Any, ...], float] = {}
+        self._analytic_ft_ok: bool = True
         self.optical_cal: dict[str, Any] = {
             "stig_calibrated": False,
             "stig_verified": False,
@@ -470,6 +474,29 @@ class SEMEnvWrapper:
                 opts = meta.get("options", [])
                 if str(v) in opts:
                     clean[k] = str(v)
+        # Prospective wdMin protection when raising tilt or switching to BSE
+        cur_tilt = float(self._last_controls.get("tilt", (self._last_readouts.get("stage") or {}).get("tilt", 0.0)))
+        cur_det = str(self._last_controls.get("detector", self._last_readouts.get("detector", "etd")))
+        cur_wd = float(self._last_controls.get("wd", (self._last_readouts.get("stage") or {}).get("wd", 0.01)))
+        new_tilt = float(clean.get("tilt", cur_tilt))
+        new_det = str(clean.get("detector", cur_det))
+        delta_wd = (
+            0.00381 * max(0.0, abs(math.sin(new_tilt)) - abs(math.sin(cur_tilt)))
+            + (0.0015 if (new_det == "bse" and cur_det != "bse") else 0.0)
+        )
+        prosp_wd_min = max(wd_min + delta_wd, 0.003 + (0.0015 if new_det == "bse" else 0.0))
+        floor_wd = prosp_wd_min + 0.0005
+        if "wd" in clean:
+            clean["wd"] = max(clean["wd"], floor_wd)
+        elif cur_wd < floor_wd and "wd" in self._controls_meta:
+            max_wd = float(self._controls_meta["wd"].get("max", 0.04))
+            clean["wd"] = min(max_wd, floor_wd)
+        if "lowVac" in clean and "detector" in clean:
+            reordered = {"lowVac": clean["lowVac"]}
+            for k, v in clean.items():
+                if k != "lowVac":
+                    reordered[k] = v
+            clean = reordered
         return clean
 
     def get(self) -> dict[str, Any]:
@@ -561,6 +588,8 @@ class SEMEnvWrapper:
         if isinstance(res, dict):
             if "readouts" in res:
                 self._last_readouts = res["readouts"]
+                if isinstance(self._last_readouts, dict) and self._last_readouts.get("touchAlarm"):
+                    self.telemetry.touch_alarms_seen += 1
             if "controls" in res:
                 self._last_controls = res["controls"]
         self.telemetry.sim_elapsed_s = max(
@@ -579,9 +608,41 @@ class SEMEnvWrapper:
         if hasattr(self.session, "client") and getattr(self.session, "clock", {}).get("mode") == "simulated":
             ft_key = self._frame_time_key()
             ft = self._frame_time_cache.get(ft_key)
+            used_analytic_ft = False
             if ft is None:
-                ft = float(self.readouts().get("frameTime", 1.0))
-                self._frame_time_cache[ft_key] = ft
+                res_k = str(ft_key[0])
+                dwell_k = float(ft_key[1])
+                red_k = bool(ft_key[3])
+                rsize_k = int(ft_key[4] or 25)
+                tv_k = bool(ft_key[5])
+                res_div = {
+                    "1024x768": 1,
+                    "512x384": 2,
+                    "256x192": 4,
+                    "128x96": 8,
+                    "64x48": 16,
+                    "32x24": 32,
+                    "16x12": 64,
+                }
+                if (
+                    self.is_remote
+                    and self._analytic_ft_ok
+                    and not tv_k
+                    and not self._last_controls.get("fastMove")
+                    and res_k in res_div
+                ):
+                    full_t = 0.2 + (math.log10(max(dwell_k * 1e6, 1e-4)) + 1.0) * 1.1
+                    k_div = res_div[res_k]
+                    ft = (
+                        max(0.04, full_t * ((rsize_k / 100.0) ** 2) / (k_div * k_div))
+                        if red_k
+                        else max(1.0 / 60.0, full_t / (k_div * k_div))
+                    )
+                    self._frame_time_cache[ft_key] = ft
+                    used_analytic_ft = True
+                else:
+                    ft = float(self.readouts().get("frameTime", 1.0))
+                    self._frame_time_cache[ft_key] = ft
             is_red = bool(self._last_controls.get("reduced", False))
             rsize = int(self._last_controls.get("rsize", 25) or 25)
             # Ensure >= 100% raster coverage during wait() ticks (50ms WS ticks, >=100ms for reduced)
@@ -611,7 +672,10 @@ class SEMEnvWrapper:
             if not isinstance(ro, dict):
                 ro = self.readouts()
             if "frameTime" in ro:
-                self._frame_time_cache[ft_key] = float(ro["frameTime"])
+                srv_ft = float(ro["frameTime"])
+                if used_analytic_ft and abs(srv_ft - ft) > 0.03 * max(ft, 0.05):
+                    self._analytic_ft_ok = False
+                self._frame_time_cache[ft_key] = srv_ft
             t_img = time.monotonic()
             stream_timeout = 1.0 if not is_red else 0.55
             min_t = float(ro.get("t", 0.0)) if isinstance(ro, dict) and "t" in ro else None
@@ -719,8 +783,13 @@ class SEMEnvWrapper:
                     st = self.state()
                     run_st = st.get("run") or {}
                     used_now = int(run_st.get("attempts_used", pre_attempts) or 0)
-                    if used_now > pre_attempts:
-                        return False, {"status": "reconciled_after_timeout", "run": run_st}
+                    st_status = str(run_st.get("status", ""))
+                    if used_now > pre_attempts or st_status in ("solved", "failed"):
+                        rec_reply: dict[str, Any] = {"status": st_status or "reconciled_after_timeout", "run": run_st}
+                        for rk in ("score", "correct", "reason"):
+                            if rk in run_st:
+                                rec_reply[rk] = run_st[rk]
+                        return False, rec_reply
                     if used_now == pre_attempts:
                         return True, {}
                 except Exception:
@@ -735,12 +804,15 @@ class SEMEnvWrapper:
                 break
             except TwinError as exc:
                 last_exc = exc
-                if attempt < 2 and (exc.status in (500, 502, 503, 504) or (exc.status == 429 and exc.retry_after is not None)):
+                if attempt < 2 and (
+                    exc.status in (500, 502, 503, 504)
+                    or (exc.status == 429 and getattr(exc, "code", None) != "session_limit")
+                ):
                     unsub, rec = _confirm_not_submitted()
                     if rec:
                         res = rec
                         break
-                    if not unsub:
+                    if not unsub and exc.status != 503:
                         raise
                     delay = max(min(float(exc.retry_after or (1.5 * (attempt + 1))), 15.0), 0.25)
                     time.sleep(delay)

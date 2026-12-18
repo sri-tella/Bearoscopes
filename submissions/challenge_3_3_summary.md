@@ -51,8 +51,8 @@ All 16 routines in `src/sem_agent/perception/metrology.py` operate on 16-bit raw
 | `um-mems-pitch` | `soimems` | Moving-finger pitch | ETD Surface | 1.0% | 0.09% | 55 |
 | `um-mems-gap` | `soimems` | Narrow electrode gap | ETD Surface | 3.0% | 1.17% | 53 |
 | `um-tilt-height` | `soimems` | True finger height | ETD + Tilt | 3.0% | 0.34% | 54 |
-| `um-pic-grating-pitch` | `photonic` | Grating coupler pitch | ETD Surface | 1.0% | 0.47% | 32 |
-| `um-pic-grating-duty` | `photonic` | Grating duty cycle | ETD Surface | 3.0% | 0.98% | 30 |
+| `um-pic-grating-pitch` | `photonic` | Grating coupler pitch | ETD Surface | 1.0% | 0.42% | 32 |
+| `um-pic-grating-duty` | `photonic` | Grating duty cycle | ETD Surface | 3.0% | 0.94% | 30 |
 | `um-pic-spiral-pitch` | `photonic` | Buried spiral waveguide pitch | 25 kV BSE | 2.0% | 0.09% | 53 |
 | `um-pic-cladding` | `photonic` | Oxide wall / SiN ratio | ETD + Tilt | 4.0% | 2.78% | 28 |
 | `um-asic-pad` | `asic` | Buried bond pad side length | 25 kV BSE | 1.5% | 0.05% | 27 |
@@ -64,14 +64,38 @@ All 16 routines in `src/sem_agent/perception/metrology.py` operate on 16-bit raw
 | `um-lens-period` | `metalens` | Square test lattice period | ETD Surface | 1.5% | 0.01% | 32 |
 | `um-lens-pillar-diameter` | `metalens` | Pillar top diameter | ETD High-Mag | 3.0% | 0.14% | 32 |
 
+### Scored One-Attempt Remote Results (`bearoscope`)
+
+Across 4 one-attempt scored team tokens on Challenge 3.3 (`universal-sem-metrology`), **`banny-orojo`** achieved **14/16 solved** (**11,933.48**, **Rank #3 operator overall**) and team **`bearoscope`** reached **12,444.68** (**14/16**, **Rank #4 team overall**) with **0 touch alarms** across every run:
+
+| Challenge | Joseph (11/16) | Sri (8/16) | Nick (10/16) | Banny (14/16) | Team Best |
+|---|---:|---:|---:|---:|---:|
+| `um-mems-width` | **768.80** | 0.00 | 658.77 | 684.05 | **768.80** |
+| `um-pic-grating-pitch` | 788.23 | 887.60 | 928.70 | **940.79** | **940.79** |
+| `um-asic-pad` | **940.90** | 938.42 | 936.95 | 933.61 | **940.90** |
+| `um-lens-period` | 816.12 | 0.00 | 0.00 | **895.33** | **895.33** |
+| `um-mems-pitch` | 0.00 | 0.00 | **922.59** | 917.65 | **922.59** |
+| `um-asic-m4-width` | 918.64 | 854.32 | 927.77 | **940.73** | **940.73** |
+| `um-pic-spiral-pitch` | **880.82** | 831.04 | 820.97 | 600.29 | **880.82** |
+| `um-lens-diameter` | 962.80 | 973.12 | **986.69** | 979.02 | **986.69** |
+| `um-mems-gap` | 844.04 | 0.00 | 804.89 | **940.83** | **940.83** |
+| `um-asic-m3-width` | 747.85 | 0.00 | **893.02** | 888.83 | **893.02** |
+| `um-pic-grating-duty` | 0.00 | 0.00 | 0.00 | **939.51** | **939.51** |
+| `um-lens-pillar-diameter` | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| `um-tilt-height` | 0.00 | **592.71** | 0.00 | 552.39 | **592.71** |
+| `um-asic-m2-width` | 819.90 | **864.40** | 791.90 | 803.27 | **864.40** |
+| `um-pic-cladding` | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| `um-asic-m1-width` | **937.56** | 802.79 | 0.00 | 917.18 | **937.56** |
+| **Total (0 Alarms)** | **9,425.66** | **6,744.40** | **8,672.25** | **11,933.48** | **12,444.68** |
+
 ### Key Verification Results
-- **20-Task Offline Physics Twin Benchmark (`benchmark-local --llm rule --no-dino`):** **20/20 PASS** (`18,180.9 / 20,000` total score). All 16 Challenge 3.3 tasks pass within `0.01%` to `2.78%` relative error in `27` to `55` actions (`0.58s` to `1.27s` per task).
+- **20-Task Offline Physics Twin Benchmark (`benchmark-local --llm rule --no-dino`):** **20/20 PASS** (`18,218.0 / 20,000` total score). All 16 Challenge 3.3 tasks pass within `0.01%` to `2.78%` relative error in `27` to `55` actions (`0.48s` to `1.06s` per task).
 - **Anthropic Claude (`claude-sonnet-4-6`) Tool-Use, Visual QA & MCP:**
   - Native `tool_use` closed-loop control (`sem-agent claude-demo`): **4/4 PASS** (`0` touch alarms, `26` tool calls, `86.51s`, `$0.2438`) across `um-mems-width` (`0.32%`), `um-asic-pad` (`0.05%` buried 25 kV BSE), `um-tilt-height` (`0.05%` eucentric tilt), and `hunt-broken-wire` (`0.05 µm`).
   - Visual QA overlay verification (`--llm claude --verify-vlm --limit 4 --no-dino`): **4/4 PASS** (`3,622.3` score, `4` Claude verification calls, `$0.0080`, `4.71s` LLM latency).
   - Stdio MCP server (`sem-agent mcp-serve`): exposes `sem_list_tasks`, `sem_compile_brief`, `sem_run_offline_task`, and `sem_check_safety_bounds`.
 - **Diffractive Optics Validation (`INLnano/pyMOE`):** **4/4 PASS** (`fresnel_lens_diameter` `0.298%`, `grating_pitch` `0.018%`, `grating_duty` `2.011%`, `lattice_period` `0.011%`).
-- **Automated Test Suite (`pytest -q`):** **64 passed, 2 skipped** covering column alignment, all 16 metrology tasks, 4 defect hunt tasks, real-SEM metrology edge cases, controller safety guards, MCP/Claude tool-use, and 18 scored archive replays.
+- **Automated Test Suite:** **80 offline `pytest` passed** (`--ignore=tests/test_mlx_vlm.py --ignore=tests/test_sandbox_live.py`) + **1 MLX VLM passed** (`tests/test_mlx_vlm.py`) covering column alignment, all 16 metrology tasks, 4 defect hunt tasks, real-SEM metrology edge cases, controller safety guards, MCP/Claude tool-use, and 18 scored archive replays.
 - **Unscored Locked-`auto*` Remote Sandbox Probe:** Validated live remote microscope acquisition with all `auto*` actions blocked (`0` touch alarms across verified `soimems`, `photonic`, `asic`, and `metalens` runs in `23` to `62` actions).
 
 ---

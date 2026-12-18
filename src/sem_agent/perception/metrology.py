@@ -187,9 +187,9 @@ def measure_mems_comb(img_u16: np.ndarray, pixel_m: float, mode: str = "width") 
     # Segment contiguous Si finger bodies above the trench-to-plateau midpoint so sharp
     # ETD/BSE edge-brightening rims (~5 px) never split a wide finger into two thin peaks.
     i_dark = float(np.percentile(p, 10.0))
-    p85 = float(np.percentile(p, 85.0))
-    above_seed = p[p > i_dark + 0.25 * max(p85 - i_dark, 1e-6)]
-    i_plat = min(p85, float(np.median(above_seed))) if above_seed.size >= 8 else p85
+    p90 = float(np.percentile(p, 90.0))
+    above_seed = p[p > 0.5 * (i_dark + p90)]
+    i_plat = min(p90, float(np.median(above_seed))) if above_seed.size >= 8 else p90
     thr = i_dark + 0.45 * max(i_plat - i_dark, 1e-6)
     fg = cv2.morphologyEx(
         (p > thr).astype(np.uint8).reshape(1, -1),
@@ -333,8 +333,200 @@ def measure_tilt_height(img_u16: np.ndarray, pixel_m: float, tilt_rad: float) ->
     sin_t = max(abs(math.sin(tilt_rad)), 0.1)
     vis = _make_rgb(img_u16)
 
-    # Real-SEM tilted SOI MEMS: rectangular etch-release holes expose a crisp double bright rim
-    # (top edge of hole + lower inner ledge before the dark floor).
+    # Primary path: rot=0 horizontal comb-finger sidewall facing the detector across wide gap.
+    # Unoccluded by adjacent proof-mass rims or narrow-gap shadows across 2-15 um heights.
+    prof_comb = np.median(arr[:, max(16, w // 4) : min(w - 16, 3 * w // 4)], axis=1)
+    col_med_c = np.median(arr[max(16, h // 4) : min(h - 16, 3 * h // 4), :], axis=0)
+    row_std_c = float(np.std(prof_comb))
+    col_std_c = float(np.std(col_med_c))
+    if row_std_c > 2.2 * max(col_std_c, 1.0):
+        p20_c, p85_c = np.percentile(prof_comb, (20.0, 85.0))
+        thr_top = float(p20_c) + 0.58 * max(float(p85_c - p20_c), 1.0)
+        prof_sm = cv2.GaussianBlur(prof_comb.reshape(-1, 1).astype(np.float32), (1, 3), 0.8).ravel().astype(np.float64)
+        idx_c = np.where(prof_sm > thr_top)[0]
+        raw_runs = [
+            (int(r[0]), int(r[-1]))
+            for r in (np.split(idx_c, np.where(np.diff(idx_c) > 2)[0] + 1) if idx_c.size else [])
+            if len(r) >= 12 and r[0] > 12 and r[-1] < h - 13
+        ]
+        if len(raw_runs) >= 3:
+            med_len = float(np.median([r[1] - r[0] for r in raw_runs]))
+            runs = [r for r in raw_runs if 0.55 * med_len <= (r[1] - r[0]) <= 1.45 * med_len]
+            if len(runs) >= 3:
+                gaps = [(runs[i][1], runs[i + 1][0], runs[i + 1][0] - runs[i][1]) for i in range(len(runs) - 1)]
+                max_g = max(g[2] for g in gaps)
+                min_g = min(g[2] for g in gaps)
+                if max_g > 1.8 * max(min_g, 1) and max_g >= 24:
+                    g_prof_sm = np.gradient(prof_sm)
+                    strip_c = arr[:, max(16, w // 4) : min(w - 16, 3 * w // 4)]
+                    strip_sm = cv2.GaussianBlur(strip_c.astype(np.float32), (5, 1), 1.2).astype(np.float64)
+                    x_std_sm = (
+                        cv2.GaussianBlur(
+                            np.std(strip_sm, axis=1).reshape(-1, 1).astype(np.float32),
+                            (1, 3),
+                            0.8,
+                        )
+                        .ravel()
+                        .astype(np.float64)
+                    )
+                    g_xstd = np.gradient(x_std_sm)
+                    comb_spans: list[float] = []
+                    for i_r in range(len(runs)):
+                        r_top_s, r_top_e = runs[i_r]
+                        if i_r < len(runs) - 1:
+                            nb_s = runs[i_r + 1][0]
+                            if (nb_s - r_top_e) <= 0.70 * max_g or (nb_s - r_top_e) < 20:
+                                continue
+                        else:
+                            nb_s = h - 4
+                            if (nb_s - r_top_e) < max(0.85 * max_g, 20):
+                                continue
+                        p_top = float(np.median(prof_comb[r_top_s : r_top_e + 1]))
+                        f0, f1 = max(2, r_top_e - 6), min(h - 3, r_top_e + 4)
+                        y_front_i = f0 + int(np.argmax(prof_comb[f0:f1]))
+                        if float(prof_comb[y_front_i]) > p_top * 1.05:
+                            y_front = _subpixel_peak_1d(prof_comb, y_front_i)
+                        else:
+                            d0, d1 = max(2, r_top_e - 4), min(h - 3, r_top_e + 5)
+                            y_front = _subpixel_peak_1d(-g_prof_sm, d0 + int(np.argmin(g_prof_sm[d0:d1])))
+
+                        seg_lo = int(round(y_front)) + 5
+                        seg_hi = nb_s - 8
+                        if seg_hi - seg_lo < 12:
+                            continue
+                        seg = prof_comb[seg_lo:seg_hi]
+                        tail = seg[int(0.65 * len(seg)) :]
+                        floor_lvl = float(np.percentile(tail, 35.0)) if tail.size >= 4 else float(np.percentile(seg, 25.0))
+                        dyn = max(p_top - floor_lvl, 1.0)
+
+                        # Tier 2 first: Horizontal Bosch-striation std drop (50%-crossing) on striated walls.
+                        y_base_t2: float | None = None
+                        seg_lo_xs = int(round(y_front)) + 4
+                        seg_hi_xs = nb_s - 10
+                        if seg_hi_xs - seg_lo_xs >= 16:
+                            xs = x_std_sm[seg_lo_xs:seg_hi_xs]
+                            tail_x = xs[int(0.65 * len(xs)) :]
+                            if tail_x.size >= 5:
+                                fl_med = float(np.median(tail_x))
+                                wl_p80 = float(np.percentile(xs[: max(10, int(0.45 * len(xs)))], 80.0))
+                                if wl_p80 > max(1.45 * fl_med, fl_med + 250.0):
+                                    thr_x = fl_med + 0.35 * (wl_p80 - fl_med)
+                                    quiet_start: int | None = None
+                                    run_len = 0
+                                    for j_x, v_x in enumerate(xs):
+                                        if float(v_x) <= thr_x:
+                                            run_len += 1
+                                            if run_len >= 8:
+                                                quiet_start = seg_lo_xs + j_x - 7
+                                                break
+                                        else:
+                                            run_len = 0
+                                    if quiet_start is not None:
+                                        wl_med = float(np.median(xs[: max(8, int(0.45 * len(xs)))]))
+                                        mid_x = fl_med + 0.25 * max(wl_med - fl_med, 1.0)
+                                        y_cross: float | None = None
+                                        for yi in range(min(seg_hi_xs - 1, quiet_start), seg_lo_xs, -1):
+                                            if float(x_std_sm[yi - 1]) >= mid_x >= float(x_std_sm[yi]):
+                                                denom_c = max(float(x_std_sm[yi - 1] - x_std_sm[yi]), 1e-9)
+                                                y_cross = float(yi - 1) + float(x_std_sm[yi - 1] - mid_x) / denom_c
+                                                break
+                                        if y_cross is not None:
+                                            y_base_t2 = y_cross
+                                        else:
+                                            w0 = max(seg_lo_xs, quiet_start - 5)
+                                            w1 = max(w0 + 1, min(seg_hi_xs - 1, quiet_start + 3))
+                                            i_dnx = w0 + int(np.argmin(g_xstd[w0:w1]))
+                                            y_base_t2 = _subpixel_peak_1d(-g_xstd, i_dnx)
+
+                        y_base: float | None = None
+                        s0_tr = int(round(y_front)) + 10
+                        s1_tr = nb_s - 16
+                        if s1_tr - s0_tr >= 12:
+                            seg_tr = prof_sm[s0_tr:s1_tr]
+                            i_tr = s0_tr + int(np.argmin(seg_tr))
+                            if float(prof_sm[i_tr]) <= floor_lvl + 0.15 * dyn:
+                                b0 = max(int(round(y_front)) + 6, i_tr - 16)
+                                b1 = max(b0 + 2, i_tr)
+                                if b1 <= h - 3:
+                                    i_pk = b0 + int(np.argmax(prof_comb[b0:b1]))
+                                    # Tier 1: Prominent bright footing peak above deepest shadow trench; on striated walls,
+                                    # only override Tier 2 when i_pk sits at the striated base (>= y_base_t2 - 4) and > +0.65*dyn.
+                                    pre_min = float(np.min(prof_comb[seg_lo:i_pk])) if i_pk > seg_lo else float(prof_comb[i_pk])
+                                    if (
+                                        i_pk > b0
+                                        and float(prof_comb[i_pk]) > pre_min + 0.20 * dyn
+                                        and float(prof_comb[i_pk]) > float(prof_sm[i_tr]) + 0.15 * dyn
+                                        and float(prof_comb[i_pk]) > floor_lvl + 0.30 * dyn
+                                        and (
+                                            y_base_t2 is None
+                                            or (i_pk >= y_base_t2 - 4.0 and float(prof_comb[i_pk]) > floor_lvl + 0.65 * dyn)
+                                        )
+                                    ):
+                                        y_base = _subpixel_peak_1d(prof_comb, i_pk)
+
+                        if y_base is None and y_base_t2 is not None:
+                            y_base = y_base_t2
+
+                        if y_base is None:
+                            # Tier 3: Smooth scalloped sidewall transitioning to flat floor without bright footing peak.
+                            floor_hi = float(np.percentile(tail, 95.0)) if tail.size >= 4 else float(np.percentile(seg, 65.0))
+                            wall_hi = float(np.percentile(seg[: max(8, len(seg) // 2)], 95.0))
+                            if wall_hi > floor_hi + 0.08 * dyn:
+                                wall_thr = floor_hi + 0.35 * (wall_hi - floor_hi)
+                            else:
+                                wall_thr = floor_lvl + 0.38 * dyn
+                            j_drop_w: int | None = None
+                            for j in range(0, max(0, len(seg) - 2)):
+                                if seg[j] <= wall_thr and seg[j + 1] <= wall_thr and seg[j + 2] <= wall_thr:
+                                    j_drop_w = j
+                                    break
+                            if j_drop_w is not None and j_drop_w >= 2:
+                                last_w = seg_lo + j_drop_w - 1
+                            else:
+                                above_w = np.where(seg > wall_thr)[0]
+                                last_w = (seg_lo + int(above_w[-1])) if len(above_w) > 0 else -1
+                            if last_w >= seg_lo:
+                                d_win_lo = max(seg_lo, last_w - 2)
+                                d_win_hi = min(h - 3, last_w + 5)
+                                i_dn = d_win_lo + int(np.argmin(g_prof_sm[d_win_lo:d_win_hi]))
+                                y_base = _subpixel_peak_1d(-g_prof_sm, i_dn)
+
+                        if y_base is not None and y_base > y_front + 4.0:
+                            comb_spans.append(float(y_base - y_front))
+                            cv2.line(vis, (w // 4, int(round(y_front))), (3 * w // 4, int(round(y_front))), (0, 255, 0), 2)
+                            cv2.line(vis, (w // 4, int(round(y_base))), (3 * w // 4, int(round(y_base))), (255, 160, 0), 2)
+
+                    if len(comb_spans) >= 2:
+                        med_c = float(np.median(comb_spans))
+                        inliers_c = [s for s in comb_spans if abs(s - med_c) <= 0.15 * max(med_c, 1.0)]
+                        if not inliers_c:
+                            inliers_c = comb_spans
+                        h_proj_px = float(np.median(inliers_c))
+                        height_m = (h_proj_px * pixel_m) / sin_t
+                        cv2.putText(
+                            vis,
+                            f"Tilt H (comb): {height_m * 1e6:.3f} um (proj={h_proj_px:.2f} px)",
+                            (20, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.7,
+                            (0, 255, 255),
+                            2,
+                        )
+                        return MetrologyResult(
+                            value=height_m,
+                            unit="m",
+                            confidence=0.96,
+                            annotated_rgb=vis,
+                            diagnostics={
+                                "method": "comb_sidewall",
+                                "h_proj_px": h_proj_px,
+                                "tilt_rad": tilt_rad,
+                                "n_fingers": len(inliers_c),
+                                "spans_px": [round(s, 3) for s in inliers_c],
+                            },
+                        )
+
+    # Secondary path (etched frame holes) + LocalSEMSession fallback
     dark_thr = float(np.percentile(arr, 14.0))
     dark_mask = (arr < dark_thr).astype(np.uint8)
     n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(dark_mask)
@@ -429,17 +621,61 @@ def measure_tilt_height(img_u16: np.ndarray, pixel_m: float, tilt_rad: float) ->
 def measure_grating(img_u16: np.ndarray, pixel_m: float, mode: str = "pitch") -> MetrologyResult:
     """Measure photonic grating coupler pitch [m] or duty cycle (tooth_width / pitch)."""
     norm = _to_norm(img_u16)
-    ang = _dominant_line_angle_deg(norm)
-    rot = _rotate_image(norm, ang) if abs(ang) >= 2.0 else norm
-    h, w = rot.shape
-    gx = np.abs(cv2.Sobel(rot, cv2.CV_32F, 1, 0, ksize=3))
+    h, w = norm.shape
+    x_off, y_off = 0, 0
+    work_g = norm
+    if h >= 192 and w >= 384:
+        ty_g, tx_g = 96, 192
+        sy_g, sx_g = 32, 48
+        hi_lag = min(85, tx_g // 2 - 2)
+        if hi_lag > 12:
+            good_tiles: list[tuple[float, int, int, int, int]] = []
+            for r0 in range(0, h - ty_g + 1, sy_g):
+                for c0 in range(0, w - tx_g + 1, sx_g):
+                    prof_t = norm[r0 : r0 + ty_g, c0 : c0 + tx_g].mean(axis=0).astype(np.float64)
+                    p0_t = prof_t - float(np.mean(prof_t))
+                    den_t = float(np.dot(p0_t, p0_t))
+                    if den_t <= 1e-6:
+                        continue
+                    ac_t = np.correlate(p0_t, p0_t, mode="full")[tx_g - 1 :] / den_t
+                    pk_l = 10 + int(np.argmax(ac_t[10:hi_lag]))
+                    ac1 = float(ac_t[pk_l])
+                    ac2 = float(ac_t[2 * pk_l]) if 2 * pk_l < len(ac_t) else 0.0
+                    if ac1 > 0.35 and ac2 > 0.25:
+                        good_tiles.append((ac1 + ac2, r0, r0 + ty_g, c0, c0 + tx_g))
+            if len(good_tiles) >= 2:
+                max_tile_sc = max(t[0] for t in good_tiles)
+                kept_t = [t for t in good_tiles if t[0] >= 0.70 * max_tile_sc]
+                gy0 = min(t[1] for t in kept_t)
+                gy1 = max(t[2] for t in kept_t)
+                gx0 = min(t[3] for t in kept_t)
+                gx1 = max(t[4] for t in kept_t)
+                in_y0 = gy0 + 16 if gy0 > 0 else gy0
+                in_y1 = gy1 - 16 if gy1 < h else gy1
+                in_x0 = gx0 + 16 if gx0 > 0 else gx0
+                in_x1 = gx1 - 16 if gx1 < w else gx1
+                if (in_y1 - in_y0) >= 96 and (in_x1 - in_x0) >= 192:
+                    gy0, gy1, gx0, gx1 = in_y0, in_y1, in_x0, in_x1
+                y_off, x_off = gy0, gx0
+                work_g = norm[gy0:gy1, gx0:gx1]
+
+    ang = _dominant_line_angle_deg(work_g)
+    if abs(ang) >= 2.0:
+        cand_rot = _rotate_image(work_g, ang)
+        if float(np.std(cand_rot.mean(axis=0))) > 1.05 * float(np.std(work_g.mean(axis=0))):
+            work_g = cand_rot
+        else:
+            ang = 0.0
+
+    hg, wg = work_g.shape
+    gx = np.abs(cv2.Sobel(work_g, cv2.CV_32F, 1, 0, ksize=3))
     row_gx = gx.mean(axis=1)
     active_rows = np.where(row_gx > 0.55 * float(np.max(row_gx)))[0]
     if len(active_rows) >= 20:
         y0, y1 = int(active_rows[0]), int(active_rows[-1]) + 1
     else:
-        y0, y1 = h // 4, 3 * h // 4
-    profile = rot[y0:y1, :].mean(axis=0)
+        y0, y1 = hg // 4, 3 * hg // 4
+    profile = work_g[y0:y1, :].mean(axis=0)
 
     # 1D FFT pitch with Hann window + zero padding for high-precision frequency peak
     p0 = profile - float(np.mean(profile))
@@ -451,6 +687,36 @@ def measure_grating(img_u16: np.ndarray, pixel_m: float, mode: str = "pitch") ->
     pk_bin = int(np.argmax(mag))
     pk_sub = _subpixel_peak_1d(np.log(mag + 1e-12), pk_bin)
     pitch_px = float(n_fft / max(pk_sub, 1.0))
+
+    denom_ac = float(np.dot(p0, p0))
+    if denom_ac > 1e-12:
+        ac = np.correlate(p0, p0, mode="full")[len(p0) - 1 :] / denom_ac
+
+        def _ac_near(lag_f: float) -> float:
+            li = int(round(lag_f))
+            if li < 3 or li >= len(ac) - 3:
+                return -1.0
+            return float(np.max(ac[max(2, li - 3) : min(len(ac), li + 4)]))
+
+        best_k, best_ac = 1, _ac_near(pitch_px)
+        for k in (2, 3, 4):
+            cand_bin = int(round(pk_sub / k))
+            cand_lag = k * pitch_px
+            if cand_bin < min_bin or cand_lag > 0.45 * len(p0):
+                continue
+            ac_k = _ac_near(cand_lag)
+            lo_b = max(min_bin, cand_bin - 6)
+            hi_b = min(len(mag) - 1, cand_bin + 7)
+            mag_k = float(np.max(mag[lo_b:hi_b])) if hi_b > lo_b else 0.0
+            if ac_k > max(best_ac + 0.12, 0.45) and mag_k > 0.10 * float(mag[pk_bin]):
+                best_k, best_ac = k, ac_k
+        if best_k > 1:
+            cand_bin = int(round(pk_sub / best_k))
+            lo_b = max(min_bin, cand_bin - 6)
+            hi_b = min(len(mag) - 1, cand_bin + 7)
+            pk_bin = lo_b + int(np.argmax(mag[lo_b:hi_b]))
+            pk_sub = _subpixel_peak_1d(np.log(mag + 1e-12), pk_bin)
+            pitch_px = float(n_fft / max(pk_sub, 1.0))
 
     # Measure raised-tooth width: forward difference gradient peaks locate true outer step transitions
     # on both ETD (with edge-brightening rim) and BSE (no halo).
@@ -487,9 +753,11 @@ def measure_grating(img_u16: np.ndarray, pixel_m: float, mode: str = "pitch") ->
     pitch_m = pitch_px * pixel_m
 
     vis = _make_rgb(img_u16)
+    vy0 = max(0, min(h - 1, y_off + y0 + (y1 - y0) // 4))
+    vy1 = max(vy0 + 1, min(h, y_off + y0 + (3 * (y1 - y0)) // 4))
     for b in (b_pk if len(b_pk) >= 3 else bright)[:12]:
-        cv2.line(vis, (int(round(b[0])), h // 3), (int(round(b[0])), 2 * h // 3), (0, 255, 0), 1)
-        cv2.line(vis, (int(round(b[1])), h // 3), (int(round(b[1])), 2 * h // 3), (255, 160, 0), 1)
+        cv2.line(vis, (int(round(x_off + b[0])), vy0), (int(round(x_off + b[0])), vy1), (0, 255, 0), 1)
+        cv2.line(vis, (int(round(x_off + b[1])), vy0), (int(round(x_off + b[1])), vy1), (255, 160, 0), 1)
 
     if mode == "pitch":
         val, unit = pitch_m, "m"
@@ -498,12 +766,27 @@ def measure_grating(img_u16: np.ndarray, pixel_m: float, mode: str = "pitch") ->
         val, unit = duty, "ratio"
         label = f"Grating duty: {val:.4f} (tooth={tooth_px:.2f}, pitch={pitch_px:.2f})"
     cv2.putText(vis, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
+    ac_at_pitch = 0.0
+    if denom_ac > 1e-12:
+        lag_g = int(round(pitch_px))
+        if 3 <= lag_g < len(ac) - 2:
+            ac_at_pitch = float(np.max(ac[max(2, lag_g - 2) : min(len(ac), lag_g + 3)]))
+    if pitch_px > 180.0 or ac_at_pitch < 0.22:
+        conf_g = 0.20
+    else:
+        conf_g = 0.95 if len(widths_px) >= 3 else 0.65
     return MetrologyResult(
         value=val,
         unit=unit,
-        confidence=0.95 if len(widths_px) >= 3 else 0.65,
+        confidence=conf_g,
         annotated_rgb=vis,
-        diagnostics={"pitch_px": pitch_px, "tooth_px": tooth_px, "duty": duty, "angle_deg": ang},
+        diagnostics={
+            "pitch_px": pitch_px,
+            "tooth_px": tooth_px,
+            "duty": duty,
+            "angle_deg": ang,
+            "ac_at_pitch": round(ac_at_pitch, 3),
+        },
     )
 
 
@@ -717,7 +1000,7 @@ def measure_cladding_step_wall(
     # 5-px Gaussian smoothing suppresses 10-px scan-hum ripples while preserving crisp step edges
     prof_s = cv2.GaussianBlur(prof.reshape(-1, 1).astype(np.float32), (1, 5), 1.0).ravel().astype(np.float64)
     g = np.gradient(prof_s)
-    margin = min(30, h // 12)
+    margin = min(60, h // 10)
     g_core = g[margin : h - margin]
     sin_t = max(abs(math.sin(tilt_rad)), 0.1)
     vis = _make_rgb(img_u16)
@@ -730,23 +1013,49 @@ def measure_cladding_step_wall(
 
     if wall_kind == "oxide":
         i_drop = i_neg
-        hi_s = min(h - 6, i_drop + 85)
-        g_up = g[i_drop + 3 : hi_s]
-        if len(g_up) >= 6:
-            pks, _ = find_peaks(g_up, height=0.35 * max(float(np.max(g_up)), 1e-9), distance=3)
-            i_rise = (i_drop + 3 + int(pks[0])) if len(pks) > 0 else (i_drop + 3 + int(np.argmax(g_up)))
+        hi_m = min(h - 12, i_drop + 95)
+        if hi_m > i_drop + 4:
+            i_min = i_drop + 3 + int(np.argmin(prof_s[i_drop + 3 : hi_m]))
+            hi_r = min(h - 6, i_min + 24)
+            i_rise = (i_min + int(np.argmax(g[i_min:hi_r]))) if hi_r > i_min + 1 else min(h - 2, i_min + 1)
         else:
-            i_rise = min(h - 2, i_drop + 3)
+            i_rise = min(h - 2, i_drop + 6)
         y_top = _subpixel_peak_1d(-g, i_drop)
         y_bot = _subpixel_peak_1d(g, i_rise)
         span_px = max(0.0, y_bot - y_top)
         mode = "oxide_trough"
     elif wall_kind == "sin":
         i_rise = i_pos
-        hi_s = min(h - 6, i_rise + 40)
-        g_dn = -g[i_rise + 2 : hi_s]
-        i_drop = (i_rise + 2 + int(np.argmax(g_dn))) if len(g_dn) >= 3 else min(h - 2, i_rise + 2)
         y_top = _subpixel_peak_1d(g, i_rise)
+        t0 = min(h - 15, i_rise + 55)
+        t1 = min(h - 8, i_rise + 165)
+        if t1 - t0 < 20:
+            t0 = min(h - 15, i_rise + 35)
+            t1 = h - 8
+        tail = prof_s[t0:t1]
+        if len(tail) == 0:
+            tail = prof_s[min(h - 2, i_rise + 20) :]
+        floor_hi = float(np.percentile(tail, 90.0)) if len(tail) > 0 else float(prof_s[min(h - 1, i_rise + 20)])
+        pk_val = float(np.max(prof_s[i_rise : min(h - 8, i_rise + 14)]))
+        hi_s = min(h - 10, i_rise + 70)
+        if pk_val > floor_hi + 50.0:
+            wall_thr = floor_hi + 0.22 * (pk_val - floor_hi)
+            j_drop: int | None = None
+            j_lim = min(h - 10, i_rise + 80)
+            for j in range(i_rise + 2, j_lim):
+                if prof_s[j] <= wall_thr and prof_s[j + 1] <= wall_thr and prof_s[j + 2] <= wall_thr:
+                    j_drop = j
+                    break
+            if j_drop is not None:
+                lo_d = max(i_rise + 4, j_drop - 5)
+                hi_d = min(h - 4, j_drop + 6)
+                i_drop = lo_d + int(np.argmax(-g[lo_d:hi_d]))
+            else:
+                g_dn = -g[i_rise + 4 : hi_s]
+                i_drop = (i_rise + 4 + int(np.argmax(g_dn))) if len(g_dn) >= 3 else min(h - 2, i_rise + 4)
+        else:
+            g_dn = -g[i_rise + 4 : hi_s]
+            i_drop = (i_rise + 4 + int(np.argmax(g_dn))) if len(g_dn) >= 3 else min(h - 2, i_rise + 4)
         y_bot = _subpixel_peak_1d(-g, i_drop)
         span_px = max(0.0, y_bot - y_top)
         mode = "sin_bright_face"
@@ -793,6 +1102,44 @@ def measure_cladding_step_wall(
         confidence=0.92 if 4.0 <= span_px <= 160.0 else 0.40,
         annotated_rgb=vis,
         diagnostics={"span_px": span_px, "y_top": y_top, "y_bot": y_bot, "tilt_rad": tilt_rad, "mode": mode},
+    )
+
+
+def measure_cladding_stereo_gap(img_u16: np.ndarray, pixel_m: float) -> MetrologyResult:
+    """Measure projected bottom-floor spacing B = y(OX_BOT) - y(SIN_BOT) [m] for cladding stereo parallax."""
+    arr = np.asarray(img_u16, dtype=np.float64)
+    h, w = arr.shape
+    x0, x1 = max(20, int(0.28 * w)), min(w - 20, int(0.72 * w))
+    prof = arr[:, x0:x1].mean(axis=1)
+    prof_s = cv2.GaussianBlur(prof.reshape(-1, 1).astype(np.float32), (1, 7), 1.6).ravel().astype(np.float64)
+    g = np.gradient(prof_s)
+    vis = _make_rgb(img_u16)
+    if h < 120:
+        return MetrologyResult(0.0, "m", 0.1, vis, {"error": "frame_too_small"})
+
+    i_sb = 40 + int(np.argmin(g[40 : h // 2]))
+    i_ob = h // 2 + int(np.argmax(g[h // 2 : h - 40]))
+    y_sb = _subpixel_peak_1d(-g, i_sb)
+    y_ob = _subpixel_peak_1d(g, i_ob)
+    gap_px = max(0.0, y_ob - y_sb)
+    gap_m = gap_px * pixel_m
+    cv2.line(vis, (x0, int(round(y_sb))), (x1, int(round(y_sb))), (0, 255, 0), 2)
+    cv2.line(vis, (x0, int(round(y_ob))), (x1, int(round(y_ob))), (255, 160, 0), 2)
+    cv2.putText(
+        vis,
+        f"Stereo B: {gap_m * 1e6:.3f} um ({gap_px:.2f} px)",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (0, 255, 255),
+        2,
+    )
+    return MetrologyResult(
+        value=gap_m,
+        unit="m",
+        confidence=0.95 if gap_px >= 20.0 else 0.35,
+        annotated_rgb=vis,
+        diagnostics={"y_sb": y_sb, "y_ob": y_ob, "gap_px": gap_px},
     )
 
 
@@ -976,9 +1323,16 @@ def measure_asic_single_layer_track(img_u16: np.ndarray, pixel_m: float, layer_n
     h, w = work.shape
 
     band = work[int(0.15 * h) : max(int(0.15 * h) + 25, int(0.85 * h)), :]
-    strips = [s.mean(axis=0) for s in np.array_split(band, min(25, band.shape[0]), axis=0) if len(s) > 0]
-    prof = np.median(np.stack(strips, axis=0), axis=0)
+    prof = np.median(band, axis=0)
     p = prof.astype(np.float64)
+
+    p0 = p - float(np.mean(p))
+    spec_t = np.abs(np.fft.rfft(p0 * np.hanning(len(p0))))
+    spec_t[:4] = 0.0
+    pk_t = int(np.argmax(spec_t))
+    snr_t = float(spec_t[pk_t]) / max(float(np.median(spec_t[4:])), 1e-9)
+    pitch_px = (len(p0) / float(pk_t)) if (pk_t >= 4 and snr_t > 3.0) else 0.0
+
     p_lo, p_hi = float(np.percentile(p, 15.0)), float(np.percentile(p, 88.0))
     thr = 0.5 * (p_lo + p_hi)
     fg = cv2.morphologyEx(
@@ -997,8 +1351,11 @@ def measure_asic_single_layer_track(img_u16: np.ndarray, pixel_m: float, layer_n
             if len(seg) < 4 or seg[0] <= 4 or seg[-1] >= w - 5:
                 continue
             i0, i1 = int(seg[0]), int(seg[-1])
-            l0, l1 = max(1, i0 - 5), min(w - 1, max(i0 - 4, i0 + 5))
-            r0_w, r1_w = max(1, i1 - 5), min(w - 1, max(i1 - 4, i1 + 5))
+            seg_len = i1 - i0 + 1
+            hw_out = max(2, min(4, seg_len // 3))
+            hw_in = max(1, min(3, seg_len // 4))
+            l0, l1 = max(1, i0 - hw_out), min(w - 1, max(i0 - hw_out + 1, i0 + hw_in + 1))
+            r0_w, r1_w = max(1, i1 - hw_in), min(w - 1, max(i1 - hw_in + 1, i1 + hw_out + 1))
             xl = _subpixel_peak_1d(g, l0 + int(np.argmax(g[l0:l1])))
             xr = _subpixel_peak_1d(-g, r0_w + int(np.argmin(g[r0_w:r1_w])))
             if xr >= xl + 3.5:
@@ -1009,10 +1366,15 @@ def measure_asic_single_layer_track(img_u16: np.ndarray, pixel_m: float, layer_n
         bright, _ = _pair_alternating_edges(rising, falling)
         interior = [b for b in bright if b[0] >= 8.0 and b[1] <= w - 8.0 and (b[1] - b[0]) >= 4.0]
 
+    if pitch_px > 8.0 and len(interior) >= 3:
+        single = [b for b in interior if (b[1] - b[0]) <= 0.85 * pitch_px]
+        if len(single) >= 2:
+            interior = single
+
     widths_px = [b[1] - b[0] for b in interior]
     if len(widths_px) >= 4:
-        w_ref = float(np.percentile(widths_px, 70.0))
-        inliers = [b for b in interior if 0.55 * w_ref <= (b[1] - b[0]) <= 1.45 * w_ref]
+        w_ref = float(np.median(widths_px))
+        inliers = [b for b in interior if 0.60 * w_ref <= (b[1] - b[0]) <= 1.40 * w_ref]
         if len(inliers) >= 2:
             interior = inliers
             widths_px = [b[1] - b[0] for b in interior]

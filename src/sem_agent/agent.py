@@ -43,6 +43,7 @@ from sem_agent.perception.metrology import (
     measure_bond_pad,
     measure_circle_diameter,
     measure_cladding_step_wall,
+    measure_cladding_stereo_gap,
     measure_grating,
     measure_lattice_period,
     measure_mems_comb,
@@ -645,12 +646,23 @@ class UniversalSEMAgent:
         stig_mag_cap: float = 5000.0,
         dwell_hq: float = 1.5e-6,
         prior_df: float = -8.3e-5,
+        cal_offset_xy: tuple[float, float] = (0.0, 0.0),
+        stig_y_min_gain: float = 0.02,
+        stig_y_span: float = 0.25,
+        fine_pass: bool = False,
+        fine_mag: float | None = None,
+        fine_dwell: float = 6e-7,
+        coarse_5pt: bool = False,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Focus-locked fast stig (+ optional focus polish) followed by unclipped 1024x768 HQ frame."""
         skw = dict(stage_kw)
         if skw.get("detector") == "bse" and "brightness" not in skw:
             skw["brightness"] = -4.0
             skw["contrast"] = 42.0
+        cal_kw = dict(skw)
+        if cal_offset_xy != (0.0, 0.0) and "stageX" in cal_kw and "stageY" in cal_kw:
+            cal_kw["stageX"] = float(cal_kw["stageX"]) + float(cal_offset_xy[0])
+            cal_kw["stageY"] = float(cal_kw["stageY"]) + float(cal_offset_xy[1])
         f_opt, sx_opt, sy_opt, last_probe = self.aligner.fast_stig_at_prior_focus(
             env,
             target_mag,
@@ -662,7 +674,13 @@ class UniversalSEMAgent:
             prior_df=prior_df,
             dwell=4e-7,
             reduced_rsize=50,
-            extra_set=skw,
+            extra_set=cal_kw,
+            stig_y_min_gain=stig_y_min_gain,
+            stig_y_span=stig_y_span,
+            fine_pass=fine_pass,
+            fine_mag=fine_mag,
+            fine_dwell=fine_dwell,
+            coarse_5pt=coarse_5pt,
         )
         hq_kw: dict[str, Any] = dict(skw)
         hq_kw["mag"] = target_mag
@@ -692,6 +710,9 @@ class UniversalSEMAgent:
         p_max_px = min(200.0, 2.2e-6 / max(px_m, 1e-12))
         best_sc = -1.0
         best_uv = (w / 2.0, h / 2.0)
+        ac_cands: list[tuple[float, float, float]] = []
+        lag_lo = max(3, int(round(p_min_px)))
+        lag_hi = min(78, int(round(p_max_px)))
         for ry0 in range(max(16, h // 10), max(17, 9 * h // 10 - 96), 40):
             for rx0 in range(40, max(41, w - 200), 48):
                 patch = arr[ry0 : ry0 + 96, rx0 : rx0 + 160]
@@ -708,10 +729,54 @@ class UniversalSEMAgent:
                 med_b = max(float(np.median(band)), 1e-6)
                 pk_v = float(np.max(band))
                 sc = pk_v / med_b
-                if sc > best_sc and pk_v > 5.0 * med_b:
-                    best_sc = sc
-                    best_uv = (rx0 + 80.0, ry0 + 48.0)
-        return best_uv[0], best_uv[1], best_sc
+                if pk_v > 5.0 * med_b:
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_uv = (rx0 + 80.0, ry0 + 48.0)
+                    den_ac = float(np.dot(p0, p0))
+                    if den_ac > 1e-6 and lag_hi > lag_lo:
+                        ac = np.correlate(p0, p0, mode="full")[len(p0) - 1 :] / den_ac
+                        pk_l = lag_lo + int(np.argmax(ac[lag_lo : lag_hi + 1]))
+                        ac1 = float(ac[pk_l])
+                        ac2 = float(ac[2 * pk_l]) if 2 * pk_l < len(ac) else 0.0
+                        if ac1 > 0.25 and ac2 > 0.15:
+                            ac_cands.append((sc, rx0 + 80.0, ry0 + 48.0))
+        if ac_cands:
+            top_ac_sc = max(c[0] for c in ac_cands)
+            kept = [c for c in ac_cands if c[0] >= 0.70 * top_ac_sc]
+            return (
+                float(np.mean([c[1] for c in kept])),
+                float(np.mean([c[2] for c in kept])),
+                top_ac_sc,
+            )
+        return best_uv[0], best_uv[1], 0.0
+
+    @staticmethod
+    def _find_best_2d_corner_uv(
+        img_u16: np.ndarray,
+        roi: tuple[int, int, int, int] | None = None,
+        margin: int = 40,
+    ) -> tuple[float, float]:
+        """Locate the strongest 90-deg 2D corner (u_px, v_px) via smoothed |Gx|*|Gy|."""
+        arr = np.asarray(img_u16, dtype=np.float32)
+        h, w = arr.shape[:2]
+        m = min(int(margin), max(4, h // 6), max(4, w // 6))
+        x0, y0, x1, y1 = (m, m, w - m, h - m)
+        if roi is not None:
+            rx0, ry0, rx1, ry1 = roi
+            x0 = max(m, min(w - m - 1, int(rx0)))
+            y0 = max(m, min(h - m - 1, int(ry0)))
+            x1 = max(x0 + 1, min(w - m, int(rx1)))
+            y1 = max(y0 + 1, min(h - m, int(ry1)))
+        sm = cv2.GaussianBlur(arr, (3, 3), 0.8)
+        gx = np.abs(cv2.Sobel(sm, cv2.CV_32F, 1, 0, ksize=3))
+        gy = np.abs(cv2.Sobel(sm, cv2.CV_32F, 0, 1, ksize=3))
+        corner = cv2.GaussianBlur(gx * gy, (15, 15), 3.0)
+        sub = corner[y0:y1, x0:x1]
+        if sub.size == 0 or float(np.max(sub)) <= 0.0:
+            return 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
+        return float(x0 + ix), float(y0 + iy)
 
     def _solve_metrology_remote(
         self,
@@ -733,7 +798,13 @@ class UniversalSEMAgent:
         elif spec.specimen == "metalens":
             overview_mag = 180.0
 
-        img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=4e-7, mag=overview_mag)
+        if spec.specimen == "soimems" or (
+            spec.specimen == "metalens" and tk in (TaskKind.LENS_LATTICE_PERIOD, TaskKind.LENS_PILLAR_DIAMETER)
+        ):
+            ov_dwell = 6e-7 if spec.specimen == "soimems" else 1.0e-6
+            img_ov, ro_ov = env.acquire_fast(res="1024x768", dwell=ov_dwell, mag=overview_mag)
+        else:
+            img_ov, ro_ov = env.acquire_fast(res="512x384", dwell=4e-7, mag=overview_mag)
         stage_map.record(ro_ov, sharpness=compute_sharpness(img_ov))
         img_ov = self._quick_bc_if_needed(env, img_ov, self.aligner)
 
@@ -753,48 +824,66 @@ class UniversalSEMAgent:
                     gx_b = float(np.mean(np.abs(cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3))))
                     return gy_b - 0.8 * gx_b
 
-                ordered_banks = banks if banks_ok else sorted(banks, key=_bank_comb_score, reverse=True)
+                ordered_banks = sorted(banks, key=_bank_comb_score, reverse=True)
                 u_c = 0.5 * (ordered_banks[0][0] + ordered_banks[0][2])
                 v_c = 0.5 * (ordered_banks[0][1] + ordered_banks[0][3])
+                bx0, by0, bx1, by1 = ordered_banks[0]
+                u_crn, v_crn = self._find_best_2d_corner_uv(img_ov, roi=(bx0 - 12, by0 - 12, bx1 + 12, by1 + 12), margin=24)
+                cal_x, cal_y = self._ro_stage_xy(ro_ov, u_crn, v_crn)
+                low_mag_soimems = tk == TaskKind.MEMS_ELECTRODE_PITCH
+                self.aligner.fast_stig_at_prior_focus(
+                    env,
+                    6000.0,
+                    metric="fft_geo4",
+                    do_stig=True,
+                    focus_polish=False,
+                    stig_mag_cap=4000.0,
+                    fine_pass=not low_mag_soimems,
+                    fine_mag=6000.0,
+                    fine_dwell=5e-7,
+                    prior_df=-8.3e-5,
+                    dwell=5e-7,
+                    reduced_rsize=50,
+                    extra_set={"stageX": cal_x, "stageY": cal_y, "detector": "etd", "hv": 5000, "spot": 2},
+                    stig_x_min_gain=0.01,
+                    stig_y_min_gain=0.01,
+                )
             else:
                 ordered_banks = []
                 u_c, v_c, _ = _locate_landmark_overview(img_ov, spec)
             cx_m, cy_m = self._ro_stage_xy(ro_ov, u_c, v_c)
 
             if tk == TaskKind.MEMS_ELECTRODE_HEIGHT:
-                tilt_v = 0.65
-                env.set(
-                    stageX=cx_m,
-                    stageY=cy_m + 85e-6 * math.tan(tilt_v),
-                    rot=0.5 * math.pi,
-                    srot=0.0,
-                    tilt=tilt_v,
-                    detector="etd",
-                    hv=5000,
-                    spot=2,
-                    mag=600.0,
-                )
-                im_sc, ro_sc = env.acquire_fast(res="512x384", dwell=4e-7)
-                n_sc = (im_sc.astype(np.float32) - float(np.percentile(im_sc, 2.0))) / max(
-                    float(np.percentile(im_sc, 98.0) - np.percentile(im_sc, 2.0)), 1.0
-                )
-                row_std = np.std(n_sc, axis=1)
-                g_rstd = np.gradient(cv2.GaussianBlur(row_std.reshape(-1, 1), (1, 15), 4.0).ravel())
-                tip_v = float(120 + int(np.argmin(g_rstd[120:640]))) if np.min(g_rstd[120:640]) < -0.002 else 384.0
-                t_act = float((ro_sc.get("stage") or {}).get("tilt", tilt_v))
-                tx_h, ty_h = self._ro_stage_xy(ro_sc, 512.0, min(720.0, tip_v + 60.0), tilt=t_act)
+                tilt_v = 0.45
                 img_hq, ro_hq = self._acquire_metrology_hq(
                     env,
-                    2500.0,
-                    stage_kw={"stageX": tx_h, "stageY": ty_h},
-                    metric="fft_geo4",
-                    do_stig=True,
+                    1500.0,
+                    stage_kw={
+                        "stageX": cx_m,
+                        "stageY": cy_m,
+                        "rot": 0.0,
+                        "srot": 0.0,
+                        "tilt": tilt_v,
+                        "detector": "etd",
+                        "hv": 5000,
+                        "spot": 2,
+                    },
+                    cal_offset_xy=(0.0, 0.0),
+                    metric="fft_tot",
+                    do_stig=False,
                     focus_polish=True,
-                    focus_span=1.0e-5,
+                    focus_span=2.0e-5,
+                    prior_df=-9.5e-5,
                     dwell_hq=1.5e-6,
                 )
-                t_final = float((ro_hq.get("stage") or {}).get("tilt", t_act))
+                t_final = float((ro_hq.get("stage") or {}).get("tilt", tilt_v))
                 res = measure_tilt_height(img_hq, float(ro_hq["pixel"]), tilt_rad=t_final)
+                if 0.0 < float(res.diagnostics.get("h_proj_px", 0.0)) < 22.0 and not env.budget_exhausted():
+                    im_z, ro_z = env.acquire_hq(res="1024x768", dwell=1.5e-6, mag=2500.0)
+                    t_z = float((ro_z.get("stage") or {}).get("tilt", t_final))
+                    res_z = measure_tilt_height(im_z, float(ro_z["pixel"]), tilt_rad=t_z)
+                    if res_z.confidence >= 0.85 and res_z.value > 0.0:
+                        img_hq, ro_hq, res = im_z, ro_z, res_z
             else:
                 target_mag = 1800.0 if tk == TaskKind.MEMS_ELECTRODE_PITCH else 3500.0
                 mode = (
@@ -802,28 +891,102 @@ class UniversalSEMAgent:
                     if tk == TaskKind.MEMS_ELECTRODE_PITCH
                     else ("gap_narrow" if tk == TaskKind.MEMS_ELECTRODE_GAP else "width")
                 )
-                for bank_idx, bank_bb in enumerate(ordered_banks[:2] if len(ordered_banks) >= 2 else [(0, 0, 0, 0)]):
-                    if bank_idx > 0:
-                        cx_m, cy_m = self._ro_stage_xy(ro_ov, 0.5 * (bank_bb[0] + bank_bb[2]), 0.5 * (bank_bb[1] + bank_bb[3]))
+                cand_xy: list[tuple[float, float]] = [
+                    self._ro_stage_xy(ro_ov, 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]))
+                    for b in ordered_banks[:4]
+                ]
+                if not cand_xy:
+                    cand_xy.append((cx_m, cy_m))
+                if not banks_ok or tk in (TaskKind.MEMS_ELECTRODE_PITCH, TaskKind.MEMS_ELECTRODE_GAP):
+                    for fx, fy in ((110e-6, 40e-6), (-110e-6, 40e-6), (105e-6, -40e-6), (-105e-6, -40e-6)):
+                        if all(math.hypot(fx - ex, fy - ey) >= 30e-6 for ex, ey in cand_xy):
+                            cand_xy.append((fx, fy))
+
+                def _mems_gap_valid(r: MetrologyResult) -> bool:
+                    gp = list(r.diagnostics.get("gaps_px") or [])
+                    return (
+                        r.value > 0.0
+                        and bool(r.diagnostics.get("transposed", False))
+                        and len(gp) >= 2
+                        and max(gp) > 1.5 * min(gp)
+                    )
+
+                res = None
+                for bank_idx, (tx_c, ty_c) in enumerate(cand_xy):
+                    cx_m, cy_m = tx_c, ty_c
                     img_hq, ro_hq = self._acquire_metrology_hq(
                         env,
                         target_mag,
                         stage_kw={"stageX": cx_m, "stageY": cy_m, "detector": "bse", "hv": 10000, "spot": 3},
+                        cal_offset_xy=(20e-6, 0.0),
                         metric="fft_tot",
-                        do_stig=(bank_idx == 0),
-                        focus_polish=False,
+                        do_stig=False,
+                        focus_polish=True,
+                        focus_span=1.2e-5,
+                        prior_df=-8.3e-5,
                         dwell_hq=1.5e-6,
                     )
-                    self._quick_bc_if_needed(env, img_hq, self.aligner)
                     res = measure_mems_comb(img_hq, float(ro_hq["pixel"]), mode=mode)
-                    if res.value > 0.0 and int(res.diagnostics.get("n_fingers", 0)) >= 2:
+                    if tk == TaskKind.MEMS_ELECTRODE_PITCH:
+                        if res.value > 0.0 and bool(res.diagnostics.get("transposed", False)) and int(res.diagnostics.get("n_fingers", 0)) >= 3:
+                            break
+                    elif tk == TaskKind.MEMS_ELECTRODE_GAP:
+                        if _mems_gap_valid(res):
+                            break
+                        if (
+                            bank_idx == 0
+                            and bool(res.diagnostics.get("transposed", False))
+                            and int(res.diagnostics.get("n_fingers", 0)) >= 2
+                            and not env.budget_exhausted()
+                        ):
+                            im_g2, ro_g2 = env.acquire_hq(
+                                res="1024x768",
+                                dwell=1.5e-6,
+                                mag=2500.0,
+                                stageX=cx_m,
+                                stageY=cy_m + 10e-6,
+                            )
+                            res_g2 = measure_mems_comb(im_g2, float(ro_g2["pixel"]), mode="gap_narrow")
+                            if _mems_gap_valid(res_g2):
+                                img_hq, ro_hq, res = im_g2, ro_g2, res_g2
+                                break
+                    elif res.value > 0.0 and bool(res.diagnostics.get("transposed", False)) and int(res.diagnostics.get("n_fingers", 0)) >= 2:
                         break
+                if (
+                    tk == TaskKind.MEMS_ELECTRODE_PITCH
+                    and (
+                        res is None
+                        or res.value <= 0.0
+                        or not bool(res.diagnostics.get("transposed", False))
+                        or int(res.diagnostics.get("n_fingers", 0)) < 3
+                    )
+                    and not env.budget_exhausted()
+                ):
+                    for px_fb, py_fb in ((110e-6, 40e-6), (-110e-6, 40e-6)):
+                        if env.budget_exhausted():
+                            break
+                        im_w, ro_w = env.acquire_hq(
+                            res="1024x768",
+                            dwell=1.5e-6,
+                            mag=1000.0,
+                            stageX=px_fb,
+                            stageY=py_fb,
+                            detector="bse",
+                            hv=10000,
+                            spot=3,
+                            brightness=-4.0,
+                            contrast=42.0,
+                        )
+                        res_w = measure_mems_comb(im_w, float(ro_w["pixel"]), mode="moving_pitch")
+                        if res_w.value > 0.0 and bool(res_w.diagnostics.get("transposed", False)):
+                            img_hq, ro_hq, res = im_w, ro_w, res_w
+                            break
 
         elif spec.specimen == "photonic":
             f_ov = img_ov.astype(np.float32)
             col_p90 = np.percentile(f_ov[:320, :], 90.0, axis=0)
             bar_mask = col_p90 > float(np.percentile(col_p90, 80.0)) + 0.30 * max(float(np.max(col_p90) - np.percentile(col_p90, 80.0)), 1.0)
-            bar_xs = np.where(bar_mask)[0]
+            bar_xs = 300 + np.where(bar_mask[300:680])[0]
             x_heat_r = int(np.percentile(bar_xs, 98.0)) if len(bar_xs) >= 10 else 580
 
             if tk in (TaskKind.PIC_GRATING_PITCH, TaskKind.PIC_GRATING_DUTY):
@@ -833,13 +996,13 @@ class UniversalSEMAgent:
                 thr_lf = p90_lf + 0.35 * max(float(np.max(sub_lf)) - p90_lf, 1.0)
                 yl_i, xl_i = np.where(sub_lf > thr_lf)
                 if len(xl_i) >= 8:
-                    ux_lf = 40.0 + float(np.percentile(xl_i, 25.0))
+                    ux_lf = 40.0 + float(np.percentile(xl_i, 12.0))
                     uy_lf = 280.0 + float(np.median(yl_i))
                 else:
                     iy_l, ix_l = np.unravel_index(int(np.argmax(sub_lf)), sub_lf.shape)
                     ux_lf, uy_lf = float(40 + ix_l), float(280 + iy_l)
                 lf_x, lf_y = self._ro_stage_xy(ro_ov, ux_lf, uy_lf)
-                # Unaliased 1024x768 scout at 1500x (~10.6 px/period)
+                # Unaliased 1024x768 wide scout at 1000x (FOV=127 um)
                 im_gs, ro_gs = env.acquire_fast(
                     res="1024x768",
                     dwell=4e-7,
@@ -848,24 +1011,118 @@ class UniversalSEMAgent:
                     detector="etd",
                     hv=5000,
                     spot=2,
-                    mag=1500.0,
+                    mag=1000.0,
                 )
-                ug, vg, _ = self._find_periodic_grating_roi(im_gs, float(ro_gs["pixel"]))
+                ug, vg, g_sc = self._find_periodic_grating_roi(im_gs, float(ro_gs["pixel"]))
+                for dx_scout in (40e-6, -35e-6):
+                    if g_sc >= 5.0 or env.budget_exhausted():
+                        break
+                    im_gs2, ro_gs2 = env.acquire_fast(
+                        res="1024x768",
+                        dwell=4e-7,
+                        stageX=lf_x + dx_scout,
+                        stageY=lf_y,
+                        detector="etd",
+                        hv=5000,
+                        spot=2,
+                        mag=1000.0,
+                    )
+                    ug2, vg2, g_sc2 = self._find_periodic_grating_roi(im_gs2, float(ro_gs2["pixel"]))
+                    if g_sc2 > g_sc:
+                        im_gs, ro_gs, ug, vg, g_sc = im_gs2, ro_gs2, ug2, vg2, g_sc2
                 gx_m, gy_m = self._ro_stage_xy(ro_gs, ug, vg)
+                u_cg, v_cg = self._find_best_2d_corner_uv(im_gs, margin=48)
+                cg_x, cg_y = self._ro_stage_xy(ro_gs, u_cg, v_cg)
+                self.aligner.fast_stig_at_prior_focus(
+                    env,
+                    8000.0,
+                    metric="fft_geo4",
+                    do_stig=True,
+                    focus_polish=False,
+                    stig_mag_cap=5000.0,
+                    fine_pass=True,
+                    fine_mag=8000.0,
+                    fine_dwell=5e-7,
+                    prior_df=-8.3e-5,
+                    dwell=5e-7,
+                    reduced_rsize=50,
+                    extra_set={"stageX": cg_x, "stageY": cg_y, "detector": "etd", "hv": 5000, "spot": 2},
+                    stig_x_min_gain=0.01,
+                    stig_y_min_gain=0.01,
+                )
                 img_hq, ro_hq = self._acquire_metrology_hq(
                     env,
                     5500.0,
-                    stage_kw={"stageX": gx_m, "stageY": gy_m},
+                    stage_kw={"stageX": gx_m, "stageY": gy_m, "detector": "etd", "hv": 5000, "spot": 2},
                     metric="fft_tot",
-                    do_stig=True,
-                    focus_polish=False,
+                    do_stig=False,
+                    focus_polish=True,
+                    focus_span=1.2e-5,
+                    prior_df=-6.8e-5,
                     dwell_hq=1.5e-6,
                 )
-                res = measure_grating(
-                    img_hq,
-                    float(ro_hq["pixel"]),
-                    mode=("duty" if tk == TaskKind.PIC_GRATING_DUTY else "pitch"),
-                )
+                g_mode = "duty" if tk == TaskKind.PIC_GRATING_DUTY else "pitch"
+                res = measure_grating(img_hq, float(ro_hq["pixel"]), mode=g_mode)
+
+                def _g_ok(r: MetrologyResult, px_m: float) -> bool:
+                    p_m = float(r.diagnostics.get("pitch_px", 0.0)) * px_m
+                    return (
+                        r.value > 0.0
+                        and float(r.diagnostics.get("ac_at_pitch", 0.0)) >= 0.45
+                        and 0.35e-6 <= p_m <= 2.2e-6
+                    )
+
+                if not _g_ok(res, float(ro_hq["pixel"])) and not env.budget_exhausted():
+                    gx_base, gy_base = gx_m, gy_m
+                    for dx_rec in (12e-6, 24e-6, -12e-6, 36e-6, -24e-6):
+                        if env.budget_exhausted():
+                            break
+                        im_gr, ro_gr = env.acquire_fast(
+                            res="1024x768",
+                            dwell=4e-7,
+                            stageX=gx_base + dx_rec,
+                            stageY=gy_base,
+                            detector="etd",
+                            hv=5000,
+                            spot=2,
+                            mag=2500.0,
+                        )
+                        ug_r, vg_r, sc_r = self._find_periodic_grating_roi(im_gr, float(ro_gr["pixel"]))
+                        if sc_r >= 5.0:
+                            cand_x, cand_y = self._ro_stage_xy(ro_gr, ug_r, vg_r)
+                            im_r55, ro_r55 = self._acquire_metrology_hq(
+                                env,
+                                5500.0,
+                                stage_kw={"stageX": cand_x, "stageY": cand_y, "detector": "etd", "hv": 5000, "spot": 2},
+                                metric="fft_tot",
+                                do_stig=False,
+                                focus_polish=True,
+                                focus_span=1.2e-5,
+                                prior_df=-6.8e-5,
+                                dwell_hq=1.5e-6,
+                            )
+                            res_r55 = measure_grating(im_r55, float(ro_r55["pixel"]), mode=g_mode)
+                            if _g_ok(res_r55, float(ro_r55["pixel"])):
+                                img_hq, ro_hq, res = im_r55, ro_r55, res_r55
+                                gx_m, gy_m = cand_x, cand_y
+                                break
+
+                if (
+                    _g_ok(res, float(ro_hq["pixel"]))
+                    and float(res.diagnostics.get("pitch_px", 99.0)) < 24.0
+                    and not env.budget_exhausted()
+                ):
+                    pitch_5500_m = float(res.diagnostics.get("pitch_px", 0.0)) * float(ro_hq["pixel"])
+                    im_gz, ro_gz = env.acquire_hq(res="1024x768", dwell=1.5e-6, mag=10000.0)
+                    res_gz = measure_grating(im_gz, float(ro_gz["pixel"]), mode=g_mode)
+                    pitch_10k_m = float(res_gz.diagnostics.get("pitch_px", 0.0)) * float(ro_gz["pixel"])
+                    if (
+                        _g_ok(res_gz, float(ro_gz["pixel"]))
+                        and res_gz.confidence >= 0.80
+                        and float(res_gz.diagnostics.get("pitch_px", 999.0)) <= 160.0
+                        and abs(pitch_10k_m - pitch_5500_m) / max(pitch_5500_m, 1e-12) <= 0.15
+                    ):
+                        img_hq, ro_hq, res = im_gz, ro_gz, res_gz
 
             elif tk == TaskKind.PIC_SPIRAL_PITCH:
                 # Serpentine heater bbox center in ov100_bse [180:520, 340:684]
@@ -892,7 +1149,9 @@ class UniversalSEMAgent:
                     mag=400.0,
                 )
                 arr4 = im_s4.astype(np.float64)
-                heater_mask = arr4 > float(np.percentile(arr4, 93.0))
+                p50_4 = float(np.median(arr4))
+                p995_4 = float(np.percentile(arr4, 99.5))
+                heater_mask = arr4 > (p50_4 + 0.45 * max(p995_4 - p50_4, 1.0))
                 hy_idx, hx_idx = np.where(heater_mask[:, 200:824])
                 if len(hy_idx) >= 50:
                     y_top_bar = float(np.percentile(hy_idx, 2.0))
@@ -924,7 +1183,7 @@ class UniversalSEMAgent:
                         if hp4[y] > hp4[y - 1] and hp4[y] >= hp4[y + 1] and hp4[y] > 0.30 * max_seg
                     ]
                     if len(top_pks) >= 2:
-                        target_y_px = float(np.median(top_pks))
+                        target_y_px = min(float(y_band_1 - 8), float(np.median(top_pks)) + 16.0)
                 tx_sp, ty_sp = self._ro_stage_xy(ro_s4, x_mid_h, target_y_px)
                 img_hq, ro_hq = self._acquire_metrology_hq(
                     env,
@@ -933,12 +1192,13 @@ class UniversalSEMAgent:
                     metric="fft_tot",
                     do_stig=True,
                     focus_polish=False,
+                    stig_y_min_gain=0.03,
                     dwell_hq=1.5e-6,
                 )
                 res = measure_periodic_pitch(img_hq, float(ro_hq["pixel"]))
 
             else:
-                # PIC_CLADDING_RATIO: locate top_right_rect strictly right of heater lead!
+                # PIC_CLADDING_RATIO: stereo parallax B(0) vs B(0.70) at 2kx ETD 2kV + H_ox at 4kx ETD 1kV
                 u_min = min(900, max(600, x_heat_r + 25))
                 sub_tr = cv2.GaussianBlur(f_ov[15:185, u_min:960], (9, 9), 2.5)
                 iy_tr, ix_tr = np.unravel_index(int(np.argmax(sub_tr)), sub_tr.shape)
@@ -946,164 +1206,193 @@ class UniversalSEMAgent:
 
                 im_fl, ro_fl = env.acquire_fast(
                     res="1024x768",
-                    dwell=4e-7,
+                    dwell=5e-7,
                     stageX=tr_x,
                     stageY=tr_y,
                     tilt=0.0,
                     detector="etd",
                     hv=5000,
                     spot=2,
-                    mag=1000.0,
+                    mag=800.0,
+                    brightness=0.0,
+                    contrast=45.0,
                 )
                 nfl = (im_fl.astype(np.float32) - float(np.percentile(im_fl, 2.0))) / max(
                     float(np.percentile(im_fl, 98.0) - np.percentile(im_fl, 2.0)), 1.0
                 )
-                gy_fl = np.abs(cv2.Sobel(nfl, cv2.CV_32F, 0, 1, ksize=3))
-                # Locate bright inner SiN rectangle directly (Gaussian-blurred to defeat shot noise)
                 sm_fl = cv2.GaussianBlur(nfl, (15, 15), 4.0)
                 med_fl = float(np.median(sm_fl[100:720, 40:980]))
                 p98_fl = float(np.percentile(sm_fl[100:720, 40:980], 98.0))
-                thr_sin = med_fl + max(0.06, 0.35 * max(p98_fl - med_fl, 1e-4))
-                bw_fl = np.zeros_like(nfl, dtype=np.uint8)
-                bw_fl[100:720, 40:980] = (sm_fl[100:720, 40:980] > thr_sin).astype(np.uint8) * 255
-                bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-                bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
-                n_fl, _, st_fl, _ = cv2.connectedComponentsWithStats(bw_fl)
-                sin_cands = []
-                for lbl in range(1, n_fl):
-                    x_b, y_b, w_b, h_b, area_b = [int(v) for v in st_fl[lbl]]
-                    if w_b >= 80 and h_b >= 50 and area_b >= 4000:
-                        sin_cands.append((area_b, x_b, y_b, w_b, h_b))
-
-                ox_sy = tr_y
-                bb_sy = tr_y - 17.5e-6
                 blk_sx = tr_x
-                if sin_cands:
-                    _, x_bl, y_bt, w_b, h_b = max(sin_cands, key=lambda t: t[0])
-                    y_bb = y_bt + h_b
-                    cx_b = x_bl + 0.5 * w_b
-                    x_ox_lo, x_ox_hi = max(20, x_bl), min(1004, x_bl + w_b)
-                    rgy_ox = np.median(gy_fl[:, x_ox_lo:x_ox_hi], axis=1)
-                    y_ox_lo = max(40, y_bt - 260)
-                    y_ox_hi = max(y_ox_lo + 10, y_bt - 40)
-                    y_ox = y_ox_lo + int(np.argmax(rgy_ox[y_ox_lo:y_ox_hi]))
-                    blk_sx, ox_sy = self._ro_stage_xy(ro_fl, cx_b, float(y_ox))
-                    _, bb_sy = self._ro_stage_xy(ro_fl, cx_b, float(y_bb))
-                else:
-                    rgy = np.percentile(gy_fl[:, 250:774], 75.0, axis=1)
-                    eys_fl: list[int] = []
-                    for y_i in np.argsort(rgy)[::-1]:
-                        if 25 <= y_i <= 743 and all(abs(int(y_i) - e0) >= 45 for e0 in eys_fl):
-                            eys_fl.append(int(y_i))
-                        if len(eys_fl) >= 4:
-                            break
-                    eys_fl.sort()
-                    if len(eys_fl) >= 3:
-                        y_ox, y_bt, y_bb = eys_fl[0], eys_fl[1], eys_fl[2]
-                        gx_fl = np.abs(cv2.Sobel(nfl, cv2.CV_32F, 1, 0, ksize=3))
-                        cgx = np.median(gx_fl[max(0, y_bt + 15) : max(y_bt + 25, y_bb - 15), :], axis=0)
-                        cx_b = 0.5 * ((30 + int(np.argmax(cgx[30:512]))) + (512 + int(np.argmax(cgx[512:994]))))
-                        blk_sx, ox_sy = self._ro_stage_xy(ro_fl, cx_b, float(y_ox))
-                        _, bb_sy = self._ro_stage_xy(ro_fl, cx_b, float(y_bb))
-                sep_y = max(5e-6, abs(ox_sy - bb_sy))
+                x0_p, x1_p = 350, 674
+                for frac in (0.35, 0.50, 0.65):
+                    thr_sin = med_fl + max(0.06, frac * max(p98_fl - med_fl, 1e-4))
+                    bw_fl = np.zeros_like(nfl, dtype=np.uint8)
+                    bw_fl[100:720, 40:980] = (sm_fl[100:720, 40:980] > thr_sin).astype(np.uint8) * 255
+                    bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+                    bw_fl = cv2.morphologyEx(bw_fl, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
+                    n_fl, _, st_fl, _ = cv2.connectedComponentsWithStats(bw_fl)
+                    cands = [
+                        (int(st_fl[l][4]), int(st_fl[l][0]), int(st_fl[l][2]))
+                        for l in range(1, n_fl)
+                        if 50 <= st_fl[l][2] <= 420 and 35 <= st_fl[l][3] <= 300 and st_fl[l][4] >= 2000
+                    ]
+                    if cands:
+                        _, xb0, wb0 = max(cands, key=lambda t: t[0])
+                        x0_p = max(20, xb0 + 10)
+                        x1_p = min(1004, xb0 + wb0 - 10)
+                        blk_sx, _ = self._ro_stage_xy(ro_fl, float(xb0 + 0.5 * wb0), 384.0)
+                        break
 
-                tilt_c = 0.65
-                im_ts, ro_ts = env.acquire_fast(
-                    res="1024x768",
-                    dwell=4e-7,
-                    stageX=blk_sx,
-                    stageY=0.5 * (ox_sy + bb_sy) + 85e-6 * math.tan(tilt_c),
-                    tilt=tilt_c,
-                    mag=800.0,
-                    detector="etd",
-                    hv=5000,
-                    spot=2,
-                )
-                t_act = float((ro_ts.get("stage") or {}).get("tilt", tilt_c))
-                px_ts = float(ro_ts["pixel"])
-                nts = (im_ts.astype(np.float32) - float(np.percentile(im_ts, 2.0))) / max(
-                    float(np.percentile(im_ts, 98.0) - np.percentile(im_ts, 2.0)), 1.0
-                )
-                gy_ts = np.abs(cv2.Sobel(nts, cv2.CV_32F, 0, 1, ksize=3))
-                # Locate bright SiN block strictly inside central columns [260..764]
-                sm_ts = cv2.GaussianBlur(nts[:, 260:764], (15, 15), 4.0)
-                med_ts = float(np.median(sm_ts))
-                p98_ts = float(np.percentile(sm_ts, 98.0))
-                thr_ts = med_ts + max(0.06, 0.35 * max(p98_ts - med_ts, 1e-4))
-                bw_ts = (sm_ts > thr_ts).astype(np.uint8) * 255
-                bw_ts = cv2.morphologyEx(bw_ts, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
-                bw_ts = cv2.morphologyEx(bw_ts, cv2.MORPH_OPEN, np.ones((11, 11), np.uint8))
-                n_ts, _, st_ts, _ = cv2.connectedComponentsWithStats(bw_ts)
-                ts_cands = [
-                    (int(st_ts[l][4]), int(st_ts[l][0]), int(st_ts[l][1]), int(st_ts[l][2]), int(st_ts[l][3]))
-                    for l in range(1, n_ts)
-                    if st_ts[l][2] >= 40 and st_ts[l][3] >= 25
-                ]
-                rts = np.percentile(gy_ts[:, 280:744], 75.0, axis=1)
-                exp_px = sep_y * math.cos(t_act) / max(px_ts, 1e-12)
-                if ts_cands:
-                    interior_ts = [c for c in ts_cands if c[2] + c[4] < 764]
-                    _, x_ts_b, y_ts_t, w_ts_b, h_ts_b = max(interior_ts or ts_cands, key=lambda t: t[0])
-                    y_bb_coarse = y_ts_t + h_ts_b
-                    b0 = max(20, min(747, y_bb_coarse - 20))
-                    b1 = min(748, max(b0 + 1, y_bb_coarse + 21))
-                    y_bb_t = float(b0 + int(np.argmax(rts[b0:b1]))) if b1 > b0 else float(min(745, y_bb_coarse))
-                    y_ox_pred = int(round(y_bb_t - exp_px))
-                    o0 = max(20, y_ox_pred - 45)
-                    o1 = min(int(y_bb_t) - 20, y_ox_pred + 46)
-                    y_ox_t = float(o0 + int(np.argmax(rts[o0:o1]))) if o1 > o0 else float(max(20, y_ox_pred))
-                    _, sy_ox_t = self._ro_stage_xy(ro_ts, 512.0, y_ox_t, tilt=t_act)
-                    _, sy_bb_t = self._ro_stage_xy(ro_ts, 512.0, y_bb_t, tilt=t_act)
-                else:
-                    eys_ts: list[int] = []
-                    for y_i in np.argsort(rts)[::-1]:
-                        if 25 <= y_i <= 743 and all(abs(int(y_i) - e0) >= 28 for e0 in eys_ts):
-                            eys_ts.append(int(y_i))
-                        if len(eys_ts) >= 5:
-                            break
-                    eys_ts.sort()
-                    best_pair = min(
-                        ((a, b) for a in eys_ts for b in eys_ts if b > a),
-                        key=lambda q: abs((q[1] - q[0]) - exp_px),
-                        default=None,
-                    )
-                    if best_pair is not None:
-                        _, sy_ox_t = self._ro_stage_xy(ro_ts, 512.0, float(best_pair[0]), tilt=t_act)
-                        _, sy_bb_t = self._ro_stage_xy(ro_ts, 512.0, float(best_pair[1]), tilt=t_act)
-                    else:
-                        sy_ox_t = float((ro_ts.get("stage") or {}).get("y", ox_sy)) + 0.5 * sep_y
-                        sy_bb_t = sy_ox_t - sep_y
+                p_fl = cv2.GaussianBlur(
+                    im_fl.astype(np.float64)[:, x0_p:x1_p].mean(axis=1).reshape(-1, 1).astype(np.float32),
+                    (1, 3),
+                    0.7,
+                ).ravel().astype(np.float64)
+                g_fl = np.gradient(p_fl)
+                i_ob0 = 384 + int(np.argmax(g_fl[384:735]))
+                sb_lo0 = max(40, i_ob0 - 165)
+                sb_hi0 = max(sb_lo0 + 10, i_ob0 - 60)
+                i_sb0 = sb_lo0 + int(np.argmin(g_fl[sb_lo0:sb_hi0]))
+                _, y_ob_f = self._ro_stage_xy(ro_fl, 512.0, _subpixel_peak_1d(g_fl, i_ob0))
+                _, y_sb_f = self._ro_stage_xy(ro_fl, 512.0, _subpixel_peak_1d(-g_fl, i_sb0))
+                y_mid_B = 0.5 * (y_sb_f + y_ob_f)
 
-                im_ox, ro_ox = self._acquire_metrology_hq(
+                u_c_fl, v_c_fl = self._find_best_2d_corner_uv(im_fl, margin=48)
+                cl_sx, cl_sy = self._ro_stage_xy(ro_fl, u_c_fl, v_c_fl)
+                _, sx_cl, sy_cl, _ = self.aligner.fast_stig_at_prior_focus(
                     env,
-                    4000.0,
-                    stage_kw={"stageX": blk_sx, "stageY": sy_ox_t, "tilt": tilt_c},
-                    metric="fft_tot",
+                    10000.0,
+                    metric="fft_geo4",
                     do_stig=True,
-                    focus_polish=True,
-                    focus_span=1.2e-5,
-                    dwell_hq=1.5e-6,
+                    focus_polish=False,
+                    stig_mag_cap=5000.0,
+                    fine_pass=True,
+                    fine_mag=10000.0,
+                    fine_dwell=5e-7,
+                    prior_df=-8.3e-5,
+                    dwell=5e-7,
+                    reduced_rsize=50,
+                    extra_set={
+                        "stageX": cl_sx,
+                        "stageY": cl_sy,
+                        "tilt": 0.0,
+                        "detector": "etd",
+                        "hv": 5000,
+                        "spot": 2,
+                        "brightness": 0.0,
+                        "contrast": 45.0,
+                    },
+                    stig_x_min_gain=0.01,
+                    stig_y_min_gain=0.01,
                 )
-                res_ox = measure_cladding_step_wall(im_ox, float(ro_ox["pixel"]), tilt_rad=t_act, wall_kind="oxide")
 
-                f_ox = float(env._last_controls.get("focus", (ro_ox.get("stage") or {}).get("wd", 0.01) - 8.3e-5))
-                wd_ox = float((ro_ox.get("stage") or {}).get("wd", 0.01))
-                im_sin, ro_sin = self._acquire_metrology_hq(
-                    env,
-                    4000.0,
-                    stage_kw={"stageX": blk_sx, "stageY": sy_bb_t, "tilt": tilt_c},
-                    metric="fft_tot",
-                    do_stig=False,
-                    focus_polish=True,
-                    focus_span=6.0e-6,
-                    prior_df=(f_ox - sep_y * math.sin(t_act)) - wd_ox,
-                    dwell_hq=1.5e-6,
+                # Refine flat OX_TOP at 2000x ETD 1kV centered near y_ob_f + 59.5 um
+                wd_cur = float((ro_fl.get("stage") or {}).get("wd", 0.01))
+                im_o0, ro_o0 = env.acquire_fast(
+                    res="1024x768",
+                    dwell=5e-7,
+                    stageX=blk_sx,
+                    stageY=y_ob_f + 59.5e-6,
+                    tilt=0.0,
+                    detector="etd",
+                    hv=1000,
+                    spot=2,
+                    mag=2000.0,
+                    focus=wd_cur - 8.3e-5,
+                    stigX=sx_cl,
+                    stigY=sy_cl,
+                    reduced=False,
+                    brightness=0.0,
+                    contrast=45.0,
                 )
-                res_sin = measure_cladding_step_wall(im_sin, float(ro_sin["pixel"]), tilt_rad=t_act, wall_kind="sin")
+                po0 = cv2.GaussianBlur(
+                    im_o0.astype(np.float64)[:, 300:724].mean(axis=1).reshape(-1, 1).astype(np.float32),
+                    (1, 5),
+                    1.0,
+                ).ravel()
+                yo0 = 60 + int(np.argmin(np.gradient(po0)[60:-60]))
+                _, y_ox_f = self._ro_stage_xy(ro_o0, 512.0, float(yo0))
 
-                h_ox = float(res_ox.value)
-                h_sin = float(res_sin.value)
-                ratio = h_ox / max(h_sin, 1e-12) if (h_ox > 0 and h_sin > 0) else 1.0
+                # 3-tilt LSQ stereo parallax B(0.35, 0.56, 0.78) at 2000x ETD 2kV
+                bs_pts: list[tuple[float, float]] = []
+                res_bs: list[MetrologyResult] = []
+                for t_c in (0.35, 0.56, 0.78):
+                    im_b, ro_b = self._acquire_metrology_hq(
+                        env,
+                        2000.0,
+                        stage_kw={
+                            "stageX": blk_sx,
+                            "stageY": y_mid_B + 85e-6 * math.tan(t_c),
+                            "tilt": t_c,
+                            "detector": "etd",
+                            "hv": 2000,
+                            "spot": 2,
+                            "brightness": 0.0,
+                            "contrast": 45.0,
+                        },
+                        metric="fft_tot",
+                        do_stig=False,
+                        focus_polish=True,
+                        focus_span=2.0e-5,
+                        prior_df=-1.05e-4,
+                        dwell_hq=1.2e-6,
+                    )
+                    t_act_b = float((ro_b.get("stage") or {}).get("tilt", t_c))
+                    res_bi = measure_cladding_stereo_gap(im_b, float(ro_b["pixel"]))
+                    bs_pts.append((t_act_b, float(res_bi.value)))
+                    res_bs.append(res_bi)
+                A_b = np.array([[math.cos(a), -math.sin(a)] for a, _ in bs_pts], dtype=np.float64)
+                y_b = np.array([b for _, b in bs_pts], dtype=np.float64)
+                sol_b, _, _, _ = np.linalg.lstsq(A_b, y_b, rcond=None)
+                dh_m = float(sol_b[1])
+                resid_nm = [round(float(rv), 1) for rv in (A_b @ sol_b - y_b) * 1e9]
+                t2_c = 0.78
+                t2_act = bs_pts[-1][0]
+
+                # Step C: OX_TOP 3-tilt LSQ (0.54, 0.66, 0.78) at 4000x ETD 2kV + bounded W_slope fallback
+                ox_pts: list[tuple[float, float, MetrologyResult, np.ndarray, dict[str, Any]]] = []
+                for t_ox_c in (0.54, 0.66, 0.78):
+                    im_oi, ro_oi = self._acquire_metrology_hq(
+                        env,
+                        4000.0,
+                        stage_kw={
+                            "stageX": blk_sx,
+                            "stageY": y_ox_f + 85e-6 * math.tan(t_ox_c),
+                            "tilt": t_ox_c,
+                            "detector": "etd",
+                            "hv": 2000,
+                            "spot": 2,
+                            "brightness": 0.0,
+                            "contrast": 45.0,
+                        },
+                        metric="fft_tot",
+                        do_stig=False,
+                        focus_polish=True,
+                        focus_span=1.5e-5,
+                        prior_df=-8.3e-5,
+                        dwell_hq=1.2e-6,
+                    )
+                    t_ox_act = float((ro_oi.get("stage") or {}).get("tilt", t_ox_c))
+                    r_oi = measure_cladding_step_wall(im_oi, float(ro_oi["pixel"]), tilt_rad=t_ox_act, wall_kind="oxide")
+                    span_oi = float(r_oi.diagnostics["span_px"]) * float(ro_oi["pixel"])
+                    ox_pts.append((t_ox_act, span_oi, r_oi, im_oi, ro_oi))
+
+                A_ox = np.array([[math.sin(a), math.cos(a)] for a, _, _, _, _ in ox_pts], dtype=np.float64)
+                y_ox_spans = np.array([s for _, s, _, _, _ in ox_pts], dtype=np.float64)
+                sol_ox, _, _, _ = np.linalg.lstsq(A_ox, y_ox_spans, rcond=None)
+                h_ox_lsq, w_slope_ox = [float(v) for v in sol_ox]
+                max_ox_resid = float(np.max(np.abs(A_ox @ sol_ox - y_ox_spans)))
+                ox_resid_nm = [round(float(rv), 1) for rv in (A_ox @ sol_ox - y_ox_spans) * 1e9]
+                t2_ox, span_78_m, res_ox, im_ox, ro_ox = ox_pts[-1]
+                if 200e-9 <= h_ox_lsq <= 5.0e-6 and 0.0 <= w_slope_ox <= 120e-9 and max_ox_resid <= 20e-9:
+                    h_ox = h_ox_lsq
+                    h_ox_method = "3tilt_lsq"
+                else:
+                    h_ox = float(res_ox.value)
+                    h_ox_method = "naive_78"
+                h_sin = h_ox - dh_m
+                ratio = h_ox / max(h_sin, 1e-12) if (h_ox > 0.0 and h_sin > 50e-9) else 1.0
                 img_hq, ro_hq = im_ox, ro_ox
                 vis_c = res_ox.annotated_rgb.copy()
                 cv2.putText(
@@ -1118,9 +1407,23 @@ class UniversalSEMAgent:
                 res = MetrologyResult(
                     value=ratio,
                     unit="ratio",
-                    confidence=min(res_ox.confidence, res_sin.confidence),
+                    confidence=min([r.confidence for _, _, r, _, _ in ox_pts] + [rb.confidence for rb in res_bs]),
                     annotated_rgb=vis_c,
-                    diagnostics={"oxide": res_ox.diagnostics, "sin": res_sin.diagnostics, "ratio": ratio},
+                    diagnostics={
+                        "oxide": res_ox.diagnostics,
+                        "h_ox_lsq_m": h_ox_lsq,
+                        "w_slope_ox_m": w_slope_ox,
+                        "ox_resid_nm": ox_resid_nm,
+                        "h_ox_method": h_ox_method,
+                        "h_ox_naive_78_m": float(res_ox.value),
+                        "b_pts_um": [(round(a, 3), round(b * 1e6, 4)) for a, b in bs_pts],
+                        "resid_nm": resid_nm,
+                        "t2_act": t2_ox,
+                        "dh_m": dh_m,
+                        "h_ox_m": h_ox,
+                        "h_sin_m": h_sin,
+                        "ratio": ratio,
+                    },
                 )
 
         elif spec.specimen == "asic":
@@ -1162,7 +1465,7 @@ class UniversalSEMAgent:
             else:
                 layer_map = {
                     TaskKind.ASIC_M1_WIDTH: ("M1", 15000, 18000.0),
-                    TaskKind.ASIC_M2_WIDTH: ("M2", 18000, 12000.0),
+                    TaskKind.ASIC_M2_WIDTH: ("M2", 18000, 16000.0),
                     TaskKind.ASIC_M3_WIDTH: ("M3", 18000, 10000.0),
                     TaskKind.ASIC_M4_WIDTH: ("M4", 18000, 6000.0),
                 }
@@ -1181,18 +1484,58 @@ class UniversalSEMAgent:
                 )
                 (lx0, ly0, lx1, ly1), _, _ = locate_asic_layer_band_with_margin(im_win, target_layer=l_name)
                 bx_m, by_m = self._ro_stage_xy(ro_win, 0.5 * (lx0 + lx1), 0.5 * (ly0 + ly1))
+                u_crn, v_crn = self._find_best_2d_corner_uv(im_win, margin=48)
+                cx_w, cy_w = self._ro_stage_xy(ro_win, u_crn, v_crn)
+                self.aligner.fast_stig_at_prior_focus(
+                    env,
+                    10000.0,
+                    metric="fft_geo4",
+                    do_stig=True,
+                    focus_polish=False,
+                    stig_mag_cap=5000.0,
+                    fine_pass=True,
+                    fine_mag=10000.0,
+                    fine_dwell=5e-7,
+                    prior_df=-8.3e-5,
+                    dwell=5e-7,
+                    reduced_rsize=50,
+                    extra_set={"stageX": cx_w, "stageY": cy_w, "detector": "etd", "hv": 5000, "spot": 2},
+                    stig_x_min_gain=0.01,
+                    stig_y_min_gain=0.01,
+                )
+                dy_cal = -min(15e-6, 0.22 * max(float(ly1 - ly0), 20.0) * float(ro_win["pixel"]))
                 img_hq, ro_hq = self._acquire_metrology_hq(
                     env,
                     l_mag,
                     stage_kw={"stageX": bx_m, "stageY": by_m, "detector": "bse", "hv": l_hv, "spot": 3},
+                    cal_offset_xy=(0.0, dy_cal),
                     metric="fft_tot",
-                    do_stig=True,
-                    focus_polish=(l_mag >= 10000.0),
-                    focus_span=6.0e-6,
-                    stig_mag_cap=5000.0,
+                    do_stig=False,
+                    focus_polish=True,
+                    focus_span=1.0e-5,
+                    prior_df=-8.3e-5,
                     dwell_hq=1.5e-6,
                 )
                 res = measure_asic_single_layer_track(img_hq, float(ro_hq["pixel"]), layer_name=l_name)
+                if fft_sharpness(img_hq, "tot") < 1.2 and not env.budget_exhausted():
+                    env.optical_cal["stig_calibrated"] = False
+                    img_hq, ro_hq = self._acquire_metrology_hq(
+                        env,
+                        l_mag,
+                        stage_kw={"stageX": bx_m, "stageY": by_m, "detector": "bse", "hv": l_hv, "spot": 3},
+                        cal_offset_xy=(0.0, dy_cal),
+                        metric="fft_tot",
+                        do_stig=True,
+                        stig_mag_cap=5000.0,
+                        fine_pass=True,
+                        fine_mag=min(l_mag, 10000.0),
+                        fine_dwell=6e-7,
+                        focus_polish=True,
+                        focus_span=1.2e-5,
+                        prior_df=-8.3e-5,
+                        dwell_hq=1.5e-6,
+                    )
+                    res = measure_asic_single_layer_track(img_hq, float(ro_hq["pixel"]), layer_name=l_name)
 
         elif spec.specimen == "metalens":
             if tk == TaskKind.LENS_DIAMETER:
@@ -1208,24 +1551,6 @@ class UniversalSEMAgent:
                     dwell_hq=1.2e-6,
                 )
                 res = measure_circle_diameter(img_hq, float(ro_hq["pixel"]))
-                r_px = float(res.diagnostics.get("r_px", 0.0))
-                if r_px > 50.0 and not env.budget_exhausted():
-                    cx_hq = float(res.diagnostics.get("cx", 512.0))
-                    cy_hq = float(res.diagnostics.get("cy", 384.0))
-                    lx_m, ly_m = self._ro_stage_xy(ro_hq, cx_hq - r_px, cy_hq)
-                    rx_m, ry_m = self._ro_stage_xy(ro_hq, cx_hq + r_px, cy_hq)
-                    im_l, ro_l = env.acquire_fast(res="1024x768", dwell=8e-7, stageX=lx_m, stageY=ly_m, mag=1500.0)
-                    el = measure_metalens_rim_edge(im_l, float(ro_l["pixel"]), side="left")
-                    im_r, ro_r = env.acquire_fast(res="1024x768", dwell=8e-7, stageX=rx_m, stageY=ry_m, mag=1500.0)
-                    er = measure_metalens_rim_edge(im_r, float(ro_r["pixel"]), side="right")
-                    if el.confidence >= 0.85 and er.confidence >= 0.85:
-                        xl_world, _ = self._ro_stage_xy(ro_l, float(el.diagnostics["x_px"]), 384.0)
-                        xr_world, _ = self._ro_stage_xy(ro_r, float(er.diagnostics["x_px"]), 384.0)
-                        d_rim = abs(xl_world - xr_world)
-                        if res.value > 0 and abs(d_rim - res.value) / res.value <= 0.015:
-                            res.diagnostics["circle_fit_m"] = res.value
-                            res.diagnostics["rim_1500_m"] = d_rim
-                            res.value = d_rim
             else:
                 tx_c, ty_c, _ = find_metalens_test_area(img_ov)
                 tx_m, ty_m = self._ro_stage_xy(ro_ov, tx_c, ty_c)
@@ -1236,15 +1561,20 @@ class UniversalSEMAgent:
                         stage_kw={"stageX": tx_m, "stageY": ty_m, "detector": "etd", "hv": 5000, "spot": 2},
                         metric="fft_geo4",
                         do_stig=True,
-                        focus_polish=True,
+                        focus_polish=False,
                         focus_span=6.0e-6,
                         stig_mag_cap=5000.0,
+                        fine_pass=True,
+                        fine_mag=10000.0,
+                        fine_dwell=6e-7,
+                        coarse_5pt=True,
+                        stig_y_min_gain=0.01,
                         dwell_hq=1.5e-6,
                     )
                     res = measure_lattice_period(img_hq, float(ro_hq["pixel"]))
                 else:
-                    # LENS_PILLAR_DIAMETER: scout lattice period & lock stig at 5kx/10kx ETD 2kV,
-                    # then step +4 um to fresh un-contaminated pillars at adaptive mag (~95 px/period)
+                    # LENS_PILLAR_DIAMETER: high-SNR 5kV 2-pass stig (10kx -> <=25kx),
+                    # then step +10 um to fresh un-contaminated pillars at 5kV for uncharged accuracy.
                     f_10k, sx_opt, sy_opt, _ = self.aligner.fast_stig_at_prior_focus(
                         env,
                         10000.0,
@@ -1252,10 +1582,25 @@ class UniversalSEMAgent:
                         do_stig=True,
                         focus_polish=False,
                         stig_mag_cap=5000.0,
+                        fine_pass=True,
+                        fine_mag=10000.0,
+                        fine_dwell=6e-7,
+                        coarse_5pt=True,
                         prior_df=-8.3e-5,
-                        dwell=4e-7,
+                        dwell=5e-7,
                         reduced_rsize=50,
-                        extra_set={"stageX": tx_m, "stageY": ty_m, "detector": "etd", "hv": 2000, "spot": 2},
+                        extra_set={
+                            "stageX": tx_m,
+                            "stageY": ty_m,
+                            "detector": "etd",
+                            "hv": 5000,
+                            "spot": 2,
+                            "brightness": 0.0,
+                            "contrast": 45.0,
+                        },
+                        stig_x_min_gain=0.01,
+                        stig_y_min_gain=0.01,
+                        stig_y_span=0.25,
                     )
                     im_10k, ro_10k = env.acquire_fast(
                         res="1024x768",
@@ -1269,15 +1614,42 @@ class UniversalSEMAgent:
                     lat = measure_lattice_period(im_10k, float(ro_10k["pixel"]))
                     p_m = float(lat.value) if lat.confidence > 0.5 and lat.value > 50e-9 else 700e-9
                     target_mag = round(float(np.clip(0.127 / (1024.0 * (p_m / 95.0)), 14000.0, 40000.0)) / 100.0) * 100.0
+                    self.aligner.polish_stig_at_mag(
+                        env,
+                        min(target_mag, 25000.0),
+                        metric="fft_geo4",
+                        prior_df=-8.3e-5,
+                        dwell=5e-7,
+                        reduced_rsize=50,
+                        extra_set={
+                            "stageX": tx_m,
+                            "stageY": ty_m,
+                            "detector": "etd",
+                            "hv": 5000,
+                            "spot": 2,
+                            "brightness": 0.0,
+                            "contrast": 45.0,
+                        },
+                    )
                     img_hq, ro_hq = self._acquire_metrology_hq(
                         env,
                         target_mag,
-                        stage_kw={"stageX": tx_m + 4e-6, "stageY": ty_m, "detector": "etd", "hv": 2000, "spot": 2},
+                        stage_kw={
+                            "stageX": tx_m + 10e-6,
+                            "stageY": ty_m,
+                            "detector": "etd",
+                            "hv": 5000,
+                            "spot": 2,
+                            "brightness": 0.0,
+                            "contrast": 35.0,
+                        },
+                        cal_offset_xy=(-10e-6, 0.0),
                         metric="fft_geo4",
                         do_stig=False,
                         focus_polish=True,
-                        focus_span=6.0e-6,
-                        dwell_hq=2.0e-6,
+                        focus_span=4.0e-6,
+                        prior_df=-8.3e-5,
+                        dwell_hq=1.5e-6,
                     )
                     res = measure_pillar_diameter(img_hq, float(ro_hq["pixel"]))
 

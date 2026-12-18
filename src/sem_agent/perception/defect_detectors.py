@@ -1358,29 +1358,35 @@ def find_metalens_test_area(img_u16: np.ndarray) -> tuple[float, float, tuple[in
     bg_vals = blur[~disk_dil]
     med = float(np.median(bg_vals)) if bg_vals.size else float(np.median(blur))
     mad = float(np.median(np.abs(bg_vals - med))) * 1.4826 if bg_vals.size else 0.04
-    bw = ((~disk_dil) & (blur > med + max(0.05, 3.0 * mad))).astype(np.uint8) * 255
-    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-    bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
-    n_l, _, st_l, ct_l = cv2.connectedComponentsWithStats(bw)
     fx = min(float(w - 40), float(dcx) + 1.25 * max(float(dr_px), 100.0))
     fy = float(dcy)
-    best_sc = -1.0
     best_res: tuple[float, float, tuple[int, int, int, int]] = (
         fx,
         fy,
         (max(0, int(fx - 45)), max(0, int(fy - 45)), min(w, int(fx + 45)), min(h, int(fy + 45))),
     )
-    for lbl in range(1, n_l):
-        x, y, bx, by, area = [int(v) for v in st_l[lbl]]
-        if area < 900 or min(bx, by) < 25:
-            continue
-        aspect = min(bx, by) / max(bx, by, 1)
-        fill = float(area) / max(bx * by, 1)
-        if aspect >= 0.55 and fill >= 0.70:
-            sc = float(area) * aspect * fill
-            if sc > best_sc:
-                best_sc = sc
-                best_res = (float(ct_l[lbl][0]), float(ct_l[lbl][1]), (x, y, x + bx, y + by))
+    for thr_off, min_aspect, min_fill, min_area, min_side in (
+        (max(0.05, 3.0 * mad), 0.55, 0.70, 900, 25),
+        (max(0.03, 2.0 * mad), 0.50, 0.58, 700, 22),
+    ):
+        bw = ((~disk_dil) & (blur > med + thr_off)).astype(np.uint8) * 255
+        bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
+        n_l, _, st_l, ct_l = cv2.connectedComponentsWithStats(bw)
+        best_sc = -1.0
+        for lbl in range(1, n_l):
+            x, y, bx, by, area = [int(v) for v in st_l[lbl]]
+            if area < min_area or min(bx, by) < min_side:
+                continue
+            aspect = min(bx, by) / max(bx, by, 1)
+            fill = float(area) / max(bx * by, 1)
+            if aspect >= min_aspect and fill >= min_fill:
+                sc = float(area) * aspect * fill
+                if sc > best_sc:
+                    best_sc = sc
+                    best_res = (float(ct_l[lbl][0]), float(ct_l[lbl][1]), (x, y, x + bx, y + by))
+        if best_sc > 0.0:
+            break
     return best_res
 
 
@@ -2163,6 +2169,45 @@ def find_mems_comb_banks_checked(img_u16: np.ndarray) -> tuple[list[tuple[int, i
                             best_pair = [(ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1)]
             if best_pair is not None:
                 return _enforce_y_sym(best_pair), True
+
+        for frac in (0.35, 0.25):
+            bw = (comb_sm > frac * mx).astype(np.uint8) * 255
+            bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8))
+            n_lbl, _, st_b, _ = cv2.connectedComponentsWithStats(bw)
+            rcands: list[tuple[float, int, int, int, int]] = []
+            for lbl in range(1, n_lbl):
+                x, y, bx, by, area = [int(v) for v in st_b[lbl]]
+                if x > 10 and x + bx < w - 10 and bx >= 35 and by >= 60 and area >= 2500:
+                    sub = comb_sm[y : y + by, x : x + bx]
+                    rp = np.mean(sub, axis=1)
+                    cp = np.mean(sub, axis=0)
+                    ry = np.where(rp >= 0.35 * max(float(np.max(rp)), 1e-6))[0]
+                    cx = np.where(cp >= 0.35 * max(float(np.max(cp)), 1e-6))[0]
+                    y0, y1 = (y + int(ry[0]), y + int(ry[-1]) + 1) if ry.size >= 20 else (y, y + by)
+                    x0, x1 = (x + int(cx[0]), x + int(cx[-1]) + 1) if cx.size >= 15 else (x, x + bx)
+                    if (y1 - y0) >= 60 and (x1 - x0) >= 35:
+                        gy_m = float(np.mean(gy[y0:y1, x0:x1]))
+                        gx_m = float(np.mean(gx[y0:y1, x0:x1]))
+                        if gy_m > 1.15 * gx_m:
+                            rcands.append((float(np.sum(comb_sm[y0:y1, x0:x1])), x0, y0, x1, y1))
+            if rcands:
+                best_rpair: list[tuple[int, int, int, int]] | None = None
+                best_rsc = -1.0
+                for i in range(len(rcands)):
+                    for j in range(i + 1, len(rcands)):
+                        s0, ax0, ay0, ax1, ay1 = rcands[i]
+                        s1, bx0, by0, bx1, by1 = rcands[j]
+                        dx = abs(0.5 * (ax0 + ax1) - 0.5 * (bx0 + bx1))
+                        dy = abs(0.5 * (ay0 + ay1) - 0.5 * (by0 + by1))
+                        if 140.0 <= dx <= 760.0 and dy <= 140.0:
+                            sc = (s0 + s1) * (1.0 - 0.002 * dy)
+                            if sc > best_rsc:
+                                best_rsc = sc
+                                best_rpair = [(ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1)]
+                if best_rpair is not None:
+                    return _enforce_y_sym(best_rpair), True
+                rcands.sort(key=lambda t: t[0], reverse=True)
+                return [(c[1], c[2], c[3], c[4]) for c in rcands[:2]], True
 
     return [
         (int(0.14 * w), int(0.15 * h), int(0.32 * w), int(0.68 * h)),
