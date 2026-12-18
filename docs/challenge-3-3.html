@@ -37,24 +37,24 @@
       </div>
       <div class="badge-row">
         <div class="stat-card">
-          <div class="stat-label">Offline Physics Twin</div>
-          <div class="stat-value">16 / 16 PASS</div>
-          <div class="stat-sub">0.01% to 2.78% relative error (27 to 55 acts)</div>
+          <div class="stat-label">Scored Team Best</div>
+          <div class="stat-value">12,444.68 / 16,000</div>
+          <div class="stat-sub">14/16 solved (bearoscope, Rank #4), 0 touch alarms</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Specimens Covered</div>
-          <div class="stat-value">4 Domains</div>
-          <div class="stat-sub">SOI-MEMS, Photonic PIC, ASIC, Metalens</div>
+          <div class="stat-label">Top Operator Score</div>
+          <div class="stat-value">11,933.48</div>
+          <div class="stat-sub">banny-orojo (14/16, Rank #3 overall, 0 alarms)</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">pyMOE Optics Gate</div>
-          <div class="stat-value">4 / 4 PASS</div>
-          <div class="stat-sub">0.018% to 2.011% error vs analytical geometry</div>
+          <div class="stat-label">Offline Twin &amp; pyMOE</div>
+          <div class="stat-value">16/16 &amp; 4/4 PASS</div>
+          <div class="stat-sub">0.01% to 2.78% offline error (18,218.0/20,000)</div>
         </div>
         <div class="stat-card">
           <div class="stat-label">Test &amp; Claude Gates</div>
-          <div class="stat-value">64 Pytest Pass</div>
-          <div class="stat-sub">4/4 Claude tool_use PASS, 0 touch alarms</div>
+          <div class="stat-value">80+ Pytest Pass</div>
+          <div class="stat-sub">80 offline + 1 MLX VLM, 4/4 Claude tool_use PASS</div>
         </div>
       </div>
     </div>
@@ -102,6 +102,165 @@
             oxide-to-SiN step ratios via <code>H = L_proj / sin(tilt)</code>.
           </p>
         </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>Official Scored One-Attempt Results (Team bearoscope)</h2>
+        <span>4 one-attempt tokens, 0 touch alarms</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Challenge ID</th>
+              <th class="num">Joseph (11/16)</th>
+              <th class="num">Sri (8/16)</th>
+              <th class="num">Nick (10/16)</th>
+              <th class="num">Banny (14/16)</th>
+              <th class="num">Team Best</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>um-mems-width</code></td>
+              <td class="num highlight">768.80</td>
+              <td class="num">0.00</td>
+              <td class="num">658.77</td>
+              <td class="num">684.05</td>
+              <td class="num highlight">768.80</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-grating-pitch</code></td>
+              <td class="num">788.23</td>
+              <td class="num">887.60</td>
+              <td class="num">928.70</td>
+              <td class="num highlight">940.79</td>
+              <td class="num highlight">940.79</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-pad</code></td>
+              <td class="num highlight">940.90</td>
+              <td class="num">938.42</td>
+              <td class="num">936.95</td>
+              <td class="num">933.61</td>
+              <td class="num highlight">940.90</td>
+            </tr>
+            <tr>
+              <td><code>um-lens-period</code></td>
+              <td class="num">816.12</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num highlight">895.33</td>
+              <td class="num highlight">895.33</td>
+            </tr>
+            <tr>
+              <td><code>um-mems-pitch</code></td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num highlight">922.59</td>
+              <td class="num">917.65</td>
+              <td class="num highlight">922.59</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m4-width</code></td>
+              <td class="num">918.64</td>
+              <td class="num">854.32</td>
+              <td class="num">927.77</td>
+              <td class="num highlight">940.73</td>
+              <td class="num highlight">940.73</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-spiral-pitch</code></td>
+              <td class="num highlight">880.82</td>
+              <td class="num">831.04</td>
+              <td class="num">820.97</td>
+              <td class="num">600.29</td>
+              <td class="num highlight">880.82</td>
+            </tr>
+            <tr>
+              <td><code>um-lens-diameter</code></td>
+              <td class="num">962.80</td>
+              <td class="num">973.12</td>
+              <td class="num highlight">986.69</td>
+              <td class="num">979.02</td>
+              <td class="num highlight">986.69</td>
+            </tr>
+            <tr>
+              <td><code>um-mems-gap</code></td>
+              <td class="num">844.04</td>
+              <td class="num">0.00</td>
+              <td class="num">804.89</td>
+              <td class="num highlight">940.83</td>
+              <td class="num highlight">940.83</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m3-width</code></td>
+              <td class="num">747.85</td>
+              <td class="num">0.00</td>
+              <td class="num highlight">893.02</td>
+              <td class="num">888.83</td>
+              <td class="num highlight">893.02</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-grating-duty</code></td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num highlight">939.51</td>
+              <td class="num highlight">939.51</td>
+            </tr>
+            <tr>
+              <td><code>um-lens-pillar-diameter</code></td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+            </tr>
+            <tr>
+              <td><code>um-tilt-height</code></td>
+              <td class="num">0.00</td>
+              <td class="num highlight">592.71</td>
+              <td class="num">0.00</td>
+              <td class="num">552.39</td>
+              <td class="num highlight">592.71</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m2-width</code></td>
+              <td class="num">819.90</td>
+              <td class="num highlight">864.40</td>
+              <td class="num">791.90</td>
+              <td class="num">803.27</td>
+              <td class="num highlight">864.40</td>
+            </tr>
+            <tr>
+              <td><code>um-pic-cladding</code></td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+              <td class="num">0.00</td>
+            </tr>
+            <tr>
+              <td><code>um-asic-m1-width</code></td>
+              <td class="num highlight">937.56</td>
+              <td class="num">802.79</td>
+              <td class="num">0.00</td>
+              <td class="num">917.18</td>
+              <td class="num highlight">937.56</td>
+            </tr>
+            <tr class="total-row">
+              <td>Total (16 Tasks, 0 Alarms)</td>
+              <td class="num">9,425.66</td>
+              <td class="num">6,744.40</td>
+              <td class="num">8,672.25</td>
+              <td class="num">11,933.48 (#3 op)</td>
+              <td class="num">12,444.68 (Rank #4)</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -165,7 +324,7 @@
               <td>Grating coupler pitch</td>
               <td>ETD Surface</td>
               <td class="num">1.0%</td>
-              <td class="num highlight">0.47%</td>
+              <td class="num highlight">0.42%</td>
               <td class="num">32</td>
             </tr>
             <tr>
@@ -174,7 +333,7 @@
               <td>Grating duty cycle</td>
               <td>ETD Surface</td>
               <td class="num">3.0%</td>
-              <td class="num highlight">0.98%</td>
+              <td class="num highlight">0.94%</td>
               <td class="num">30</td>
             </tr>
             <tr>

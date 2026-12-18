@@ -43,9 +43,9 @@
           <div class="stat-sub">9/9 solved, Rank #2 overall, 0 alarms, deterministic fast-path</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Challenge 3.3 Unified</div>
-          <div class="stat-value">16 / 16 Tasks</div>
-          <div class="stat-sub">4 specimens, 0.01% to 2.78% offline twin error</div>
+          <div class="stat-label">Challenge 3.3 Scored</div>
+          <div class="stat-value">12,444.68 / 16,000</div>
+          <div class="stat-sub">14/16 Team Best (Rank #4), 11,933.48 banny-orojo (#3 op), 0 alarms</div>
         </div>
         <div class="stat-card">
           <div class="stat-label">Claude Tool-Use &amp; QA</div>
@@ -54,8 +54,8 @@
         </div>
         <div class="stat-card">
           <div class="stat-label">Test &amp; Real-SEM Gates</div>
-          <div class="stat-value">67 Pytest Pass</div>
-          <div class="stat-sub">4/4 pyMOE PASS, 47,381 real SEMs (97.27% Carinthia-S)</div>
+          <div class="stat-value">80+ Pytest Pass</div>
+          <div class="stat-sub">80 offline + 1 MLX VLM, 4/4 pyMOE, 47,381 real SEMs</div>
         </div>
       </div>
     </div>
@@ -102,7 +102,7 @@
 
         <article class="card">
           <span class="pill teal">Challenge 3.3: universal-sem-metrology</span>
-          <h3>Universal SEM Metrology (16 Tasks, 4 Specimens)</h3>
+          <h3>Universal SEM Metrology (Rank #4 Team: 12,444.68 / 16,000)</h3>
           <p>
             A single unified metrology algorithm handles 16 quantitative feature measurements across
             SOI-MEMS, Photonic PIC, ASIC, and Metalens specimens with all <code>auto*</code> routines disabled.
@@ -110,7 +110,7 @@
           <ul class="clean">
             <li><strong>Deterministic compiler (&lt;1 ms)</strong> selects specimen, tolerance, and detector physics.</li>
             <li><strong>Physics-routed acquisition:</strong> 4 to 10 kV ETD surface mode, 20 to 25 kV BSE subsurface penetration, and eucentric tilt projection (<code>H = L_proj / sin(tilt)</code>).</li>
-            <li><strong>16/16 offline physics twin PASS</strong> (0.01% to 2.78% rel error) + <strong>4/4 pyMOE PASS</strong>.</li>
+            <li><strong>14/16 scored</strong> (<strong>12,444.68</strong> Team Best, <strong>11,933.48</strong> <code>banny-orojo</code> #3 op, 0 alarms) + <strong>16/16 offline twin PASS</strong> (18,218.0/20,000) &amp; <strong>4/4 pyMOE PASS</strong>.</li>
           </ul>
           <p style="margin-top: 1rem;">
             <a class="btn btn-outline" href="challenge-3-3.html">Open Challenge 3.3 Report</a>
@@ -184,8 +184,9 @@
 cd Bearoscopes
 uv sync
 
-# Run full offline unit, alignment, metrology, defect-hunt, MCP, and replay test suite (67 passed, 2 skipped)
-uv run --no-sync pytest -q
+# Run automated offline &amp; MLX test suites (80 offline + 1 MLX VLM passed)
+uv run --no-sync pytest --ignore=tests/test_mlx_vlm.py --ignore=tests/test_sandbox_live.py
+uv run --no-sync pytest tests/test_mlx_vlm.py
 
 # Run 20-task offline physics twin benchmark (16 Challenge 3.3 + 4 Challenge 3.2 tasks)
 uv run --no-sync sem-agent benchmark-local --llm rule --no-dino
@@ -218,7 +219,7 @@ uv run --no-sync python scripts/validate_pymoe_geometry.py</code></pre>
             <tr>
               <td><strong>Quantum Design Award (Overall Winner)</strong></td>
               <td>Quantum Design</td>
-              <td>End-to-end autonomous SEM across Challenge 3.2 (<strong>9/9, Rank #2, 8,528.85/9,000</strong>) &amp; Challenge 3.3 (<strong>16/16 metrology</strong>), 47,381 real SEM benchmark images, and live Three.js/WebGL telemetry viewer.</td>
+              <td>End-to-end autonomous SEM across Challenge 3.2 (<strong>9/9, Rank #2, 8,528.85/9,000</strong>) &amp; Challenge 3.3 (<strong>14/16 scored, 12,444.68 Team Best, 16/16 offline</strong>), 47,381 real SEM benchmark images, and live Three.js/WebGL telemetry viewer.</td>
             </tr>
             <tr>
               <td><strong>Covalent Award</strong></td>
@@ -263,7 +264,7 @@ uv run --no-sync python scripts/validate_pymoe_geometry.py</code></pre>
             <tr>
               <td><strong>NTT DATA &amp; npj Computational Materials Awards</strong></td>
               <td>NTT DATA / npj Computational Materials</td>
-              <td>Reproducible offline SEM physics twin (<strong>20/20 PASS</strong>), <strong>4/4 <code>pyMOE</code> optics</strong> checks (0.011%&ndash;2.011% error), and <strong>67 <code>pytest</code> checks</strong>.</td>
+              <td>Reproducible offline SEM physics twin (<strong>20/20 PASS</strong>), <strong>4/4 <code>pyMOE</code> optics</strong> checks (0.011%&ndash;2.011% error), and <strong>80 offline + 1 MLX VLM <code>pytest</code> checks</strong>.</td>
             </tr>
           </tbody>
         </table>
